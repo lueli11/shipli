@@ -114,9 +114,6 @@ export const labels = (user: string, project?: string) => ({
 
 const PREPARE = `
 apk add --no-cache git curl >/dev/null
-# shortcut: nur x86_64, für arm64-Nodes die Architektur aus uname ableiten
-if [ -z "$SHIPLI_DOCKERFILE" ]; then
-curl -fsSL "https://github.com/railwayapp/railpack/releases/download/$RAILPACK_VERSION/railpack-$RAILPACK_VERSION-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /usr/local/bin railpack
 git init -q /work/src && cd /work/src
 if [ -n "\${SHIPLI_GIT_TOKEN:-}" ]; then
   git config http.extraHeader "Authorization: Basic $(printf 'x-access-token:%s' "$SHIPLI_GIT_TOKEN" | base64 | tr -d '\\n')"
@@ -124,6 +121,9 @@ fi
 git fetch -q --depth 1 "$REPO" "$SHA" && git checkout -q FETCH_HEAD
 # .git enthält Zeitstempel (und den Token) und würde sonst bei jedem Build den Cache für "copy /app" brechen
 rm -rf .git
+if [ -z "$SHIPLI_DOCKERFILE" ]; then
+# shortcut: nur x86_64, für arm64-Nodes die Architektur aus uname ableiten
+curl -fsSL "https://github.com/railwayapp/railpack/releases/download/$RAILPACK_VERSION/railpack-$RAILPACK_VERSION-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /usr/local/bin railpack
 mkdir -p /work/plan
 set --
 for k in $SHIPLI_ENV_KEYS; do set -- "$@" --env "$k=$(printenv "$k")"; done
@@ -533,7 +533,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   if (!input.volume) await deleteIfExists(objects, 'v1', 'PersistentVolumeClaim', volumeOf(input.project), namespace);
 
   const port = process.env.SHIPLI_HTTP_PORT ? `:${process.env.SHIPLI_HTTP_PORT}` : '';
-  const url = `http://${hostOf(input.user, input.project)}${port}`;
+  const url = `${process.env.SHIPLI_DOMAIN_SCHEME ?? 'http'}://${hostOf(input.user, input.project)}${port}`;
   const secs = Math.round((Date.now() - started) / 1000);
   out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min: ${url}\n`);
   return { url, sha };

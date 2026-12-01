@@ -3,7 +3,7 @@
 import { McpServer, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { sql } from './db.ts';
-import { userByApiToken, type TokenUser } from './auth.ts';
+import { clientIp, userByApiToken, type TokenUser } from './auth.ts';
 import { createProject, getDeployment, getProject, listEnvKeys, listProjects, setEnv, startDeploy, unsetEnv } from './projects.ts';
 import { runtimeLog } from './deploy.ts';
 import { addDomains, checkDomains, googleFileFromContent, listDomains, normalizeDomain, setGoogleVerification, setPrimaryDomain, withWww, type DomainState } from './domains.ts';
@@ -211,7 +211,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
 export async function handleMcp(req: Request, background: Background): Promise<Response> {
   let user: TokenUser | undefined;
   try {
-    user = await userByApiToken(req.headers.get('authorization'), req.headers.get('x-real-ip') ?? undefined);
+    user = await userByApiToken(req.headers.get('authorization'), clientIp(req.headers));
   } catch (err) {
     return Response.json({ error: (err as Error).message }, { status: 429, headers: { 'Retry-After': '900' } });
   }

@@ -3,7 +3,7 @@
 import { after } from 'next/server';
 import { redirect } from 'next/navigation';
 import { headers } from 'next/headers';
-import { acceptInvite, changePassword, createApiToken, createInvite, deleteSession, login, register, revokeApiToken, setRegistration } from '../src/auth.ts';
+import { acceptInvite, changePassword, clientIp, createApiToken, createInvite, deleteSession, login, register, revokeApiToken, setRegistration } from '../src/auth.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
 import { createProject, deleteAccount, deleteProject, removeVolume, setBuild, setEnv, setVolume, startDeploy, unsetEnv } from '../src/projects.ts';
@@ -25,7 +25,7 @@ const withError = (path: string, err: unknown, section?: string, value?: string)
 export async function loginAction(form: FormData) {
   let token: string | undefined;
   try {
-    token = await login(field(form, 'email'), field(form, 'password'), (await headers()).get('x-real-ip') ?? undefined);
+    token = await login(field(form, 'email'), field(form, 'password'), clientIp(await headers()));
   } catch (err) {
     return withError('/login', err);
   }
@@ -57,7 +57,7 @@ export async function registerAction(form: FormData) {
   try {
     result = await register(
       { email: field(form, 'email'), name: field(form, 'name'), password: field(form, 'password') },
-      (await headers()).get('x-real-ip') ?? undefined,
+      clientIp(await headers()),
     );
     if ('invite' in result) {
       const link = `${process.env.SHIPLI_APP_URL ?? 'http://localhost:3000'}/invite/${result.invite}`;

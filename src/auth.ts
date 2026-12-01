@@ -1,4 +1,5 @@
 import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
+import { BlockList, isIP } from 'node:net';
 import { promisify } from 'node:util';
 import { sql } from './db.ts';
 import { validateName } from './deploy.ts';
@@ -57,7 +58,24 @@ function blocked(key: string, max: number, now: number): boolean {
 
 export const loginBlocked = (email: string, now = Date.now()) => blocked(email, MAX_FAILURES, now);
 
-/** ip: echte Client-IP (X-Real-Ip von Traefik, seit dem PROXY-Protokoll vom alten Traefik verlässlich). */
+/**
+ * Echte Client-IP: X-Real-Ip von Traefik, ausser die Verbindung kommt von einem Proxy aus SHIPLI_TRUSTED_IPS ohne
+ * PROXY-Protokoll (Cloudflare-Tunnel); dann steht sie in Cf-Connecting-Ip. Von allen anderen wäre der Header gefälscht.
+ */
+export function clientIp(h: { get(name: string): string | null }, trusted = process.env.SHIPLI_TRUSTED_IPS || '[]'): string | undefined {
+  const real = h.get('x-real-ip') ?? undefined;
+  const cf = h.get('cf-connecting-ip');
+  if (!real || !cf || !isIP(real) || !isIP(cf)) return real;
+  const family = (ip: string) => (isIP(ip) === 6 ? 'ipv6' : 'ipv4');
+  const proxies = new BlockList();
+  for (const cidr of JSON.parse(trusted) as string[]) {
+    const [ip, bits] = cidr.split('/');
+    proxies.addSubnet(ip, Number(bits ?? (family(ip) === 'ipv6' ? 128 : 32)), family(ip));
+  }
+  return proxies.check(real, family(real)) ? cf : real;
+}
+
+/** ip: echte Client-IP, siehe clientIp. */
 export async function login(email: string, password: string, ip?: string, now = Date.now()): Promise<string | undefined> {
   email = email.trim().toLowerCase();
   const keys = [email, ...(ip ? [`ip:${ip}`] : [])];

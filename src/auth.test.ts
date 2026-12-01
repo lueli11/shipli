@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { acceptInvite, changePassword, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userBySession, verifyPassword } from './auth.ts';
+import { acceptInvite, changePassword, clientIp, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userBySession, verifyPassword } from './auth.ts';
 import { createProject, getDeployment, getProject, listProjects, startDeploy } from './projects.ts';
 import { sql } from './db.ts';
 
@@ -108,4 +108,15 @@ test('Registrierung folgt der Einstellung im Admin', db, async () => {
   } finally {
     await setRegistration(before, true);
   }
+});
+
+test('clientIp glaubt Cf-Connecting-Ip nur vom Tunnel', () => {
+  const trusted = '["10.11.5.41/32", "10.11.5.44/31"]';
+  const h = (real: string, cf?: string) => new Headers({ 'x-real-ip': real, ...(cf && { 'cf-connecting-ip': cf }) });
+  assert.equal(clientIp(h('10.11.5.45', '203.0.113.9'), trusted), '203.0.113.9');
+  assert.equal(clientIp(h('10.11.5.41', '2001:db8::1'), trusted), '2001:db8::1');
+  assert.equal(clientIp(h('198.51.100.4', '203.0.113.9'), trusted), '198.51.100.4');
+  assert.equal(clientIp(h('10.11.5.45'), trusted), '10.11.5.45');
+  assert.equal(clientIp(h('10.11.5.45', 'kein-ip'), trusted), '10.11.5.45');
+  assert.equal(clientIp(h('10.11.5.45', '203.0.113.9'), '[]'), '10.11.5.45');
 });

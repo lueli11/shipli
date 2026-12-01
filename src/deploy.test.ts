@@ -121,6 +121,9 @@ test('Dockerfile-Build: Pfad, Kontext, Stage und Variablen als Build-Argumente',
   assert.equal(pod.initContainers[0].env.find((e: { name: string }) => e.name === 'SHIPLI_DOCKERFILE')!.value, 'docker/web.Dockerfile');
   const railpack = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
   assert.equal(railpack.containers[0].env.find((e: { name: string }) => e.name === 'SHIPLI_BUILD_ARGS')!.value, '');
+  // Repo holen gilt für beide Build-Arten, nur Railpack hängt am if (Fehler bis 01.12.2026: Dockerfile-Builds ohne Code)
+  const script = pod.initContainers[0].command[2] as string;
+  assert.ok(script.indexOf('git fetch') < script.indexOf('if [ -z "$SHIPLI_DOCKERFILE" ]'));
 });
 
 test('Dockerfile-Pfade bleiben im Repo', () => {

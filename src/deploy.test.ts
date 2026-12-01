@@ -126,6 +126,11 @@ test('Dockerfile-Build: Pfad, Kontext, Stage und Variablen als Build-Argumente',
   assert.ok(script.indexOf('git fetch') < script.indexOf('if [ -z "$SHIPLI_DOCKERFILE" ]'));
 });
 
+test('Ordner ist für Images mit eigenem USER beschreibbar', () => {
+  const dep = appManifests({ ...ok, volume: { path: '/app/data', mib: 256 } }, 'f'.repeat(40)).find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { securityContext: { fsGroup?: number } } } } };
+  assert.equal(dep.spec.template.spec.securityContext.fsGroup, 1000);
+});
+
 test('Dockerfile-Pfade bleiben im Repo', () => {
   validateBuild({ type: 'dockerfile', file: 'Dockerfile', context: '.' });
   for (const bad of [{ file: '../x', context: '.' }, { file: '/etc/passwd', context: '.' }, { file: 'Dockerfile', context: 'a/../..' }, { file: 'Dockerfile', context: '.', target: '-x' }]) {

@@ -318,7 +318,8 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
             // Railpack-Images laufen als root und Apps schreiben in /app (z. B. jass-app nach /app/data). Mit eigenem
             // User-Namespace ist root im Container auf dem Host eine unprivilegierte UID, das lässt PSA restricted zu
             hostUsers: false,
-            securityContext: { seccompProfile: { type: 'RuntimeDefault' } },
+            // fsGroup: Kubelet gibt den Ordner dieser Gruppe, sonst schreibt ein Image mit USER (z. B. node) nicht hinein
+            securityContext: { seccompProfile: { type: 'RuntimeDefault' }, fsGroup: 1000 },
             // fällt ein Node aus, nach 30 s statt 5 min auf einem anderen starten (Longhorn hängt den Ordner dann um)
             tolerations: ['not-ready', 'unreachable'].map((t) => ({ key: `node.kubernetes.io/${t}`, operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 30 })),
             // ScheduleAnyway: mit DoNotSchedule fände der Ersatz-Pod keinen Platz, solange ein Node ausgefallen ist (oder es nur einen gibt)

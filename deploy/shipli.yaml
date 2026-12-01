@@ -138,6 +138,9 @@ spec:
               valueFrom: { secretKeyRef: { name: shipli-admin, key: password, optional: true } }
           ports: [{ containerPort: 3000 }]
           readinessProbe: { httpGet: { path: /login, port: 3000 }, periodSeconds: 5 }
+          # Traefik nimmt den Pod erst ein paar Sekunden nach dem Stopp-Signal aus der Liste; so lange noch antworten
+          # (gemessen 01.12.2026 ohne: 2 von 151 Anfragen beim Release verloren)
+          lifecycle: { preStop: { sleep: { seconds: 8 } } }
           resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 1Gi } }
 ---
 # Node leeren (Updates, longhorn) nimmt nie beide Replikas gleichzeitig weg

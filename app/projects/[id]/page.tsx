@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation';
 import { runtimeLog } from '../../../src/deploy.ts';
 import { getDeployment, getProject, listDeployments, listEnvKeys } from '../../../src/projects.ts';
-import { addDomainAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, setBuildAction, setEnvAction, setVolumeAction, unsetEnvAction } from '../../actions.ts';
+import { addDomainAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, setBuildAction, setEnvAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
 import { requireUser } from '../../session.ts';
 import { ErrorBox } from '../../error-box.tsx';
 import { Status } from '../../status.tsx';
@@ -70,10 +70,20 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5"><Status status={deployments[0]?.status ?? null} /></span>
           {project.replicas > 1 && <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5 text-sm">Cluster · 2 Kopien</span>}
+          {project.stopped && <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5 text-sm">Gestoppt</span>}
           <form action={deployAction}>
             <input type="hidden" name="projectId" value={project.id} />
             <Submit className="btn-primary" busy="Startet …">Jetzt deployen</Submit>
           </form>
+          {project.url && (
+            <form action={stopAction}>
+              <input type="hidden" name="projectId" value={project.id} />
+              <input type="hidden" name="stop" value={project.stopped ? '0' : '1'} />
+              {project.stopped
+                ? <Submit className="btn" busy="Startet …">Starten</Submit>
+                : <Submit className="btn" busy="Stoppt …">Stoppen</Submit>}
+            </form>
+          )}
         </div>
       </PageHead>
       {errorIn()}

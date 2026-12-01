@@ -2,7 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { acceptInvite, changePassword, clientIp, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userBySession, verifyPassword } from './auth.ts';
-import { createProject, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy } from './projects.ts';
+import { createProject, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush } from './projects.ts';
 import { sql } from './db.ts';
 
 const db = { skip: !process.env.DATABASE_URL && 'DATABASE_URL fehlt' };
@@ -71,6 +71,15 @@ test('Deploy ohne Lebenszeichen gibt das Projekt nach 2 min frei', db, async () 
   await sql`UPDATE deployments SET alive_at = now() - interval '3 minutes' WHERE id = ${dep}`;
   await failStaleDeploys();
   assert.equal((await getDeployment(u.id, dep))!.status, 'failed');
+});
+
+test('Push startet gestoppte Projekte nicht', db, async () => {
+  const u = await newUser('stopp');
+  const repo = `https://github.com/t${suffix}/stopp`;
+  const id = await createProject(u, 'app', repo);
+  await sql`UPDATE projects SET stopped = true WHERE id = ${id}`;
+  assert.equal((await startDeploysForPush(u.id, `t${suffix}/stopp`, 'a'.repeat(40))).length, 0);
+  assert.equal((await getProject(u.id, id))!.stopped, true);
 });
 
 test('Passwort ändern: altes nötig, andere Geräte abgemeldet, eigene Session bleibt', db, async () => {

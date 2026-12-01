@@ -1,6 +1,6 @@
 import { Writable } from 'node:stream';
 import { sql } from './db.ts';
-import { deploy, FAIL, imageBytes, removeApp, removeNamespace, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { deploy, FAIL, imageBytes, removeApp, removeNamespace, scaleApp, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { githubApp, installationToken } from './github.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, type User } from './auth.ts';
@@ -8,13 +8,13 @@ import { checkStorage, getLimits } from './limits.ts';
 
 // Jede Abfrage filtert nach user_id: das ist die Grenze zwischen den Usern (bei Kubero fehlte genau das)
 
-export type Project = { id: number; name: string; repo: string; status: string | null; url: string | null };
+export type Project = { id: number; name: string; repo: string; status: string | null; url: string | null; stopped: boolean };
 export type Deployment = { id: number; status: 'building' | 'done' | 'failed'; sha: string | null; url: string | null; log: string; created_at: Date };
 
 /** live: Adresse zum Öffnen, die Hauptdomain wenn sie ein Zertifikat hat, sonst die Shipli-Adresse; nur wenn je ein Deploy klappte. */
 export async function listProjects(userId: number): Promise<(Project & { live: string | null; deployment_id: number | null })[]> {
   return sql<(Project & { live: string | null; deployment_id: number | null })[]>`
-    SELECT p.id, p.name, p.repo, d.status, d.url, d.id AS deployment_id,
+    SELECT p.id, p.name, p.repo, p.stopped, d.status, d.url, d.id AS deployment_id,
       CASE WHEN ok.url IS NOT NULL THEN coalesce('https://' || dom.name, ok.url) END AS live
     FROM projects p
     LEFT JOIN LATERAL (SELECT id, status, url FROM deployments WHERE project_id = p.id ORDER BY id DESC LIMIT 1) d ON true
@@ -27,12 +27,12 @@ export async function listProjects(userId: number): Promise<(Project & { live: s
 const isId = (n: number) => Number.isSafeInteger(n) && n > 0;
 
 type ProjectDetails = Project & { google_verification: string | null; volume_path: string | null; volume_mib: number | null;
-  dockerfile: string | null; docker_context: string | null; docker_target: string | null; replicas: number };
+  dockerfile: string | null; docker_context: string | null; docker_target: string | null; replicas: number; stopped: boolean };
 
 export async function getProject(userId: number, projectId: number): Promise<ProjectDetails | undefined> {
   if (!isId(projectId)) return undefined;
   const [p] = await sql<ProjectDetails[]>`
-    SELECT p.id, p.name, p.repo, p.google_verification, p.volume_path, p.volume_mib, p.dockerfile, p.docker_context, p.docker_target, p.replicas, d.status, d.url FROM projects p
+    SELECT p.id, p.name, p.repo, p.google_verification, p.volume_path, p.volume_mib, p.dockerfile, p.docker_context, p.docker_target, p.replicas, p.stopped, d.status, d.url FROM projects p
     LEFT JOIN LATERAL (SELECT status, url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) d ON true
     WHERE p.id = ${projectId} AND p.user_id = ${userId}`;
   return p;
@@ -130,11 +130,21 @@ export async function startDeploy(user: User, projectId: number, sha?: string): 
   return { id, run: () => runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, sha, volume, build, replicas: project.replicas }) };
 }
 
-/** Push-Webhook: alle Projekte des Users (dem die App gehört) mit diesem Repo neu deployen. */
+/** Stoppen: Deployment auf 0 Pods, ein Push startet es nicht wieder. Starten: so viele Pods wie die Betriebsart, ein
+ * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). */
+export async function setStopped(user: User, projectId: number, stopped: boolean): Promise<void> {
+  const project = await getProject(user.id, projectId);
+  if (!project) throw new Error('Projekt nicht gefunden');
+  // zuerst im Cluster: schlägt das fehl, stimmt die Anzeige weiter
+  await scaleApp(user.name, project.name, stopped ? 0 : project.replicas);
+  await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+}
+
+/** Push-Webhook: alle Projekte des Users (dem die App gehört) mit diesem Repo neu deployen, ausser gestoppte. */
 export async function startDeploysForPush(userId: number, repoFullName: string, sha: string) {
   const rows = await sql<(User & { project_id: number })[]>`
     SELECT u.id, u.email, u.name, p.id AS project_id FROM projects p JOIN users u ON u.id = p.user_id
-    WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repoFullName})`;
+    WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repoFullName}) AND NOT p.stopped`;
   const started = [];
   for (const { project_id, ...user } of rows) {
     try {
@@ -240,6 +250,8 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   flush();
   await chain;
   await sql`UPDATE deployments SET status = ${result.status}, sha = ${result.sha ?? null}, url = ${result.url ?? null}, finished_at = now() WHERE id = ${id}`;
+  // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder
+  if (result.status === 'done') await sql`UPDATE projects SET stopped = false WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
   if (result.sha) {
     // nur für „Nutzung“; fehlt die Grösse, zählt das Image bis zum nächsten Deploy nicht zum Speicher
     await imageBytes(input.user, input.project, result.sha)

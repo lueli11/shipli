@@ -4,7 +4,7 @@ import { McpServer, WebStandardStreamableHTTPServerTransport } from '@modelconte
 import { z } from 'zod';
 import { sql } from './db.ts';
 import { clientIp, userByApiToken, type TokenUser } from './auth.ts';
-import { createProject, getDeployment, getProject, listEnvKeys, listProjects, setEnv, startDeploy, unsetEnv } from './projects.ts';
+import { createProject, getDeployment, getProject, listEnvKeys, listProjects, setEnv, setStopped, startDeploy, unsetEnv } from './projects.ts';
 import { runtimeLog } from './deploy.ts';
 import { addDomains, checkDomains, googleFileFromContent, listDomains, normalizeDomain, setGoogleVerification, setPrimaryDomain, withWww, type DomainState } from './domains.ts';
 import { githubApp, listRepos } from './github.ts';
@@ -91,7 +91,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     });
 
   tool('list_projects', 'Eigene Projekte mit Adresse und letztem Deploy (ID für get_deploy_status und get_build_log).', {}, async () =>
-    (await listProjects(user.id)).map((p) => ({ id: p.id, name: p.name, repo: p.repo, adresse: p.live, letzter_deploy: p.deployment_id && { id: p.deployment_id, status: p.status } })), true);
+    (await listProjects(user.id)).map((p) => ({ id: p.id, name: p.name, repo: p.repo, adresse: p.live, gestoppt: p.stopped, letzter_deploy: p.deployment_id && { id: p.deployment_id, status: p.status } })), true);
 
   tool('list_repos', 'Repos, die die GitHub App des Users freigibt (auch private). Ohne App gehen nur öffentliche Repos.', {}, async () => {
     const app = await githubApp(user.id);
@@ -109,9 +109,23 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     project_id: projectId,
   }, async ({ project_id }) => {
     const deployment = await startDeploy(user, project_id);
-    // shortcut: wie deployAction läuft der Build im Prozess von Next.js; mit mehreren Replikas eine Queue
+    // wie deployAction im Prozess dieser Replika; fällt sie aus, gibt failStaleDeploys das Projekt nach 2 min frei
     background(deployment.run);
     return { deployment_id: deployment.id, status: 'building' };
+  });
+
+  tool('stop_project', 'Stoppt die App (0 Pods, Adresse antwortet mit 503). Ordner, Domains und Variablen bleiben; ein Push auf GitHub startet sie nicht wieder, start_project oder deploy schon.', {
+    project_id: projectId,
+  }, async ({ project_id }) => {
+    await setStopped(user, project_id, true);
+    return { project_id, gestoppt: true };
+  });
+
+  tool('start_project', 'Startet eine gestoppte App mit der letzten deployten Version, ohne neuen Build.', {
+    project_id: projectId,
+  }, async ({ project_id }) => {
+    await setStopped(user, project_id, false);
+    return { project_id, gestoppt: false };
   });
 
   tool('get_deploy_status', `Stand eines Deploys: building, done oder failed, dazu Commit und Adresse. Wartet bis zu ${WAIT_MS / 1000} s, solange building; ein Build dauert 1 bis 10 min, dann einfach wieder aufrufen.`, {

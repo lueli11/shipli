@@ -180,3 +180,6 @@ CREATE INDEX IF NOT EXISTS login_failures_key_at ON login_failures (key, at);
 
 -- Lebenszeichen der Replika, die den Deploy ausführt; bleibt es aus (Node weg), gilt der Deploy nach 2 min als abgebrochen
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS alive_at timestamptz NOT NULL DEFAULT now();
+
+-- gestoppt: Deployment auf 0 Pods, alles andere bleibt (Ordner, Domains, Variablen); ein Push startet sie nicht
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS stopped boolean NOT NULL DEFAULT false;

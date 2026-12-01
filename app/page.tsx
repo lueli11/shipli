@@ -40,7 +40,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
                     {p.live.replace(/^https?:\/\//, '')} ↗
                   </a>
                 )}
-                <Status status={p.status} />
+                {p.stopped ? <span className="text-sm text-muted">Gestoppt</span> : <Status status={p.status} />}
               </div>
             </li>
           ))}

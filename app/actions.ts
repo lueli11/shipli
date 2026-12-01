@@ -6,7 +6,7 @@ import { headers } from 'next/headers';
 import { acceptInvite, changePassword, clientIp, createApiToken, createInvite, deleteSession, login, register, revokeApiToken, setRegistration } from '../src/auth.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
-import { createProject, deleteAccount, deleteProject, removeVolume, setBuild, setEnv, setVolume, startDeploy, unsetEnv } from '../src/projects.ts';
+import { createProject, deleteAccount, deleteProject, removeVolume, setBuild, setEnv, setStopped, setVolume, startDeploy, unsetEnv } from '../src/projects.ts';
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
 import { usage } from '../src/metrics.ts';
@@ -102,9 +102,21 @@ export async function deployAction(form: FormData) {
   } catch (err) {
     return withError(`/projects/${projectId}`, err);
   }
-  // shortcut: der Build läuft im Prozess von Next.js; startet der Server neu, bleibt er als "building" stehen (räumt startDeploy nach 20 min auf). Mit mehreren Replikas eine Queue einführen.
+  // der Build läuft im Prozess dieser Replika; fällt sie aus, gibt failStaleDeploys das Projekt nach 2 min frei
   after(deployment.run);
   redirect(`/projects/${projectId}?deployment=${deployment.id}`);
+}
+
+/** stop=1 stoppt, sonst starten */
+export async function stopAction(form: FormData) {
+  const user = await requireUser();
+  const projectId = Number(field(form, 'projectId'));
+  try {
+    await setStopped(user, projectId, field(form, 'stop') === '1');
+  } catch (err) {
+    return withError(`/projects/${projectId}`, err);
+  }
+  redirect(`/projects/${projectId}`);
 }
 
 export async function setEnvAction(form: FormData) {

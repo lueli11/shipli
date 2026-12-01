@@ -89,7 +89,7 @@ test('Genau diese Tools, kein Löschen', db, async () => {
   const { tools } = JSON.parse((await rpc(token, 'tools/list')).body).result;
   assert.deepEqual(tools.map((t: { name: string }) => t.name).sort(), [
     'add_domain', 'create_project', 'deploy', 'get_build_log', 'get_deploy_status', 'get_domain_status', 'get_runtime_log',
-    'list_projects', 'list_repos', 'set_env', 'set_google_verification', 'set_primary_domain', 'unset_env',
+    'list_projects', 'list_repos', 'set_env', 'set_google_verification', 'set_primary_domain', 'start_project', 'stop_project', 'unset_env',
   ]);
   assert.ok(!tools.some((t: { name: string; description: string }) => /delete|remove/i.test(t.name)));
 });
@@ -107,6 +107,8 @@ test('User A sieht und ändert keine Projekte von B', db, async () => {
     ['set_env', { project_id: bProject, key: 'X', value: 'y' }],
     ['unset_env', { project_id: bProject, key: 'B_KEY' }],
     ['deploy', { project_id: bProject }],
+    ['stop_project', { project_id: bProject }],
+    ['start_project', { project_id: bProject }],
     ['add_domain', { project_id: bProject, domain: `m${suffix}.example.com` }],
     ['get_domain_status', { project_id: bProject }],
     ['set_primary_domain', { project_id: bProject, domain: 'x.example.com' }],

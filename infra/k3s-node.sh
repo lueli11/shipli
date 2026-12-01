@@ -18,6 +18,9 @@ secret k3s-token | run 'sudo install -d -m 700 /etc/rancher/k3s && sudo tee /etc
   echo "tls-san: [$SHIPLI_API_VIP]"
   # Pods eines toten Nodes nach 30 s statt 5 min woanders neu starten (alles läuft nur einmal)
   echo "kube-apiserver-arg: [default-not-ready-toleration-seconds=30, default-unreachable-toleration-seconds=30]"
+  # toter Node nach 20 s statt etwa 70 s erkannt: erst dann nimmt Kubernetes seine Pods aus den Services und
+  # CloudNativePG schaltet den Primary um (Ausfalltest 01.12.2026: Oberfläche 2:13 min weg)
+  echo "kube-controller-manager-arg: [node-monitor-grace-period=20s]"
   echo "disable: [servicelb, local-storage]"   # LoadBalancer-IPs vergibt kube-vip, Speicher kommt von Longhorn
   echo 'write-kubeconfig-mode: "0600"'
   echo "token-file: /etc/rancher/k3s/token"

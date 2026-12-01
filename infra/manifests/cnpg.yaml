@@ -11,8 +11,14 @@ spec:
   targetNamespace: cnpg-system
   createNamespace: true
   valuesContent: |-
-    # Operator weg heisst nur: kein Failover, solange er neu startet; die Datenbank läuft weiter
-    replicaCount: 1
+    # zwei, auf verschiedenen Nodes: ohne Operator schaltet niemand um. Mit einem lag er beim Ausfalltest am 01.12.2026
+    # auf demselben Node wie der Primary, die DB war dadurch 2 min weg statt Sekunden
+    replicaCount: 2
+    affinity:
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - topologyKey: kubernetes.io/hostname
+            labelSelector: { matchLabels: { app.kubernetes.io/name: cloudnative-pg } }
     tolerations:
       - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
       - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }

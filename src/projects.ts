@@ -102,14 +102,20 @@ export async function getDeployment(userId: number, deploymentId: number): Promi
   return d;
 }
 
+/**
+ * Deploys, deren Replika kein Lebenszeichen mehr schickt (Node ausgefallen, Pod hart beendet), als abgebrochen
+ * markieren; sonst sperrt der Eintrag "building" das Projekt. Der Build-Job im Cluster läuft eventuell noch fertig.
+ */
+export const failStaleDeploys = () => sql`UPDATE deployments SET status = 'failed', finished_at = now(),
+  log = log || ${'\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n'}
+  WHERE status = 'building' AND alive_at < now() - interval '2 minutes'`;
+
 /** Legt den Deploy an und gibt eine Funktion zurück, die ihn ausführt (für after()). */
 export async function startDeploy(user: User, projectId: number, sha?: string): Promise<{ id: number; run: () => Promise<void> }> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   await checkStorage(user.id);
-  // Der Build-Job bricht nach 15 min ab; ein älterer "building"-Eintrag stammt von einem abgestürzten Server
-  await sql`UPDATE deployments SET status = 'failed', finished_at = now(), log = log || ${'\nAbgebrochen (Server neu gestartet?)\n'}
-    WHERE project_id = ${projectId} AND status = 'building' AND created_at < now() - interval '20 minutes'`;
+  await failStaleDeploys();
   let id: number;
   try {
     [{ id }] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${projectId}) RETURNING id`;
@@ -210,6 +216,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   };
   const out = new Writable({ write(chunk, _enc, cb) { pending += chunk.toString(); cb(); } });
   const timer = setInterval(flush, 1000);
+  const beat = setInterval(() => void sql`UPDATE deployments SET alive_at = now() WHERE id = ${id}`.catch(() => {}), 20_000);
   let result: { status: 'done' | 'failed'; sha?: string; url?: string };
   try {
     const env = await sql<{ key: string; value: string }[]>`SELECT e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
@@ -229,6 +236,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
     result = { status: 'failed' };
   }
   clearInterval(timer);
+  clearInterval(beat);
   flush();
   await chain;
   await sql`UPDATE deployments SET status = ${result.status}, sha = ${result.sha ?? null}, url = ${result.url ?? null}, finished_at = now() WHERE id = ${id}`;

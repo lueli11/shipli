@@ -1,35 +1,150 @@
-# Registry für die Builds. Pods schieben nach zot.zot.svc:5000, containerd holt über localhost:30500 (NodePort).
+# Registry für die Builds, doppelt: zwei Instanzen auf verschiedenen Nodes, jede mit eigenem Volume; sie gleichen sich
+# gegenseitig ab (Sync in src/zot-sync.ts). Fällt eine aus, liefert die andere.
+# Pods schieben nach zot.zot.svc:5000, containerd holt über localhost:30500 (NodePort).
 # Ohne Anmeldung geht nichts; Konten und Konfiguration (src/zot-config.json) legt scripts/zot-sync.ts an.
-# Aufräumen (in infra/zot-config.json): pro Repo die 5 neuesten Tags plus buildcache; Apps laufen per Digest, darum bleiben auch die 3
+# Aufräumen (in src/zot-config.json, je Instanz): pro Repo die 5 neuesten Tags plus buildcache; Apps laufen per Digest, darum bleiben auch die 3
 # neuesten Images ohne Tag (ein fehlgeschlagener Deploy darf der laufenden App das Image nicht wegnehmen).
 # shortcut: Repos gelöschter Projekte behalten so ihre letzten 5 Images; löschen bräuchte ein zot-Konto mit delete für Shipli
-apiVersion: helm.cattle.io/v1
-kind: HelmChart
+apiVersion: v1
+kind: Namespace
 metadata:
   name: zot
-  namespace: kube-system
+---
+# Builds schieben hierher, containerd holt über den NodePort. ClientIP: ein Upload besteht aus mehreren Anfragen, die
+# alle bei derselben Instanz landen müssen (die Upload-Session kennt nur sie)
+apiVersion: v1
+kind: Service
+metadata:
+  name: zot
+  namespace: zot
 spec:
-  repo: https://zotregistry.dev/helm-charts
-  chart: zot
-  version: 0.1.131
-  targetNamespace: zot
-  createNamespace: true
-  valuesContent: |-
-    # toter Node: nach 30 s statt 5 min umziehen, sonst warten alle Apps so lange auf ihr Image
-    tolerations:
-      - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
-      - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
-    service:
-      type: NodePort
-      port: 5000
-      nodePort: 30500
-    persistence: true
-    pvc:
-      create: true
-      storage: 20Gi
-    # config.json und htpasswd kommen aus dem Secret zot-zugang (scripts/zot-sync.ts); beides in einem Secret,
-    # damit Konto und Recht gleichzeitig ankommen. zot lädt neu, sobald sich config.json ändert (kein Neustart).
-    mountConfig: false
-    externalSecrets:
-      - secretName: zot-zugang
-        mountPath: /etc/zot
+  type: NodePort
+  sessionAffinity: ClientIP
+  selector: { app: zot }
+  ports: [{ port: 5000, nodePort: 30500 }]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  # Name aus der Zeit mit dem Helm-Chart (StatefulSet zot), damit Instanz 0 die vorhandenen Images behält
+  name: zot-pvc-zot-0
+  namespace: zot
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 20Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zot-0
+  namespace: zot
+spec:
+  selector: { app: zot, zot/instanz: "0" }
+  ports: [{ port: 5000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zot-0
+  namespace: zot
+spec:
+  replicas: 1
+  # ein Volume (RWO) hängt nur an einem Pod: erst den alten stoppen
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: zot, zot/instanz: "0" } }
+  template:
+    metadata: { labels: { app: zot, zot/instanz: "0" } }
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - { topologyKey: kubernetes.io/hostname, labelSelector: { matchLabels: { app: zot } } }
+      # toter Node: nach 30 s auf einem anderen starten (Longhorn hängt das Volume um); die andere Instanz übernimmt solange
+      tolerations:
+        - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+        - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+      containers:
+        - name: zot
+          image: ghcr.io/project-zot/zot:v2.1.23
+          args: [serve, /etc/zot/config.json]
+          ports: [{ containerPort: 5000 }]
+          startupProbe: { httpGet: { path: /startupz, port: 5000 }, periodSeconds: 5, failureThreshold: 60 }
+          readinessProbe: { httpGet: { path: /readyz, port: 5000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /livez, port: 5000 }, periodSeconds: 10 }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 1Gi } }
+          volumeMounts:
+            - { name: daten, mountPath: /var/lib/registry }
+            - { name: zugang, mountPath: /etc/zot }
+      volumes:
+        - { name: daten, persistentVolumeClaim: { claimName: zot-pvc-zot-0 } }
+        # Konten und Konfiguration von scripts/zot-sync.ts; zot lädt neu, sobald das Kubelet die Dateien tauscht
+        - name: zugang
+          secret:
+            secretName: zot-zugang
+            items:
+              - { key: config-0.json, path: config.json }
+              - { key: htpasswd, path: htpasswd }
+              - { key: sync-auth.json, path: sync-auth.json }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  # Name aus der Zeit mit dem Helm-Chart (StatefulSet zot), damit Instanz 0 die vorhandenen Images behält
+  name: zot-pvc-zot-1
+  namespace: zot
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 20Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zot-1
+  namespace: zot
+spec:
+  selector: { app: zot, zot/instanz: "1" }
+  ports: [{ port: 5000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zot-1
+  namespace: zot
+spec:
+  replicas: 1
+  # ein Volume (RWO) hängt nur an einem Pod: erst den alten stoppen
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: zot, zot/instanz: "1" } }
+  template:
+    metadata: { labels: { app: zot, zot/instanz: "1" } }
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - { topologyKey: kubernetes.io/hostname, labelSelector: { matchLabels: { app: zot } } }
+      # toter Node: nach 30 s auf einem anderen starten (Longhorn hängt das Volume um); die andere Instanz übernimmt solange
+      tolerations:
+        - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+        - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+      containers:
+        - name: zot
+          image: ghcr.io/project-zot/zot:v2.1.23
+          args: [serve, /etc/zot/config.json]
+          ports: [{ containerPort: 5000 }]
+          startupProbe: { httpGet: { path: /startupz, port: 5000 }, periodSeconds: 5, failureThreshold: 60 }
+          readinessProbe: { httpGet: { path: /readyz, port: 5000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /livez, port: 5000 }, periodSeconds: 10 }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 1Gi } }
+          volumeMounts:
+            - { name: daten, mountPath: /var/lib/registry }
+            - { name: zugang, mountPath: /etc/zot }
+      volumes:
+        - { name: daten, persistentVolumeClaim: { claimName: zot-pvc-zot-1 } }
+        # Konten und Konfiguration von scripts/zot-sync.ts; zot lädt neu, sobald das Kubelet die Dateien tauscht
+        - name: zugang
+          secret:
+            secretName: zot-zugang
+            items:
+              - { key: config-1.json, path: config.json }
+              - { key: htpasswd, path: htpasswd }
+              - { key: sync-auth.json, path: sync-auth.json }

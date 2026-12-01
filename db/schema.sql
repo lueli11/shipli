@@ -170,3 +170,13 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS docker_target text;
 
 -- Betriebsart: 1 = einzeln, 2 = Cluster (zwei Pods auf verschiedenen Nodes, übersteht den Ausfall eines Nodes)
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS replicas int NOT NULL DEFAULT 1 CHECK (replicas IN (1, 2));
+
+-- HA (zwei Replikas): Fehlversuche beim Login gemeinsam zählen, sonst hätte ein Angreifer pro Replika eigene Versuche
+CREATE TABLE IF NOT EXISTS login_failures (
+  key text NOT NULL,                 -- E-Mail oder "ip:<adresse>"
+  at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS login_failures_key_at ON login_failures (key, at);
+
+-- Lebenszeichen der Replika, die den Deploy ausführt; bleibt es aus (Node weg), gilt der Deploy nach 2 min als abgebrochen
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS alive_at timestamptz NOT NULL DEFAULT now();

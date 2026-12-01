@@ -36,8 +36,32 @@ export async function buildAccounts(users: string[], known: Map<string, string>,
   return { htpasswd: lines.join('\n') + '\n', config: JSON.stringify(config, null, 2), passwords };
 }
 
-export const dockerConfig = (registry: string, user: string, pw: string) =>
-  JSON.stringify({ auths: { [registry]: { username: `u-${user}`, password: pw, auth: Buffer.from(`u-${user}:${pw}`).toString('base64') } } });
+// zot läuft als zwei Instanzen mit eigenem Speicher (infra/manifests/zot.yaml). Builds schieben an beide (src/deploy.ts);
+// der Abgleich hier holt alle 2 min nach, was eine Instanz verpasst hat (Ausfall, Release-Images über den NodePort).
+// Kein onDemand: damit fragt jede Instanz bei jedem Abruf die andere nach Neuerem, die fragt zurück, und beide warten
+// bis zum Timeout (gemessen 01.12.2026; abschaltbar erst nach zot v2.1.23). buildcache nicht, sonst überschrieben sich
+// die Instanzen gegenseitig mit ihrem älteren Cache; User-Images haben den Commit als Tag.
+export const zotInstance = (i: number) => `zot-${i}.zot.svc.cluster.local:5000`;
+
+/** Konfiguration einer Instanz (0 oder 1) samt Sync von der anderen; Datei für zot ist config-<i>.json. */
+export function instanceConfig(config: string, i: number): string {
+  const c = JSON.parse(config);
+  c.extensions = { sync: { enable: true, credentialsFile: '/etc/zot/sync-auth.json', registries: [{
+    urls: [`http://${zotInstance(1 - i)}`], tlsVerify: false, onDemand: false, pollInterval: '2m', maxRetries: 3, retryDelay: '5s',
+    content: [{ prefix: 'shipli/**' }, { prefix: '**', tags: { regex: '^[0-9a-f]{40}$' } }],
+  }] } };
+  return JSON.stringify(c, null, 2);
+}
+
+/** Zugang für den Sync: puller darf alles lesen. */
+export const syncAuth = (pullerPassword: string) =>
+  JSON.stringify(Object.fromEntries([0, 1].map((i) => [zotInstance(i), { username: 'puller', password: pullerPassword }])), null, 2);
+
+/** Login für BuildKit: der Service (Cache) und jede zot-Instanz einzeln (Push an beide, src/deploy.ts). */
+export function dockerConfig(registry: string, user: string, pw: string): string {
+  const login = { username: `u-${user}`, password: pw, auth: Buffer.from(`u-${user}:${pw}`).toString('base64') };
+  return JSON.stringify({ auths: Object.fromEntries([registry, zotInstance(0), zotInstance(1)].map((r) => [r, login])) });
+}
 
 export function passwordFromDockerConfig(json: string): string | undefined {
   const auths = (JSON.parse(json) as { auths?: Record<string, { password?: string }> }).auths ?? {};

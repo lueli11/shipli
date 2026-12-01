@@ -2,7 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { acceptInvite, changePassword, clientIp, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userBySession, verifyPassword } from './auth.ts';
-import { createProject, getDeployment, getProject, listProjects, startDeploy } from './projects.ts';
+import { createProject, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy } from './projects.ts';
 import { sql } from './db.ts';
 
 const db = { skip: !process.env.DATABASE_URL && 'DATABASE_URL fehlt' };
@@ -10,6 +10,7 @@ const suffix = randomBytes(3).toString('hex');
 after(async () => {
   await sql`DELETE FROM users WHERE name LIKE ${'t' + suffix + '%'}`;
   await sql`DELETE FROM invites WHERE name LIKE ${'t' + suffix + '%'}`;
+  await sql`DELETE FROM login_failures WHERE key LIKE ${'%t' + suffix + '%'} OR key LIKE 'ip:203.0.113.%'`;
   await sql.end();
 });
 
@@ -61,6 +62,17 @@ test('User sieht und deployt keine fremden Projekte', db, async () => {
   await assert.rejects(startDeploy(a, id), /läuft schon/);
 });
 
+test('Deploy ohne Lebenszeichen gibt das Projekt nach 2 min frei', db, async () => {
+  const u = await newUser('stale');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const [{ id: dep }] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${id}) RETURNING id`;
+  await failStaleDeploys();
+  assert.equal((await getDeployment(u.id, dep))!.status, 'building');
+  await sql`UPDATE deployments SET alive_at = now() - interval '3 minutes' WHERE id = ${dep}`;
+  await failStaleDeploys();
+  assert.equal((await getDeployment(u.id, dep))!.status, 'failed');
+});
+
 test('Passwort ändern: altes nötig, andere Geräte abgemeldet, eigene Session bleibt', db, async () => {
   const name = `t${suffix}-pw`;
   const email = `${name}@example.com`;
@@ -85,6 +97,8 @@ test('Login-Sperre pro IP: viele E-Mails von derselben IP', db, async () => {
 });
 
 test('Registrierung folgt der Einstellung im Admin', db, async () => {
+  // die Drossel zählt in Postgres und überlebt den Testlauf; feste Test-IPs, also vorher leeren
+  await sql`DELETE FROM login_failures WHERE key LIKE 'reg:192.0.2.%'`;
   const before = await getRegistration();
   const name = `t${suffix}-reg`;
   const input = { email: `${name}@example.com`, name, password: 'langes-passwort' };

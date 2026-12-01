@@ -14,6 +14,14 @@ trap 'rm -rf "$tmp"' EXIT
 for f in manifests/*.yaml; do render "$f" > "$tmp/${f#manifests/}"; done
 
 if [ $apply = 1 ]; then
+  # zot lief bis Dezember 2026 als Helm-Chart. Erst ganz abbauen lassen: kämen die neuen Objekte gleichzeitig, löschte
+  # das Helm-Uninstall den neuen Service zot mit (gleicher Name). Das Volume zot-pvc-zot-0 bleibt und wird zu zot-0
+  if k -n kube-system get helmchart zot >/dev/null 2>&1; then
+    echo "zot: Helm-Chart wird abgebaut, Registry ist dafür etwa 1 min weg (laufende Apps merken nichts)"
+    ssh -o BatchMode=yes "$host" "echo '# zot: Umbau auf zwei Instanzen' | sudo tee $dir/zot.yaml >/dev/null"
+    k -n kube-system delete helmchart zot --wait=true --timeout=300s
+    for _ in $(seq 1 60); do [ -z "$(k -n zot get statefulset,service -l app.kubernetes.io/instance=zot -o name 2>/dev/null)" ] && break; sleep 5; done
+  fi
   tar -C "$tmp" -c . | ssh -o BatchMode=yes "$host" "sudo install -d $dir && sudo tar -C $dir -x --no-same-owner"
   echo "Kopiert nach $host:$dir: $(cd "$tmp" && echo *.yaml)"
   exit 0

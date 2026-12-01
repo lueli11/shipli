@@ -1,0 +1,18 @@
+# CloudNativePG: Postgres mit automatischem Failover, für die Datenbank von Shipli selbst (deploy/db.yaml)
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: cloudnative-pg
+  namespace: kube-system
+spec:
+  repo: https://cloudnative-pg.github.io/charts
+  chart: cloudnative-pg
+  version: 0.29.2
+  targetNamespace: cnpg-system
+  createNamespace: true
+  valuesContent: |-
+    # Operator weg heisst nur: kein Failover, solange er neu startet; die Datenbank läuft weiter
+    replicaCount: 1
+    tolerations:
+      - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+      - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }

@@ -80,58 +80,25 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: shipli }
 subjects: [{ kind: ServiceAccount, name: shipli, namespace: shipli-system }]
 ---
-apiVersion: v1
-kind: Service
-metadata:
-  name: postgres
-  namespace: shipli-system
-spec:
-  selector: { app: postgres }
-  ports: [{ port: 5432 }]
----
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: postgres
-  namespace: shipli-system
-spec:
-  serviceName: postgres
-  selector: { matchLabels: { app: postgres } }
-  template:
-    metadata: { labels: { app: postgres } }
-    spec:
-      # toter Node: nach 30 s statt 5 min umziehen (Longhorn hängt das Volume dann um)
-      tolerations:
-        - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
-        - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
-      containers:
-        - name: postgres
-          image: postgres:17.7-alpine3.22
-          env:
-            - { name: POSTGRES_USER, value: shipli }
-            - { name: POSTGRES_DB, value: shipli }
-            - { name: POSTGRES_PASSWORD, valueFrom: { secretKeyRef: { name: shipli-db, key: password } } }
-            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
-          ports: [{ containerPort: 5432 }]
-          readinessProbe: { exec: { command: [pg_isready, -U, shipli] }, periodSeconds: 5 }
-          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 512Mi } }
-          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
-  volumeClaimTemplates:
-    - metadata: { name: data }
-      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: shipli
   namespace: shipli-system
 spec:
-  replicas: 1 # Builds laufen im Prozess (after()), zwei Replikas würden sich nicht kennen
-  strategy: { type: Recreate }
+  # zwei Replikas auf verschiedenen Nodes. Ein Deploy läuft in der Replika, die ihn gestartet hat; fällt sie aus, gibt
+  # failStaleDeploys (src/projects.ts) das Projekt nach 2 min frei. Messung nur auf einer (Advisory Lock, src/metrics.ts)
+  replicas: 2
+  strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
   selector: { matchLabels: { app: shipli } }
   template:
     metadata: { labels: { app: shipli } }
     spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm: { topologyKey: kubernetes.io/hostname, labelSelector: { matchLabels: { app: shipli } } }
       # toter Node: nach 30 s statt 5 min umziehen (Longhorn hängt das Volume dann um)
       tolerations:
         - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
@@ -142,13 +109,16 @@ spec:
           image: ${SHIPLI_IMAGE}
           env:
             - { name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: shipli-db, key: password } } }
-            - { name: DATABASE_URL, value: "postgres://shipli:$(DB_PASSWORD)@postgres:5432/shipli" }
+            # shipli-db-rw zeigt immer auf den aktuellen Primary (CloudNativePG, deploy/db.yaml)
+            - { name: DATABASE_URL, value: "postgres://shipli:$(DB_PASSWORD)@shipli-db-rw:5432/shipli" }
             - { name: SHIPLI_APP_URL, value: "https://${SHIPLI_HOST}" }
             - { name: SHIPLI_DOMAIN, value: "${SHIPLI_DOMAIN}" }
             - { name: SHIPLI_DOMAIN_SCHEME, value: "${SHIPLI_DOMAIN_SCHEME}" }
             - { name: SHIPLI_TRUSTED_IPS, value: '${SHIPLI_TRUSTED_IPS}' }
             - { name: SHIPLI_BLOCKED_DOMAINS, value: "${SHIPLI_BLOCKED_DOMAINS}" }
             - { name: SHIPLI_REGISTRY_PUSH, value: "zot.zot.svc.cluster.local:5000" }
+            # beide Instanzen einzeln: nach dem Build holt sich jede das Image (src/deploy.ts replicateImage)
+            - { name: SHIPLI_REGISTRY_INSTANCES, value: "zot-0.zot.svc.cluster.local:5000 zot-1.zot.svc.cluster.local:5000" }
             - { name: SHIPLI_REGISTRY_PULL, value: "localhost:30500" }
             - { name: SHIPLI_PUBLIC_IP, value: "${SHIPLI_PUBLIC_IP}" }
             # zum Ausprobieren letsencrypt-staging (Rate-Limits: 5 Fehlversuche pro Stunde und Host)
@@ -169,6 +139,16 @@ spec:
           ports: [{ containerPort: 3000 }]
           readinessProbe: { httpGet: { path: /login, port: 3000 }, periodSeconds: 5 }
           resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { memory: 1Gi } }
+---
+# Node leeren (Updates, longhorn) nimmt nie beide Replikas gleichzeitig weg
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: shipli
+  namespace: shipli-system
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: shipli } }
 ---
 # zot-Konten pro User (scripts/zot-sync.ts). Eigener Service-Account, weil wer zot-zugang schreibt, Rechte in zot
 # vergibt; Shipli selbst darf das nicht. Kann dafür alle Secrets in shipli-builds lesen (RBAC filtert nicht nach Label).
@@ -233,7 +213,8 @@ spec:
           command: [node, scripts/zot-sync.ts]
           env:
             - { name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: shipli-db, key: password } } }
-            - { name: DATABASE_URL, value: "postgres://shipli:$(DB_PASSWORD)@postgres:5432/shipli" }
+            # shipli-db-rw zeigt immer auf den aktuellen Primary (CloudNativePG, deploy/db.yaml)
+            - { name: DATABASE_URL, value: "postgres://shipli:$(DB_PASSWORD)@shipli-db-rw:5432/shipli" }
             - { name: ZOT_RELEASE_PASSWORD, valueFrom: { secretKeyRef: { name: zot-konten, key: release } } }
             - { name: ZOT_PULLER_PASSWORD, valueFrom: { secretKeyRef: { name: zot-konten, key: puller } } }
           resources: { requests: { cpu: 10m, memory: 64Mi }, limits: { memory: 256Mi } }

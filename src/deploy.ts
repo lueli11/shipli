@@ -133,7 +133,7 @@ elif [ ! -f "/work/src/$SHIPLI_DOCKERFILE" ]; then
 fi
 `;
 
-export function buildJob(input: DeployInput, sha: string, secrets: { env: string; git?: string }) {
+export function buildJob(input: DeployInput, sha: string, secrets: { env: string; git?: string }, registries = [config.registryPush]) {
   const { user, project, repo, env = {}, build = { type: 'railpack' } } = input;
   const keys = Object.keys(env).sort();
   const docker = build.type === 'dockerfile' ? build : undefined;
@@ -204,7 +204,8 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               // ohne Hash baut Railpack bei geänderten Werten nicht neu
               ...(keys.length && !docker ? ['--opt', `build-arg:secrets-hash=${envHash(env)}`] : []),
               // shortcut: registry.insecure erlaubt HTTP, nötig für zot ohne TLS; mit TLS-zot entfernen
-              '--output', `type=image,name=${imageOf(config.registryPush, user, project, sha)},push=true,registry.insecure=true`,
+              // mehrere Namen in Anführungszeichen (CSV), dasselbe Image an jede Registry-Instanz
+              '--output', `type=image,"name=${registries.map((r) => imageOf(r, user, project, sha)).join(',')}",push=true,registry.insecure=true`,
               // BuildKit-State ist ein emptyDir, also Cache pro Projekt in zot; mode=max behält auch die Zwischenschritte (yarn install)
               '--export-cache', `type=registry,ref=${cacheOf(user, project)},mode=max,registry.insecure=true`,
               '--import-cache', `type=registry,ref=${cacheOf(user, project)},registry.insecure=true`,
@@ -424,6 +425,9 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   const batch = kc.makeApiClient(BatchV1Api);
   const ns = config.buildNamespace;
 
+  // vor den Secrets: ohne Registry gibt es nichts aufzuräumen
+  const targets = await pushTargets();
+  if (targets.down.length) out.write(`${STEP}Registry-Instanz ${targets.down.join(', ')} nicht erreichbar, sie holt das Image später nach\n`);
   const meta = { generateName: `build-${input.project}--${input.user}-`, namespace: ns, labels: labels(input.user, input.project) };
   const envSecret = await core.createNamespacedSecret({ namespace: ns, body: { metadata: meta, stringData: input.env ?? {} } });
   const gitSecret = input.gitToken
@@ -431,7 +435,7 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     : undefined;
   const job = await batch.createNamespacedJob({
     namespace: ns,
-    body: buildJob(input, sha, { env: envSecret.metadata!.name!, git: gitSecret?.metadata?.name }),
+    body: buildJob(input, sha, { env: envSecret.metadata!.name!, git: gitSecret?.metadata?.name }, targets.up),
   });
   const jobName = job.metadata!.name!;
   // Secrets hängen am Job und verschwinden mit ihm (ttlSecondsAfterFinished)
@@ -467,6 +471,21 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   const digest = digestOf(containerState(await core.readNamespacedPod({ name: podName, namespace: ns }), 'build')?.terminated?.message);
   if (!digest) throw new Error('Build ohne Digest');
   return digest;
+}
+
+/**
+ * zot läuft doppelt (infra/manifests/zot.yaml): der Build schiebt an jede Instanz, die gerade antwortet. Eine
+ * ausgefallene holt das Image später beim Abgleich nach (src/zot-sync.ts). Ohne SHIPLI_REGISTRY_INSTANCES (k3d) der
+ * eine Push-Registry.
+ */
+export async function pushTargets(): Promise<{ up: string[]; down: string[] }> {
+  const all = (process.env.SHIPLI_REGISTRY_INSTANCES ?? '').split(/\s+/).filter(Boolean);
+  if (!all.length) return { up: [config.registryPush], down: [] };
+  // /v2/ ohne Login antwortet 401: dann lebt die Instanz
+  const alive = await Promise.all(all.map((h) => fetch(`http://${h}/v2/`, { signal: AbortSignal.timeout(3000) }).then((r) => r.status === 401, () => false)));
+  const up = all.filter((_, i) => alive[i]);
+  if (!up.length) throw new Error('Keine Registry-Instanz erreichbar, Build abgebrochen. In ein paar Minuten nochmals versuchen.');
+  return { up, down: all.filter((_, i) => !alive[i]) };
 }
 
 export function digestOf(metadata: string | undefined): string | undefined {

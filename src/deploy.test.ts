@@ -131,6 +131,13 @@ test('Ordner ist für Images mit eigenem USER beschreibbar', () => {
   assert.equal(dep.spec.template.spec.securityContext.fsGroup, 1000);
 });
 
+test('Build schiebt dasselbe Image an jede erreichbare Registry-Instanz', () => {
+  const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }, ['zot-0:5000', 'zot-1:5000']).spec.template.spec;
+  const output = pod.containers[0].args[pod.containers[0].args.indexOf('--output') + 1];
+  // Anführungszeichen: BuildKit liest --output als CSV, sonst wäre der zweite Name ein eigenes Feld
+  assert.match(output, /^type=image,"name=zot-0:5000\/[^,]+:f{40},zot-1:5000\/[^,]+:f{40}",push=true/);
+});
+
 test('Dockerfile-Pfade bleiben im Repo', () => {
   validateBuild({ type: 'dockerfile', file: 'Dockerfile', context: '.' });
   for (const bad of [{ file: '../x', context: '.' }, { file: '/etc/passwd', context: '.' }, { file: 'Dockerfile', context: 'a/../..' }, { file: 'Dockerfile', context: '.', target: '-x' }]) {

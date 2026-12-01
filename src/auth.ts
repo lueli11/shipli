@@ -41,20 +41,20 @@ export async function deleteSession(token: string): Promise<void> {
   await sql`DELETE FROM sessions WHERE token_hash = ${sha256(token)}`;
 }
 
-// shortcut: Zähler im Speicher, gilt pro Prozess; mit mehreren Replikas nach Postgres oder Redis verschieben
-const failures = new Map<string, number[]>();
+// in Postgres, damit alle Replikas dieselben Fehlversuche sehen; alte Zeilen löscht die Messung (metrics.ts)
 const WINDOW_MS = 15 * 60_000;
 const MAX_FAILURES = 10;
 // pro IP grosszügiger: dahinter können mehrere Leute stecken (NAT), aber sie bremst das Durchprobieren vieler E-Mails
 const MAX_IP_FAILURES = 30;
 
-function blocked(key: string, max: number, now: number): boolean {
-  const recent = (failures.get(key) ?? []).filter((t) => now - t < WINDOW_MS);
-  // leere Einträge löschen, sonst wächst die Map mit jeder neuen IP
-  if (recent.length) failures.set(key, recent);
-  else failures.delete(key);
-  return recent.length >= max;
+async function blocked(key: string, max: number, now: number): Promise<boolean> {
+  const [{ n }] = await sql<{ n: number }[]>`
+    SELECT count(*)::int AS n FROM login_failures WHERE key = ${key} AND at > ${new Date(now - WINDOW_MS)}`;
+  return n >= max;
 }
+
+const recordFailure = (keys: string[], now: number) =>
+  sql`INSERT INTO login_failures ${sql(keys.map((key) => ({ key, at: new Date(now) })))}`;
 
 export const loginBlocked = (email: string, now = Date.now()) => blocked(email, MAX_FAILURES, now);
 
@@ -79,11 +79,11 @@ export function clientIp(h: { get(name: string): string | null }, trusted = proc
 export async function login(email: string, password: string, ip?: string, now = Date.now()): Promise<string | undefined> {
   email = email.trim().toLowerCase();
   const keys = [email, ...(ip ? [`ip:${ip}`] : [])];
-  if (loginBlocked(email, now) || (ip && blocked(`ip:${ip}`, MAX_IP_FAILURES, now))) {
+  if ((await loginBlocked(email, now)) || (ip && (await blocked(`ip:${ip}`, MAX_IP_FAILURES, now)))) {
     throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   }
   const token = await checkLogin(email, password);
-  if (!token) for (const k of keys) failures.set(k, [...(failures.get(k) ?? []), now]);
+  if (!token) await recordFailure(keys, now);
   return token;
 }
 
@@ -95,10 +95,10 @@ async function checkLogin(email: string, password: string): Promise<string | und
 
 /** Prüft das Passwort eines eingeloggten Users; Fehlversuche zählen zur Login-Sperre. */
 export async function checkPassword(user: User, password: string): Promise<void> {
-  if (loginBlocked(user.email)) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
+  if (await loginBlocked(user.email)) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const [row] = await sql<{ password_hash: string }[]>`SELECT password_hash FROM users WHERE id = ${user.id}`;
   if (!row || !(await verifyPassword(password, row.password_hash))) {
-    failures.set(user.email, [...(failures.get(user.email) ?? []), Date.now()]);
+    await recordFailure([user.email], Date.now());
     throw new Error('Passwort ist falsch');
   }
 }
@@ -196,8 +196,8 @@ export async function register(
   if (mode === 'invite') throw new Error('Shipli läuft nur auf Einladung');
   const key = ip && `reg:${ip}`;
   if (key) {
-    if (blocked(key, MAX_REGISTRATIONS, now)) throw new Error('Zu viele Registrierungen von dieser Adresse, warte 15 Minuten');
-    failures.set(key, [...(failures.get(key) ?? []), now]);
+    if (await blocked(key, MAX_REGISTRATIONS, now)) throw new Error('Zu viele Registrierungen von dieser Adresse, warte 15 Minuten');
+    await recordFailure([key], now);
   }
   const name = input.name.trim().toLowerCase();
   if (mode === 'email') {
@@ -252,7 +252,7 @@ export async function revokeApiToken(userId: number, tokenId: number): Promise<v
 export async function userByApiToken(header: string | null, ip?: string, now = Date.now()): Promise<TokenUser | undefined> {
   // eigener Schlüssel, damit ein kaputter Agent nicht das Login-Formular derselben IP sperrt
   const key = ip && `mcp:${ip}`;
-  if (key && blocked(key, MAX_IP_FAILURES, now)) throw new Error('Zu viele falsche Tokens von dieser Adresse, warte 15 Minuten');
+  if (key && (await blocked(key, MAX_IP_FAILURES, now))) throw new Error('Zu viele falsche Tokens von dieser Adresse, warte 15 Minuten');
   if (!header) return undefined;
   const token = header.match(/^Bearer\s+(\S+)$/i)?.[1] ?? '';
   const [user] = API_TOKEN.test(token)
@@ -261,7 +261,7 @@ export async function userByApiToken(header: string | null, ip?: string, now = D
         WHERE token_hash = ${sha256(token)} AND revoked_at IS NULL AND expires_at > now() RETURNING id, user_id)
       SELECT u.id, u.email, u.name, t.id AS token_id FROM t JOIN users u ON u.id = t.user_id`
     : [];
-  if (!user && key) failures.set(key, [...(failures.get(key) ?? []), now]);
+  if (!user && key) await recordFailure([key], now);
   return user;
 }
 

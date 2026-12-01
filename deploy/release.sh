@@ -16,9 +16,24 @@ docker build -q -t "shipli-app:$tag" . >/dev/null
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 docker save -o "$tmp/image.tar" "shipli-app:$tag"
-docker run --rm -v "$tmp:/work:ro" quay.io/skopeo/stable:v1.20.0 \
-  copy --dest-tls-verify=false --dest-creds "$ZOT_AUTH" docker-archive:/work/image.tar "docker://$ZOT/shipli/app:$tag" >/dev/null
+# zot doppelt (infra/manifests/zot.yaml): an jede Instanz einzeln über einen Port-Forward, der NodePort träfe nur eine
+targets=("$ZOT")
+if k -n zot get deploy zot-0 zot-1 >/dev/null 2>&1; then
+  targets=()
+  for i in 0 1; do
+    k -n zot port-forward "deploy/zot-$i" "1550$i:5000" >/dev/null 2>&1 &
+    trap 'rm -rf "$tmp"; kill $(jobs -p) 2>/dev/null || true' EXIT
+    sleep 2
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:1550$i/v2/")" = 401 ]; then targets+=("127.0.0.1:1550$i")
+    else echo "zot-$i nicht erreichbar, holt das Image beim Abgleich nach" >&2; fi
+  done
+  [ ${#targets[@]} -gt 0 ] || { echo "Keine zot-Instanz erreichbar" >&2; exit 1; }
+fi
+for t in "${targets[@]}"; do
+  docker run --rm --network host -v "$tmp:/work:ro" quay.io/skopeo/stable:v1.20.0 \
+    copy --dest-tls-verify=false --dest-creds "$ZOT_AUTH" docker-archive:/work/image.tar "docker://$t/shipli/app:$tag" >/dev/null
+done
 digest=$(curl -fsSI -u "$ZOT_AUTH" -H 'Accept: application/vnd.oci.image.manifest.v1+json' -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
-  "http://$ZOT/v2/shipli/app/manifests/$tag" | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tr -d '\r')
+  "http://${targets[0]}/v2/shipli/app/manifests/$tag" | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tr -d '\r')
 
 infra/rollout.sh "localhost:30500/shipli/app@$digest"

@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
 import { appJwt, manifest, verifySignature } from './github.ts';
-import { loginBlocked } from './auth.ts';
 
 test('Webhook-Signatur: richtig, falsch, fehlt', () => {
   const body = '{"ref":"refs/heads/main"}';
@@ -37,8 +36,4 @@ test('Manifest: private App pro User, nur Leserechte, Rückweg über /api/github
   assert.match(m.name, /^Shipli-x{20}-[0-9a-f]{6}$/);
   assert.ok(m.name.length <= 34);
   assert.notEqual(manifest('https://a.ch', 'nino').name, manifest('https://a.ch', 'nino').name);
-});
-
-test('Login-Sperre greift erst nach 10 Fehlversuchen', () => {
-  assert.equal(loginBlocked('niemand@example.com'), false);
 });

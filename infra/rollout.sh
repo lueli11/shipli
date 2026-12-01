@@ -20,10 +20,16 @@ image=$(pin "$1")
 manifest=$(SHIPLI_IMAGE=$image infra/render.sh deploy/shipli.yaml)
 infra/secrets.sh
 
+# SQL auf dem Primary; postgres-0 ist das alte Postgres vor dem Umzug auf CloudNativePG
+sqlq() {
+  local pod
+  pod=$(k -n shipli-system get pod -l cnpg.io/cluster=shipli-db,cnpg.io/instanceRole=primary -o name 2>/dev/null | head -1)
+  if [ -n "$pod" ]; then k -n shipli-system exec "$pod" -c postgres -- psql -d shipli -tAc "$1"
+  else k -n shipli-system exec postgres-0 -- psql -U shipli -d shipli -tAc "$1"; fi
+}
 # Ein Neustart von Shipli bricht laufende Deploys ab (sie laufen im Prozess von Next.js), also erst warten
 running() {
-  k -n shipli-system exec postgres-0 -- psql -U shipli -d shipli -tAc \
-    "SELECT count(*) FROM deployments WHERE status = 'building' AND created_at > now() - interval '20 minutes'" 2>/dev/null || echo 0
+  sqlq "SELECT count(*) FROM deployments WHERE status = 'building' AND created_at > now() - interval '20 minutes'" 2>/dev/null || echo 0
 }
 for i in $(seq 1 120); do
   n=$(running)
@@ -32,12 +38,46 @@ for i in $(seq 1 120); do
   [ "$i" = 120 ] && { echo "Abbruch: nach 20 min laufen noch $n Deploy(s), nichts ausgerollt" >&2; exit 1; }
   sleep 10
 done
+
+# Datenbank: CloudNativePG-Cluster beim ersten Mal anlegen. Läuft noch das alte Postgres (bis Dezember 2026), Shipli
+# anhalten (sonst fehlen Schreibzugriffe nach dem Import) und die Daten beim Anlegen importieren
+migrate=0
+if ! k -n shipli-system get clusters.postgresql.cnpg.io shipli-db >/dev/null 2>&1; then
+  # der Operator kommt aus infra/manifests/cnpg.yaml; vor ihm gibt es weder die CRD noch den Webhook
+  for i in $(seq 1 60); do k get crd clusters.postgresql.cnpg.io >/dev/null 2>&1 && break; [ "$i" = 60 ] && { echo "CloudNativePG fehlt (infra/manifests/cnpg.yaml)" >&2; exit 1; }; sleep 5; done
+  k -n cnpg-system rollout status deploy/cloudnative-pg --timeout=300s
+  db=$(infra/render.sh deploy/db.yaml)
+  if k -n shipli-system get statefulset postgres >/dev/null 2>&1; then
+    migrate=1
+    echo "Datenbank zieht auf CloudNativePG um, die Oberfläche ist dafür ein paar Minuten offline (Apps laufen weiter)"
+    k -n shipli-system scale deploy/shipli deploy/zot-sync --replicas=0
+    k -n shipli-system wait pod -l 'app in (shipli, zot-sync)' --for=delete --timeout=120s 2>/dev/null || true
+    db+="
+      import:
+        type: microservice
+        databases: [shipli]
+        source: { externalCluster: alt }
+  externalClusters:
+    - name: alt
+      connectionParameters: { host: postgres, user: shipli, dbname: shipli, sslmode: disable }
+      password: { name: shipli-db, key: password }"
+  fi
+  k apply -f - <<<"$db"
+  k -n shipli-system wait clusters.postgresql.cnpg.io/shipli-db --for=condition=Ready --timeout=900s
+fi
 k apply -f - <<<"$manifest" | grep -v unchanged || true
 # beim ersten Mal kommen Longhorn-Volume und Image dazu, das dauert länger
 k -n shipli-system rollout status deploy/shipli --timeout="${SHIPLI_ROLLOUT_TIMEOUT:-300s}"
 k -n shipli-system rollout status deploy/zot-sync --timeout=120s
-# zot startet erst, wenn zot-sync sein Secret zot-zugang angelegt hat
-k -n zot rollout status statefulset/zot --timeout="${SHIPLI_ROLLOUT_TIMEOUT:-300s}"
+# zot startet erst, wenn zot-sync sein Secret zot-zugang angelegt hat (zwei Instanzen, vor Dezember 2026 ein StatefulSet)
+for z in $(k -n zot get deploy,statefulset -o name); do k -n zot rollout status "$z" --timeout="${SHIPLI_ROLLOUT_TIMEOUT:-300s}"; done
+if [ $migrate = 1 ]; then
+  users=$(sqlq "SELECT count(*) FROM users")
+  [ "${users:-0}" -gt 0 ] || { echo "Nach dem Umzug keine User in shipli-db, altes Postgres bleibt stehen" >&2; exit 1; }
+  # Daten bleiben im Volume data-postgres-0, bis jemand es löscht
+  k -n shipli-system delete statefulset/postgres service/postgres
+  echo "Datenbank umgezogen ($users User). Altes Volume: kubectl -n shipli-system delete pvc data-postgres-0, wenn alles läuft"
+fi
 # -k: das Zertifikat gibt es erst, wenn DNS und Portweiterleitung stehen. Traefik lädt den neuen Pod erst nach ein
 # paar Sekunden (davor 503), darum bis 60 s warten
 for _ in $(seq 1 12); do

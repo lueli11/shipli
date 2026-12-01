@@ -1,5 +1,6 @@
 import https from 'node:https';
 import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
+import type { ReservedSql } from 'postgres';
 import { sql } from './db.ts';
 import { imageBytesOf } from './limits.ts';
 
@@ -138,21 +139,55 @@ export async function collect(kc: KubeConfig): Promise<{ nodes: number; pods: nu
     await sql`DELETE FROM pod_metrics WHERE at < now() - ${KEEP_RAW}::interval`;
     await sql`DELETE FROM usage_daily WHERE day < now() - ${KEEP_DAILY}::interval`;
     await sql`DELETE FROM mcp_audit WHERE at < now() - interval '90 days'`;
+    await sql`DELETE FROM login_failures WHERE at < now() - interval '1 day'`;
     // Netzzähler gelöschter Pods nicht ewig behalten
     if (prev.size > 5000) prev.clear();
   }
   return { nodes: nodeRows.length, pods: podRows.length, errors };
 }
 
-/** Startet die Messung im Prozess von Next.js. */
-// shortcut: jede Replika misst für sich; mit mehr als einer Replika pg_try_advisory_lock oder ein eigener Pod
+const LEADER_LOCK = 7462;
+let leader: ReservedSql | undefined;
+
+/**
+ * Nur eine Replika misst (sonst doppelte Zeilen und falsche Netzraten, prev gilt pro Prozess). Wer die Sperre hat,
+ * behält sie auf seiner eigenen Verbindung, bis diese abbricht (Pod weg, Umschaltung der DB); dann übernimmt eine andere.
+ */
+async function leading(): Promise<boolean> {
+  if (leader) {
+    try {
+      await leader`SELECT 1`;
+      return true;
+    } catch {
+      leader.release();
+      leader = undefined;
+    }
+  }
+  const conn = await sql.reserve();
+  try {
+    const [{ ok }] = await conn<{ ok: boolean }[]>`SELECT pg_try_advisory_lock(${LEADER_LOCK}) AS ok`;
+    if (ok) {
+      leader = conn;
+      return true;
+    }
+  } catch { /* DB gerade nicht erreichbar: nächste Runde */ }
+  conn.release();
+  return false;
+}
+
+/** Startet die Messung im Prozess von Next.js; misst nur auf der Replika mit der Sperre. */
 export function startCollector(): void {
   const g = globalThis as { shipliCollector?: NodeJS.Timeout };
   if (g.shipliCollector) return;
   const kc = new KubeConfig();
   kc.loadFromDefault();
   let lastError = '';
-  const run = () => collect(kc).then(
+  const run = () => leading().then(async (lead) => {
+    if (!lead) return { nodes: 0, pods: 0, errors: [] };
+    // dynamisch: projects.ts hängt über deploy.ts an dieser Datei
+    await (await import('./projects.ts')).failStaleDeploys();
+    return collect(kc);
+  }).then(
     (r) => {
       const e = r.errors.join('; ');
       if (e && e !== lastError) console.warn(`Messung unvollständig: ${e}`);

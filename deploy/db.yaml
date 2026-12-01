@@ -1,0 +1,27 @@
+# Datenbank von Shipli: zwei Instanzen auf verschiedenen Nodes, CloudNativePG schaltet bei Ausfall des Primary um.
+# Nur beim ersten Mal angelegt (infra/rollout.sh), weil bootstrap nur bei der Erstellung gilt. bootstrap muss am Ende
+# stehen: für den Umzug vom alten Postgres hängt rollout.sh den Import hier an.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: shipli-db
+  namespace: shipli-system
+spec:
+  instances: 2
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    # toter Node: Ersatz-Replika nach 30 s statt 5 min auf einem anderen Node
+    tolerations:
+      - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+      - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+  resources:
+    requests: { cpu: 50m, memory: 192Mi }
+    limits: { memory: 512Mi }
+  storage:
+    size: 5Gi
+  bootstrap:
+    initdb:
+      database: shipli
+      owner: shipli
+      secret: { name: shipli-db-app }

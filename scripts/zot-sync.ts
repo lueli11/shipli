@@ -2,7 +2,7 @@
 // Im Cluster: Deployment zot-sync in deploy/shipli.yaml.
 import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
 import { sql } from '../src/db.ts';
-import { buildAccounts, dockerConfig, passwordFromDockerConfig, pushSecret } from '../src/zot-sync.ts';
+import { buildAccounts, dockerConfig, instanceConfig, passwordFromDockerConfig, pushSecret, syncAuth } from '../src/zot-sync.ts';
 
 const kc = new KubeConfig();
 kc.loadFromDefault();
@@ -25,17 +25,28 @@ async function sync() {
   const current = await core.readNamespacedSecret({ name: 'zot-zugang', namespace: 'zot' }).catch((err) => (is404(err) ? undefined : Promise.reject(err)));
   const acc = await buildAccounts(users, known, system, decode(current?.data?.htpasswd));
 
-  if (decode(current?.data?.htpasswd) !== acc.htpasswd || decode(current?.data?.['config.json']) !== acc.config) {
-    const body = { metadata: { name: 'zot-zugang', namespace: 'zot' }, stringData: { htpasswd: acc.htpasswd, 'config.json': acc.config } };
+  const files: Record<string, string> = {
+    htpasswd: acc.htpasswd,
+    'config-0.json': instanceConfig(acc.config, 0),
+    'config-1.json': instanceConfig(acc.config, 1),
+    'sync-auth.json': syncAuth(system.puller),
+  };
+  if (Object.entries(files).some(([k, v]) => decode(current?.data?.[k]) !== v) || current?.data?.['config.json'] === undefined) {
+    // config.json: für das zot vor Dezember 2026 (eine Instanz, Helm-Chart), bis infra/manifests/zot.yaml es ablöst
+    const body = { metadata: { name: 'zot-zugang', namespace: 'zot' }, stringData: { ...files, 'config.json': acc.config } };
     await (current ? core.replaceNamespacedSecret({ name: 'zot-zugang', namespace: 'zot', body }) : core.createNamespacedSecret({ namespace: 'zot', body }));
     console.log(`zot-Konten: release, puller, ${users.map((u) => `u-${u}`).join(', ')}`);
   }
   // zot kennt ein neues Konto erst, wenn das Kubelet zot-zugang nachgeladen hat (bis etwa 1 min)
+  const pushJson = new Map(secrets.map((s) => [s.metadata!.name!, decode(s.data?.['.dockerconfigjson'])]));
   for (const u of users) {
-    if (known.has(u)) continue;
-    await core.createNamespacedSecret({ namespace: 'shipli-builds', body: {
-      metadata: { name: pushSecret(u), labels: { 'shipli/zot-push': 'true' } }, type: 'kubernetes.io/dockerconfigjson',
-      stringData: { '.dockerconfigjson': dockerConfig(registry, u, acc.passwords.get(u)!) } } });
+    const json = dockerConfig(registry, u, acc.passwords.get(u)!);
+    if (pushJson.get(pushSecret(u)) === json) continue;
+    const body = { metadata: { name: pushSecret(u), labels: { 'shipli/zot-push': 'true' } }, type: 'kubernetes.io/dockerconfigjson', stringData: { '.dockerconfigjson': json } };
+    // ersetzen: ältere Secrets kennen die zot-Instanzen noch nicht (vor Dezember 2026 nur der Service)
+    await (pushJson.has(pushSecret(u))
+      ? core.replaceNamespacedSecret({ name: pushSecret(u), namespace: 'shipli-builds', body })
+      : core.createNamespacedSecret({ namespace: 'shipli-builds', body }));
   }
   for (const u of known.keys()) {
     if (users.includes(u)) continue;

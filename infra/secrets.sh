@@ -13,7 +13,10 @@ missing() { ! k -n "$2" get secret "$1" >/dev/null 2>&1; }
 
 for ns in shipli-system shipli-builds; do k get ns "$ns" >/dev/null 2>&1 || k create ns "$ns" >/dev/null; done
 {
-  if missing shipli-db shipli-system; then sec shipli-db shipli-system "password=$(openssl rand -hex 24)"; echo ---; fi
+  if missing shipli-db shipli-system; then db_pw=$(openssl rand -hex 24); sec shipli-db shipli-system "password=$db_pw"; echo ---
+  else db_pw=$(k -n shipli-system get secret shipli-db -o jsonpath='{.data.password}' | base64 -d); fi
+  # CloudNativePG will Benutzer und Passwort als basic-auth; dasselbe Passwort, damit der Umzug nichts ändert
+  printf 'type: kubernetes.io/basic-auth\n'; sec shipli-db-app shipli-system "username=shipli" "password=$db_pw"; echo ---
   if [ -n "${SHIPLI_ADMIN_EMAIL:-}" ] && missing shipli-admin shipli-system; then
     sec shipli-admin shipli-system "email=$SHIPLI_ADMIN_EMAIL" "password=$(secret admin-password)"; echo ---
   fi

@@ -43,10 +43,10 @@ async function sync() {
     const json = dockerConfig(registry, u, acc.passwords.get(u)!);
     if (pushJson.get(pushSecret(u)) === json) continue;
     const body = { metadata: { name: pushSecret(u), labels: { 'shipli/zot-push': 'true' } }, type: 'kubernetes.io/dockerconfigjson', stringData: { '.dockerconfigjson': json } };
-    // ersetzen: ältere Secrets kennen die zot-Instanzen noch nicht (vor Dezember 2026 nur der Service)
-    await (pushJson.has(pushSecret(u))
-      ? core.replaceNamespacedSecret({ name: pushSecret(u), namespace: 'shipli-builds', body })
-      : core.createNamespacedSecret({ namespace: 'shipli-builds', body }));
+    // ältere Secrets kennen die zot-Instanzen noch nicht (vor Dezember 2026 nur der Service). Löschen und neu anlegen
+    // statt update: update gälte per RBAC für alle Secrets in shipli-builds, auch die Variablen der Builds
+    if (pushJson.has(pushSecret(u))) await core.deleteNamespacedSecret({ name: pushSecret(u), namespace: 'shipli-builds' });
+    await core.createNamespacedSecret({ namespace: 'shipli-builds', body });
   }
   for (const u of known.keys()) {
     if (users.includes(u)) continue;

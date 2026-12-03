@@ -1,7 +1,8 @@
 import { redirect } from 'next/navigation';
 import { runtimeLog } from '../../../src/deploy.ts';
 import { getDeployment, getProject, listDeployments, listEnvKeys } from '../../../src/projects.ts';
-import { addDomainAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, setBuildAction, setEnvAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
+import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, setBuildAction, setDatabaseEnvAction, setEnvAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
+import { databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady } from '../../../src/databases.ts';
 import { requireUser } from '../../session.ts';
 import { ErrorBox } from '../../error-box.tsx';
 import { Status } from '../../status.tsx';
@@ -14,7 +15,7 @@ import { listDomains } from '../../../src/domains.ts';
 
 type Search = { error?: string; in?: string; value?: string; deployment?: string; saved?: string; tab?: string };
 
-const TABS = ['uebersicht', 'deployments', 'logs', 'domains', 'env', 'build', 'ordner', 'loeschen'] as const;
+const TABS = ['uebersicht', 'deployments', 'logs', 'domains', 'env', 'build', 'ordner', 'datenbank', 'loeschen'] as const;
 type Tab = (typeof TABS)[number];
 // Fehler (in=…) und Rückmeldungen (saved=…) der Formulare öffnen den Reiter, in dem das Formular steht
 const TAB_OF: Record<string, Tab> = { google: 'domains', 'google-weg': 'domains' };
@@ -29,7 +30,9 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
   if (!project) redirect('/');
   const pick = wanted ?? section ?? saved ?? '';
   const tab: Tab = TAB_OF[pick] ?? (TABS.includes(pick as Tab) ? (pick as Tab) : 'uebersicht');
-  const [deployments, envKeys, domains] = await Promise.all([listDeployments(user.id, project.id), listEnvKeys(user.id, project.id), listDomains(user.id, project.id)]);
+  const [deployments, envKeys, domains, db] = await Promise.all([listDeployments(user.id, project.id), listEnvKeys(user.id, project.id), listDomains(user.id, project.id), getDatabase(user.id, project.id)]);
+  // Stand nur im Reiter abfragen, sonst kostet jede Seite einen Aufruf an die API
+  const dbState = tab === 'datenbank' && db ? await databaseState(user.name, project.name).catch(() => undefined) : undefined;
   // Hauptdomain erst zeigen, wenn ihr Zertifikat angelegt ist (vorher antwortet sie nicht über HTTPS)
   const primary = domains.find((d) => d.is_primary && d.status === 'cert');
   const addresses = project.url
@@ -98,6 +101,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
           {tabLink('env', 'Variablen', envKeys.length)}
           {tabLink('build', 'Build')}
           {tabLink('ordner', 'Speicher')}
+          {tabLink('datenbank', 'Datenbank', db ? 1 : 0)}
           <hr />
           {tabLink('loeschen', 'Löschen')}
         </nav>
@@ -283,10 +287,49 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
             </section>
           )}
 
+          {tab === 'datenbank' && (
+            <section id="datenbank" {...card(1)}>
+              <h2 className="label mb-1">Datenbank</h2>
+              <p className="mb-4 text-sm text-muted">Eigenes Postgres 18 nur für dieses Projekt, im Cluster-Modus mit zwei Instanzen auf verschiedenen Servern und automatischem Umschalten. Nur deine Apps erreichen es. Braucht {project.replicas > 1 ? 'zweimal' : 'einmal'} 512 MiB RAM aus deiner Grenze, die Grösse zählt zu Ordnern und Datenbanken{project.replicas > 1 && ' (doppelt)'}. Beim Build ist die Datenbank nicht erreichbar, Migrationen also im Startbefehl ausführen. Ob sie gesichert wird, legt der Admin fest.{saved === 'datenbank' && ' Gespeichert.'}</p>
+              {errorIn('datenbank')}
+              {!db ? (
+                <form action={createDatabaseAction} className="flex flex-wrap items-end gap-3">
+                  <input type="hidden" name="projectId" value={project.id} />
+                  <label className="field w-36"><span>Grösse (GB)</span><input name="size" type="number" step="0.5" min={DB_MIN_MIB / 1024} max={DB_MAX_MIB / 1024} defaultValue={project.replicas > 1 ? 0.5 : 1} required /></label>
+                  <label className="pick"><input type="checkbox" name="env" defaultChecked /> URL als Variable</label>
+                  <label className="field min-w-44 flex-1"><span>Name der Variable</span><input name="env_name" defaultValue="DATABASE_URL" pattern="[A-Za-z_][A-Za-z0-9_]*" autoComplete="off" spellCheck={false} /></label>
+                  <Submit className="btn-primary" busy="Wird angelegt …">Datenbank anlegen</Submit>
+                </form>
+              ) : (
+                <>
+                  <div className="rows mb-4 rounded-2xl border-2 border-line px-4">
+                    <p className="py-2.5 text-sm"><span className="label mr-3">Stand</span>{dbState ? `${isReady(dbState) ? 'bereit' : dbState.phase} · ${dbState.ready} von ${dbState.instances} Instanzen` : 'unbekannt'} · <a className="link" href="?tab=datenbank">Neu laden</a></p>
+                    <p className="py-2.5 text-sm"><span className="label mr-3">Grösse</span>{(db.size_mib / 1024).toLocaleString('de-CH')} GB pro Instanz</p>
+                    <p className="py-2.5 text-sm"><span className="label mr-3">Im Cluster</span><code>{project.name}-db-rw:5432</code>, Datenbank und User <code>app</code></p>
+                  </div>
+                  <form action={setDatabaseEnvAction} className="flex flex-wrap items-end gap-3">
+                    <input type="hidden" name="projectId" value={project.id} />
+                    <label className="pick"><input type="checkbox" name="env" defaultChecked={!!db.env_name} /> URL als Variable</label>
+                    <label className="field min-w-44 flex-1"><span>Name der Variable</span><input name="env_name" defaultValue={db.env_name ?? 'DATABASE_URL'} pattern="[A-Za-z_][A-Za-z0-9_]*" autoComplete="off" spellCheck={false} /></label>
+                    <Submit className="btn-primary" busy="Speichert …">Speichern</Submit>
+                  </form>
+                  <p className="mt-2 text-sm text-muted">Enthält Passwort und Adresse, Shipli zeigt sie nie an. Wirkt sofort, die App startet ohne neuen Build neu. Eine gleichnamige Variable unter „Variablen“ wird überdeckt.</p>
+                  <form action={deleteDatabaseAction} className="mt-4 flex flex-wrap items-end gap-3 border-t-2 border-line pt-4">
+                    <input type="hidden" name="projectId" value={project.id} />
+                    <label className="field min-w-48 flex-1"><span>Datenbank mit allen Daten löschen. Zum Bestätigen <strong className="text-ink">{project.name}</strong> eintippen</span>
+                      <input name="confirm" required autoComplete="off" spellCheck={false} />
+                    </label>
+                    <Submit className="btn-primary danger" busy="Wird gelöscht …">Datenbank löschen</Submit>
+                  </form>
+                </>
+              )}
+            </section>
+          )}
+
           {tab === 'loeschen' && (
             <section id="loeschen" {...card(1)}>
               <h2 className="label mb-1">Projekt löschen</h2>
-              <p className="mb-4 text-sm text-muted">Löscht die App, ihre Domains mit Zertifikaten, die Variablen, den Verlauf und den dauerhaften Ordner mit allen Daten. Lässt sich nicht rückgängig machen.</p>
+              <p className="mb-4 text-sm text-muted">Löscht die App, ihre Domains mit Zertifikaten, die Variablen, den Verlauf, den dauerhaften Ordner und die Datenbank mit allen Daten. Lässt sich nicht rückgängig machen.</p>
               {errorIn('loeschen')}
               <form action={deleteProjectAction} className="flex flex-wrap items-end gap-3">
                 <input type="hidden" name="projectId" value={project.id} />

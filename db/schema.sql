@@ -183,3 +183,12 @@ ALTER TABLE deployments ADD COLUMN IF NOT EXISTS alive_at timestamptz NOT NULL D
 
 -- gestoppt: Deployment auf 0 Pods, alles andere bleibt (Ordner, Domains, Variablen); ein Push startet sie nicht
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS stopped boolean NOT NULL DEFAULT false;
+
+-- Phase 9: Postgres pro Projekt (CloudNativePG-Cluster <projekt>-db im Namespace des Users). Den Stand liefert der
+-- Cluster selbst; env_name: Variable mit der Verbindungs-URL (secretKeyRef auf <projekt>-db-app), NULL = keine
+CREATE TABLE IF NOT EXISTS project_databases (
+  project_id int PRIMARY KEY REFERENCES projects ON DELETE CASCADE,
+  size_mib int NOT NULL,
+  env_name text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);

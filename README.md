@@ -9,13 +9,14 @@ The interface is in German.
 - Invite-only sign-up; every user works in their own isolated namespace
 - Connect a GitHub repo (private ones too), deploy on every push, no Dockerfile needed (Railpack), or build your own Dockerfile with path, context and stage
 - Per project: run it single (one pod) or in cluster mode (two pods on different nodes, survives a node outage and redeploys without downtime, no persistent folder)
+- A Postgres database per project with one click (CloudNativePG in the user's namespace, two instances with failover in cluster mode); its connection URL becomes an environment variable without Shipli ever showing or storing the password
 - Custom domains: Shipli shows the DNS records, checks them and gets the certificate itself, also behind the Cloudflare proxy (orange cloud, SSL mode "Full (strict)")
 - Redirect between `www` and the apex domain with one click
 - Google Search Console verification by uploading the HTML file
 - CPU, RAM, storage and project limits per user, monitoring for the admin, usage page for each user
-- An MCP server, so Claude Code or Codex can create projects, deploy and read logs with a user's token
+- An MCP server, so Claude Code or Codex can create projects and databases, deploy and read logs with a user's token
 
-Not included on purpose: databases as a service, billing, open registration, CDN, preview deployments, teams.
+Not included on purpose: other databases than Postgres, billing, open registration, CDN, preview deployments, teams.
 
 ## Install on Proxmox
 

@@ -9,6 +9,7 @@ import { refresh } from 'next/cache';
 import { createProject, deleteAccount, deleteProject, removeVolume, setBuild, setEnv, setStopped, setVolume, startDeploy, unsetEnv } from '../src/projects.ts';
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
+import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
 import { usage } from '../src/metrics.ts';
 import { notFound } from 'next/navigation';
 import { requireUser, sessionToken, setSessionCookie, takeSessionCookie } from './session.ts';
@@ -166,6 +167,42 @@ export async function removeVolumeAction(form: FormData) {
   redirect(`/projects/${projectId}?saved=ordner#ordner`);
 }
 
+// Variable nur mit Haken; ohne Name nimmt Shipli DATABASE_URL
+const dbEnvName = (form: FormData) => (form.get('env') ? field(form, 'env_name').trim() || 'DATABASE_URL' : null);
+
+export async function createDatabaseAction(form: FormData) {
+  const user = await requireUser();
+  const projectId = Number(field(form, 'projectId'));
+  try {
+    await createDatabase(user, projectId, Math.round(Number(field(form, 'size').replace(',', '.')) * 1024), dbEnvName(form));
+  } catch (err) {
+    return withError(`/projects/${projectId}`, err, 'datenbank');
+  }
+  redirect(`/projects/${projectId}?saved=datenbank#datenbank`);
+}
+
+export async function setDatabaseEnvAction(form: FormData) {
+  const user = await requireUser();
+  const projectId = Number(field(form, 'projectId'));
+  try {
+    await setDatabaseEnv(user, projectId, dbEnvName(form));
+  } catch (err) {
+    return withError(`/projects/${projectId}`, err, 'datenbank');
+  }
+  redirect(`/projects/${projectId}?saved=datenbank#datenbank`);
+}
+
+export async function deleteDatabaseAction(form: FormData) {
+  const user = await requireUser();
+  const projectId = Number(field(form, 'projectId'));
+  try {
+    await deleteDatabase(user, projectId, field(form, 'confirm'));
+  } catch (err) {
+    return withError(`/projects/${projectId}`, err, 'datenbank');
+  }
+  redirect(`/projects/${projectId}?saved=datenbank#datenbank`);
+}
+
 export async function unsetEnvAction(form: FormData) {
   const user = await requireUser();
   const projectId = Number(field(form, 'projectId'));
@@ -273,7 +310,7 @@ export async function setLimitsAction(form: FormData) {
       u.memory > limits.memory_limit * 2 ** 20 && 'RAM',
       u.storage > limits.storage_limit * 2 ** 20 && 'Speicher',
       u.projects > limits.max_projects && 'Projekte',
-      u.volume > limits.volume_limit * 2 ** 20 && 'Ordner',
+      u.volume > limits.volume_limit * 2 ** 20 && 'Ordner und Datenbanken',
     ].filter(Boolean);
     if (over.length) warn = `${over.join(', ')} schon jetzt über der neuen Grenze. Laufende Apps bleiben, der nächste Deploy scheitert.`;
   } catch (err) {

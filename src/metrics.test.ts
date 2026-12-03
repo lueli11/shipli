@@ -62,7 +62,7 @@ test('Summary: nur Pods von Usern, Netz als Zuwachs pro Pod', () => {
 test('Quota aus den Grenzen; Standard pro Container nie über dem Maximum', () => {
   const l: Limits = { cpu_limit: 1000, memory_limit: 2048, storage_limit: 5120, max_projects: 3, volume_limit: 1024 };
   const [quota, range] = quotaManifests('anna', l) as unknown as [{ spec: { hard: Record<string, string> } }, { spec: { limits: Record<string, Record<string, string>>[] } }];
-  assert.deepEqual(quota.spec.hard, { 'requests.cpu': '1000m', 'limits.cpu': '4000m', 'limits.memory': '2048Mi', 'limits.ephemeral-storage': '5120Mi', pods: '8', 'requests.storage': '1024Mi', persistentvolumeclaims: '3' });
+  assert.deepEqual(quota.spec.hard, { 'requests.cpu': '1000m', 'limits.cpu': '4000m', 'limits.memory': '2048Mi', 'limits.ephemeral-storage': '5120Mi', pods: '14', 'requests.storage': '1024Mi', persistentvolumeclaims: '9' });
   const small = (quotaManifests('anna', { ...l, memory_limit: 256, storage_limit: 256 })[1] as unknown as typeof range).spec.limits[0];
   assert.equal(small._default.memory, '256Mi');
   assert.equal(small.max.memory, '256Mi');
@@ -101,7 +101,8 @@ test('Absturz wegen RAM wird ein Satz für den User', () => {
 test('Quota zählt Ordner und PVCs', () => {
   const hard = (quotaManifests('anna', { cpu_limit: 1000, memory_limit: 2048, storage_limit: 5120, max_projects: 3, volume_limit: 1536 })[0] as unknown as { spec: { hard: Record<string, string> } }).spec.hard;
   assert.equal(hard['requests.storage'], '1536Mi');
-  assert.equal(hard.persistentvolumeclaims, '3');
+  // pro Projekt ein Ordner und bis zu zwei Volumes der Datenbank
+  assert.equal(hard.persistentvolumeclaims, '9');
 });
 
 test('Ordner: Grenze pro User, nur vergrössern, nur eigene Projekte', db, async () => {

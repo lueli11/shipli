@@ -5,6 +5,7 @@ import { githubApp, installationToken } from './github.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, type User } from './auth.ts';
 import { checkStorage, getLimits } from './limits.ts';
+import { allocatedMib, getDatabase, refreshDbPolicy } from './databases.ts';
 
 // Jede Abfrage filtert nach user_id: das ist die Grenze zwischen den Usern (bei Kubero fehlte genau das)
 
@@ -124,10 +125,19 @@ export async function startDeploy(user: User, projectId: number, sha?: string): 
     throw err;
   }
   const volume = project.volume_path && project.volume_mib ? { path: project.volume_path, mib: project.volume_mib } : undefined;
+  const db = await getDatabase(user.id, projectId);
   const build: Build = project.dockerfile
     ? { type: 'dockerfile', file: project.dockerfile, context: project.docker_context ?? '.', target: project.docker_target ?? undefined }
     : { type: 'railpack' };
-  return { id, run: () => runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, sha, volume, build, replicas: project.replicas }) };
+  const database = db ? { env: db.env_name } : undefined;
+  return {
+    id,
+    run: async () => {
+      // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
+      if (db) await refreshDbPolicy(user.name, project.name, db, project.replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
+      await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, sha, volume, build, replicas: project.replicas, database });
+    },
+  };
 }
 
 /** Stoppen: Deployment auf 0 Pods, ein Push startet es nicht wieder. Starten: so viele Pods wie die Betriebsart, ein
@@ -167,14 +177,15 @@ export async function setVolume(userId: number, projectId: number, path: string,
     const [u] = await tx<{ limit: number; others: number; current: number | null; replicas: number }[]>`
       SELECT u.volume_limit AS limit,
         (SELECT replicas FROM projects WHERE user_id = u.id AND id = ${projectId}) AS replicas,
-        (SELECT coalesce(sum(volume_mib), 0)::int FROM projects WHERE user_id = u.id AND id <> ${projectId}) AS others,
+        -- alles Zugeteilte (Ordner und Datenbanken) ausser dem Ordner dieses Projekts
+        (${allocatedMib(userId)}) - (SELECT coalesce(volume_mib, 0) FROM projects WHERE id = ${projectId}) AS others,
         (SELECT volume_mib FROM projects WHERE user_id = u.id AND id = ${projectId}) AS current
       FROM users u WHERE u.id = ${userId} AND EXISTS (SELECT 1 FROM projects WHERE id = ${projectId} AND user_id = u.id) FOR UPDATE`;
     if (!u) throw new Error('Projekt nicht gefunden');
     if (u.replicas > 1) throw new Error('Im Cluster-Modus gibt es keinen dauerhaften Ordner, er hängt immer nur an einem Pod');
     // Longhorn kann ein Volume nur vergrössern
     if (u.current && mib < u.current) throw new Error(`Ein Ordner lässt sich nicht verkleinern (jetzt ${gb(u.current)})`);
-    if (u.others + mib > u.limit) throw new Error(`Deine Ordner dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.others)}. Frag den Admin nach mehr.`);
+    if (u.others + mib > u.limit) throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.others)}. Frag den Admin nach mehr.`);
     await tx`UPDATE projects SET volume_path = ${path}, volume_mib = ${mib} WHERE id = ${projectId} AND user_id = ${userId}`;
   });
 }

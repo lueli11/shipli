@@ -48,6 +48,7 @@ export type DeployInput = {
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
   replicas?: number; // 1 = einzeln (Standard), 2 = Cluster: zwei Pods auf verschiedenen Nodes
   build?: Build; // ohne: Railpack
+  database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
 // wie bei Dokploy: Railpack erkennt alles selbst, Dockerfile mit Pfad, Kontext und optional Stage
@@ -65,6 +66,8 @@ export function validateBuild(b: Build): void {
 
 export function validateName(what: string, v: string): void {
   if (v.length > 20 || !NAME.test(v)) throw new Error(`${what} "${v}": nur a-z, 0-9 und einzelne Bindestriche, höchstens 20 Zeichen`);
+  // so heissen die Services der Datenbank eines anderen Projekts (<projekt>-db-rw usw.)
+  if (what === 'Projekt' && /-db-(rw|ro|r)$/.test(v)) throw new Error(`Projekt "${v}": darf nicht auf -db-rw, -db-ro oder -db-r enden`);
 }
 
 /** „Jass App“ → „jass-app“: aus dem Namen wird ein Teil der Adresse. */
@@ -103,6 +106,13 @@ const imageOf = (registry: string, user: string, project: string, sha: string) =
 const cacheOf = (user: string, project: string) => `${config.registryPush}/${user}/${project}:buildcache`;
 const envSecretOf = (project: string) => `${project}-env`;
 const volumeOf = (project: string) => `${project}-data`;
+export const dbOf = (project: string) => `${project}-db`;
+
+/** Container-Variablen der App; die Datenbank-URL kommt aus dem Secret von CloudNativePG, Shipli kopiert sie nirgends hin. */
+export const appEnv = (project: string, dbEnv?: string | null) => [
+  { name: 'PORT', value: String(PORT) },
+  ...(dbEnv ? [{ name: dbEnv, valueFrom: { secretKeyRef: { name: `${dbOf(project)}-app`, key: 'uri' } } }] : []),
+];
 export const envHash = (env: Record<string, string>) =>
   createHash('sha256').update(JSON.stringify(Object.entries(env).sort(([a], [b]) => a.localeCompare(b)))).digest('hex');
 
@@ -275,13 +285,25 @@ export function namespaceManifests(user: string, limits: Limits): KubernetesObje
 
 /** Passt während des Rollouts ein zweiter Pod in die Quota? Rechnet mit den Standardwerten der LimitRange. */
 export function surgeFits(user: string, limits: Limits, status?: V1ResourceQuotaStatus): boolean {
-  const [quota, range] = quotaManifests(user, limits) as unknown as [{ spec: { hard: Record<string, string> } }, { spec: { limits: Record<string, Record<string, string>>[] } }];
+  return !quotaShortfall(user, limits, status, defaultPod(user, limits));
+}
+
+/** Was ein Pod ohne eigene Angaben bekommt (Standardwerte der LimitRange), als Quota-Schlüssel. */
+export function defaultPod(user: string, limits: Limits): Record<string, string> {
+  const range = quotaManifests(user, limits)[1] as unknown as { spec: { limits: Record<string, Record<string, string>>[] } };
   const { defaultRequest, _default } = range.spec.limits[0];
-  const pod: Record<string, string> = { 'requests.cpu': defaultRequest.cpu, 'limits.cpu': _default.cpu, 'limits.memory': _default.memory, 'limits.ephemeral-storage': _default['ephemeral-storage'], pods: '1' };
-  return Object.entries(quota.spec.hard).every(([k, hard]) => {
-    const cpu = k.endsWith('cpu');
-    return parseQuantity(status?.used?.[k], cpu) + parseQuantity(pod[k], cpu) <= parseQuantity(hard, cpu);
-  });
+  return { 'requests.cpu': defaultRequest.cpu, 'limits.cpu': _default.cpu, 'limits.memory': _default.memory, 'limits.ephemeral-storage': _default['ephemeral-storage'], pods: '1' };
+}
+
+/** Erster Quota-Schlüssel, der für need nicht mehr reicht, samt freiem Rest (in der Einheit von parseQuantity). */
+export function quotaShortfall(user: string, limits: Limits, status: V1ResourceQuotaStatus | undefined, need: Record<string, string>): { key: string; free: number } | undefined {
+  const quota = quotaManifests(user, limits)[0] as unknown as { spec: { hard: Record<string, string> } };
+  for (const [key, hard] of Object.entries(quota.spec.hard)) {
+    const cpu = key.endsWith('cpu');
+    const free = parseQuantity(hard, cpu) - parseQuantity(status?.used?.[key], cpu);
+    if (parseQuantity(need[key], cpu) > free) return { key, free };
+  }
+  return undefined;
 }
 
 export function appManifests(input: DeployInput, sha: string, digest?: string, surge = true): KubernetesObject[] {
@@ -330,7 +352,7 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
               name: 'app',
               image: imageOf(config.registryPull, user, project, sha) + (digest ? `@${digest}` : ''),
               envFrom: [{ secretRef: { name: envSecretOf(project) } }],
-              env: [{ name: 'PORT', value: String(PORT) }],
+              env: appEnv(project, input.database?.env),
               ports: [{ containerPort: PORT }],
               readinessProbe: { tcpSocket: { port: PORT }, periodSeconds: 2 },
               securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] } },
@@ -583,10 +605,12 @@ export async function removeApp(user: string, project: string): Promise<void> {
     ['traefik.io/v1alpha1', 'IngressRoute', project],
     ['v1', 'Secret', envSecretOf(project)],
     ['v1', 'PersistentVolumeClaim', volumeOf(project)],
+    // Volumes und Secrets der Datenbank hängen per ownerReference am Cluster und gehen mit
+    ['postgresql.cnpg.io/v1', 'Cluster', dbOf(project)],
   ]) await deleteIfExists(objects, apiVersion, kind, name, namespace);
 }
 
-const deleteIfExists = (objects: KubernetesObjectApi, apiVersion: string, kind: string, name: string, namespace: string) =>
+export const deleteIfExists = (objects: KubernetesObjectApi, apiVersion: string, kind: string, name: string, namespace: string) =>
   objects.delete({ apiVersion, kind, metadata: { name, namespace } }).then(() => undefined, (err) => {
     if ((err as { code?: number }).code !== 404) throw err;
   });

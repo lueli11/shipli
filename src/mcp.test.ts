@@ -88,8 +88,8 @@ test('Genau diese Tools, kein Löschen', db, async () => {
   const { token } = await newUser('list');
   const { tools } = JSON.parse((await rpc(token, 'tools/list')).body).result;
   assert.deepEqual(tools.map((t: { name: string }) => t.name).sort(), [
-    'add_domain', 'create_project', 'deploy', 'get_build_log', 'get_deploy_status', 'get_domain_status', 'get_runtime_log',
-    'list_projects', 'list_repos', 'set_env', 'set_google_verification', 'set_primary_domain', 'start_project', 'stop_project', 'unset_env',
+    'add_domain', 'create_database', 'create_project', 'deploy', 'get_build_log', 'get_database_status', 'get_deploy_status', 'get_domain_status', 'get_runtime_log',
+    'list_projects', 'list_repos', 'set_database_env', 'set_env', 'set_google_verification', 'set_primary_domain', 'start_project', 'stop_project', 'unset_env',
   ]);
   assert.ok(!tools.some((t: { name: string; description: string }) => /delete|remove/i.test(t.name)));
 });
@@ -99,6 +99,7 @@ test('User A sieht und ändert keine Projekte von B', db, async () => {
   const b = await newUser('b');
   const bProject = await createProject(b.user, 'geheim', 'https://github.com/heroku/node-js-getting-started');
   await sql`INSERT INTO project_env (project_id, key, value) VALUES (${bProject}, 'B_KEY', 'b-wert')`;
+  await sql`INSERT INTO project_databases (project_id, size_mib, env_name) VALUES (${bProject}, 1024, 'DATABASE_URL')`;
   const [bDeploy] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, log) VALUES (${bProject}, 'failed', 'log von b') RETURNING id`;
 
   assert.doesNotMatch((await call(a.token, 'list_projects')).text, /geheim/);
@@ -113,6 +114,10 @@ test('User A sieht und ändert keine Projekte von B', db, async () => {
     ['get_domain_status', { project_id: bProject }],
     ['set_primary_domain', { project_id: bProject, domain: 'x.example.com' }],
     ['set_google_verification', { project_id: bProject, content: 'google-site-verification: google1234.html' }],
+    ['create_database', { project_id: bProject }],
+    ['get_database_status', { project_id: bProject }],
+    ['set_database_env', { project_id: bProject, env_name: 'GESTOHLEN' }],
+    ['set_database_env', { project_id: bProject, env_name: null }],
   ] as const) {
     const r = await call(a.token, tool, args);
     assert.ok(r.error, tool);
@@ -125,6 +130,8 @@ test('User A sieht und ändert keine Projekte von B', db, async () => {
   assert.deepEqual(env.map((e) => [e.key, e.value]), [['B_KEY', 'b-wert']]);
   const [{ n }] = await sql`SELECT count(*)::int AS n FROM domains WHERE project_id = ${bProject}`;
   assert.equal(n, 0);
+  const dbs = await sql`SELECT size_mib, env_name FROM project_databases WHERE project_id = ${bProject}`;
+  assert.deepEqual(dbs.map((d) => [d.size_mib, d.env_name]), [[1024, 'DATABASE_URL']]);
 });
 
 test('set_env gibt nie Werte zurück, auch nicht im Audit-Log', db, async () => {

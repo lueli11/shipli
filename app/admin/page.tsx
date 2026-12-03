@@ -54,7 +54,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                 <UsageBar label="RAM" used={use.memory} max={use.memory_limit} format={gb} />
                 <UsageBar label="Speicher" used={use.storage} max={use.storage_limit} format={gb} />
                 <UsageBar label="Projekte" used={use.projects} max={use.max_projects} format={String} />
-                <UsageBar label="Ordner (zugeteilt)" used={use.volume} max={use.volume_limit} format={gb} />
+                <UsageBar label="Ordner und DBs (zugeteilt)" used={use.volume} max={use.volume_limit} format={gb} />
                 <UsageBar label="Bandbreite diesen Monat" used={use.rx_month + use.tx_month} format={gb} />
               </div>
               {q.in === id && q.error && <p className="notice-bad" role="alert">{q.error}</p>}
@@ -66,7 +66,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                 <label className="field"><span>CPU (Kerne)</span><input name="cpu" type="number" step="0.1" min="0.1" max="16" defaultValue={use.cpu_limit / 1000} required /></label>
                 <label className="field"><span>RAM (GB)</span><input name="memory" type="number" step="0.25" min="0.125" max="64" defaultValue={use.memory_limit / 2 ** 30} required /></label>
                 <label className="field"><span>Speicher (GB)</span><input name="storage" type="number" step="0.5" min="0.25" max="1024" defaultValue={use.storage_limit / 2 ** 30} required /></label>
-                <label className="field"><span title="Belegt im Cluster das Dreifache (eine Kopie pro Node)">Ordner (GB)</span><input name="volume" type="number" step="0.5" min="0" max="1024" defaultValue={use.volume_limit / 2 ** 30} required /></label>
+                <label className="field"><span title="Für Ordner und Datenbanken zusammen. Belegt im Cluster das Dreifache (eine Kopie pro Node), eine Datenbank im Cluster-Modus das Sechsfache">Ordner + DB (GB)</span><input name="volume" type="number" step="0.5" min="0" max="1024" defaultValue={use.volume_limit / 2 ** 30} required /></label>
                 <label className="field"><span>Projekte</span><input name="projects" type="number" step="1" min="0" max="100" defaultValue={use.max_projects} required /></label>
                 <Submit className="btn" busy="Speichert …">Grenzen speichern</Submit>
               </form>

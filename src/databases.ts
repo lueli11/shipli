@@ -1,0 +1,200 @@
+// Postgres pro Projekt (Phase 9): ein eigener CloudNativePG-Cluster im Namespace des Users, kein gemeinsamer Server.
+// So gelten NetworkPolicy, Quota und PSA des Users auch für die Datenbank, und fremde Apps erreichen sie nicht.
+import { AppsV1Api, CoreV1Api, CustomObjectsApi, DiscoveryV1Api, KubeConfig, KubernetesObjectApi, type KubernetesObject } from '@kubernetes/client-node';
+import { sql } from './db.ts';
+import { apply, appEnv, dbOf, defaultPod, deleteIfExists, labels, namespaceManifests, namespaceOf, quotaShortfall, validateEnvKey } from './deploy.ts';
+import { getLimits } from './limits.ts';
+import { getProject } from './projects.ts';
+import type { User } from './auth.ts';
+
+// gepinnt wie die anderen Images; ein Wechsel startet die Instanzen nacheinander neu (CNPG macht das Update selbst)
+export const DB_IMAGE = 'ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie';
+export const DB_MEMORY = 512; // MiB Limit pro Instanz, zählt zum RAM des Users
+export const DB_MIN_MIB = 512;
+export const DB_MAX_MIB = 5120;
+
+export type Database = { size_mib: number; env_name: string | null; created_at: Date };
+export type DatabaseState = { phase: string; ready: number; instances: number; primary: string | null };
+type ApiServer = { ips: string[]; port: number };
+
+const kube = () => {
+  const kc = new KubeConfig();
+  kc.loadFromDefault();
+  return kc;
+};
+
+const gb = (mib: number) => `${(mib / 1024).toLocaleString('de-CH', { maximumFractionDigits: 2 })} GB`;
+
+/** Cluster samt der NetworkPolicy, die CNPG zusätzlich zu shipli-default braucht. */
+export function dbManifests(user: string, project: string, sizeMib: number, instances: number, api: ApiServer): KubernetesObject[] {
+  const namespace = namespaceOf(user);
+  const wal = `${Math.floor(sizeMib / 4)}MB`;
+  return [
+    {
+      apiVersion: 'networking.k8s.io/v1',
+      kind: 'NetworkPolicy',
+      metadata: { name: 'shipli-db', namespace, labels: labels(user) },
+      spec: {
+        // nur Pods von CNPG; die Labels der App-Pods setzt Shipli, ein User kann sich dieses nicht geben
+        podSelector: { matchExpressions: [{ key: 'cnpg.io/cluster', operator: 'Exists' }] },
+        policyTypes: ['Ingress', 'Egress'],
+        // der Operator fragt den Stand der Instanzen ab
+        ingress: [{ from: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'cnpg-system' } } }], ports: [{ protocol: 'TCP', port: 8000 }] }],
+        // der Instance-Manager liest und schreibt seinen Cluster über die API; die liegt in einem privaten Netz,
+        // das shipli-default sperrt, darum genau die API-Server und ihr Port
+        egress: [{ to: api.ips.map((ip) => ({ ipBlock: { cidr: `${ip}/${ip.includes(':') ? 128 : 32}` } })), ports: [{ protocol: 'TCP', port: api.port }] }],
+      },
+    },
+    {
+      apiVersion: 'postgresql.cnpg.io/v1',
+      kind: 'Cluster',
+      // nicht shipli/project: der Service der App wählt seine Pods danach aus
+      metadata: { name: dbOf(project), namespace, labels: { ...labels(user), 'shipli/database': project } },
+      spec: {
+        instances,
+        imageName: DB_IMAGE,
+        resources: { requests: { cpu: '50m', memory: '256Mi' }, limits: { memory: `${DB_MEMORY}Mi` } },
+        storage: { size: `${sizeMib}Mi` },
+        // Standard wäre 1 GB WAL und unbegrenzt für eine ausgefallene Replika: das füllt ein kleines Volume, dann
+        // startet Postgres nicht mehr
+        postgresql: { parameters: { max_wal_size: wal, max_slot_wal_keep_size: wal } },
+        // toter Node: Ersatz nach 30 s statt 5 min, wie bei den Apps
+        affinity: { tolerations: ['not-ready', 'unreachable'].map((t) => ({ key: `node.kubernetes.io/${t}`, operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 30 })) },
+      },
+    },
+  ] as unknown as KubernetesObject[];
+}
+
+/** Adressen der API-Server (k3s: jeder Server-Node auf 6443), aus dem EndpointSlice des Service kubernetes. */
+async function apiServer(kc: KubeConfig): Promise<ApiServer> {
+  const slice = await kc.makeApiClient(DiscoveryV1Api).readNamespacedEndpointSlice({ name: 'kubernetes', namespace: 'default' });
+  const ips = (slice.endpoints ?? []).flatMap((e) => e.addresses);
+  const port = slice.ports?.[0]?.port;
+  if (!ips.length || !port) throw new Error('Adresse der Kubernetes-API nicht gefunden');
+  return { ips, port };
+}
+
+/** Was die Datenbank in der Quota belegt (Pods der Instanzen, Volumes zählt checkStorage über volume_limit). */
+export function dbPods(user: string, limits: Parameters<typeof defaultPod>[1], instances: number): Record<string, string> {
+  const pod = defaultPod(user, limits);
+  return {
+    'requests.cpu': `${50 * instances}m`,
+    'limits.cpu': `${parseInt(pod['limits.cpu']) * instances}m`,
+    'limits.memory': `${DB_MEMORY * instances}Mi`,
+    'limits.ephemeral-storage': `${parseInt(pod['limits.ephemeral-storage']) * instances}Mi`,
+    pods: String(instances),
+  };
+}
+
+const QUOTA_NAMES: Record<string, string> = {
+  'requests.cpu': 'CPU', 'limits.cpu': 'CPU', 'limits.memory': 'RAM', 'limits.ephemeral-storage': 'Speicher', pods: 'Pods',
+};
+
+export async function getDatabase(userId: number, projectId: number): Promise<Database | undefined> {
+  const [d] = await sql<Database[]>`SELECT d.size_mib, d.env_name, d.created_at FROM project_databases d JOIN projects p ON p.id = d.project_id
+    WHERE d.project_id = ${projectId} AND p.user_id = ${userId}`;
+  return d;
+}
+
+/** Legt den Cluster an; Betriebsart wie das Projekt (einzeln 1 Instanz, Cluster 2). */
+export async function createDatabase(user: User, projectId: number, sizeMib: number, envName: string | null = null): Promise<void> {
+  const project = await getProject(user.id, projectId);
+  if (!project) throw new Error('Projekt nicht gefunden');
+  if (!Number.isSafeInteger(sizeMib) || sizeMib < DB_MIN_MIB || sizeMib > DB_MAX_MIB) throw new Error(`Grösse: ${gb(DB_MIN_MIB)} bis ${gb(DB_MAX_MIB)}`);
+  if (envName) validateEnvKey(envName);
+  const instances = project.replicas;
+  const kc = kube();
+  const limits = await getLimits(user.id);
+
+  // RAM, CPU und Pods vorher prüfen: sonst hängt der Cluster ohne Meldung beim Anlegen der Pods
+  const quota = await kc.makeApiClient(CoreV1Api).readNamespacedResourceQuota({ name: 'shipli-default', namespace: namespaceOf(user.name) }).catch(() => undefined);
+  const short = quotaShortfall(user.name, limits, quota?.status, dbPods(user.name, limits, instances));
+  if (short) {
+    const what = QUOTA_NAMES[short.key] ?? short.key;
+    throw new Error(`Für die Datenbank reicht dein ${what} nicht (sie braucht ${DB_MEMORY} MiB RAM pro Instanz, ${instances === 2 ? 'im Cluster-Modus zwei' : 'eine'}). Stoppe oder lösche etwas, oder frag den Admin nach mehr.`);
+  }
+
+  await sql.begin(async (tx) => {
+    // FOR UPDATE: zwei gleichzeitige Anfragen können die Grenze nicht gemeinsam überschreiten
+    const [u] = await tx<{ limit: number; used: number }[]>`
+      SELECT u.volume_limit AS limit, (${allocatedMib(user.id)}) AS used FROM users u WHERE u.id = ${user.id} FOR UPDATE`;
+    const need = sizeMib * instances;
+    if (u.used + need > u.limit) {
+      throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.used)}${instances > 1 ? `; im Cluster-Modus zählt die Datenbank doppelt (${gb(need)})` : ''}. Frag den Admin nach mehr.`);
+    }
+    try {
+      await tx`INSERT INTO project_databases (project_id, size_mib, env_name) VALUES (${projectId}, ${sizeMib}, ${envName})`;
+    } catch (err) {
+      if ((err as { code?: string }).code === '23505') throw new Error('Dieses Projekt hat schon eine Datenbank');
+      throw err;
+    }
+  });
+  try {
+    const objects = KubernetesObjectApi.makeApiClient(kc);
+    for (const obj of [...namespaceManifests(user.name, limits), ...dbManifests(user.name, project.name, sizeMib, instances, await apiServer(kc))]) await apply(objects, obj);
+  } catch (err) {
+    // ohne Cluster soll auch keine Zeile stehen bleiben, sonst blockiert sie einen zweiten Versuch
+    await sql`DELETE FROM project_databases WHERE project_id = ${projectId}`;
+    throw err;
+  }
+  if (envName) await patchAppEnv(kc, user.name, project.name, envName);
+}
+
+/** Zugeteilte MiB (Ordner plus Datenbanken mal Instanzen) eines Users; zählt gegen volume_limit. */
+export const allocatedMib = (userId: number) => sql`
+  SELECT (coalesce(sum(p.volume_mib), 0) + coalesce(sum(d.size_mib * p.replicas), 0))::int FROM projects p
+  LEFT JOIN project_databases d ON d.project_id = p.id WHERE p.user_id = ${userId}`;
+
+/** Stand aus dem Cluster-Objekt; undefined, wenn es (noch) keines gibt. */
+export async function databaseState(user: string, project: string): Promise<DatabaseState | undefined> {
+  try {
+    const c = await kube().makeApiClient(CustomObjectsApi).getNamespacedCustomObject({
+      group: 'postgresql.cnpg.io', version: 'v1', namespace: namespaceOf(user), plural: 'clusters', name: dbOf(project),
+    }) as { spec: { instances: number }; status?: { phase?: string; readyInstances?: number; currentPrimary?: string } };
+    return { phase: c.status?.phase ?? 'wird angelegt', ready: c.status?.readyInstances ?? 0, instances: c.spec.instances, primary: c.status?.currentPrimary ?? null };
+  } catch (err) {
+    if ((err as { code?: number }).code === 404) return undefined;
+    throw err;
+  }
+}
+
+/** Bereit heisst: alle Instanzen laufen und CNPG meldet den Cluster gesund. */
+export const isReady = (s?: DatabaseState) => !!s && s.ready === s.instances && s.phase === 'Cluster in healthy state';
+
+/** Variable mit der Verbindungs-URL setzen oder entfernen (null); rollt die App ohne neuen Build neu aus. */
+export async function setDatabaseEnv(user: User, projectId: number, envName: string | null): Promise<void> {
+  if (envName) validateEnvKey(envName);
+  const project = await getProject(user.id, projectId);
+  if (!project) throw new Error('Projekt nicht gefunden');
+  const [d] = await sql`UPDATE project_databases SET env_name = ${envName} WHERE project_id = ${projectId} RETURNING 1`;
+  if (!d) throw new Error('Dieses Projekt hat keine Datenbank');
+  await patchAppEnv(kube(), user.name, project.name, envName);
+}
+
+/** Ersetzt die Variablen des App-Containers; ein noch nie deploytes Projekt bekommt sie beim ersten Deploy. */
+async function patchAppEnv(kc: KubeConfig, user: string, project: string, envName: string | null) {
+  await kc.makeApiClient(AppsV1Api).patchNamespacedDeployment({
+    name: project, namespace: namespaceOf(user), body: [{ op: 'replace', path: '/spec/template/spec/containers/0/env', value: appEnv(project, envName) }],
+  }).catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
+}
+
+/** Löscht Cluster, Volumes und Daten; vorher die Variable, sonst startet ein neuer App-Pod ohne ihr Secret nicht. */
+export async function deleteDatabase(user: User, projectId: number, confirm: string): Promise<void> {
+  const project = await getProject(user.id, projectId);
+  if (!project) throw new Error('Projekt nicht gefunden');
+  if (confirm.trim() !== project.name) throw new Error(`Zum Löschen genau "${project.name}" eintippen`);
+  const db = await getDatabase(user.id, projectId);
+  if (!db) throw new Error('Dieses Projekt hat keine Datenbank');
+  const kc = kube();
+  if (db.env_name) await patchAppEnv(kc, user.name, project.name, null);
+  // zuerst im Cluster: schlägt das fehl, bleibt die Zeile und Löschen lässt sich wiederholen
+  await deleteIfExists(KubernetesObjectApi.makeApiClient(kc), 'postgresql.cnpg.io/v1', 'Cluster', dbOf(project.name), namespaceOf(user.name));
+  await sql`DELETE FROM project_databases WHERE project_id = ${projectId}`;
+}
+
+/** Vor jedem Deploy: Policy neu, falls sich die Adressen der API-Server geändert haben (Node ersetzt). */
+export async function refreshDbPolicy(user: string, project: string, db: Database, instances: number): Promise<void> {
+  const kc = kube();
+  const [policy] = dbManifests(user, project, db.size_mib, instances, await apiServer(kc));
+  await apply(KubernetesObjectApi.makeApiClient(kc), policy);
+}

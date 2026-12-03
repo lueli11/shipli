@@ -277,7 +277,7 @@ export type Usage = {
   memory: number; memory_limit: number; // Bytes
   storage: number; storage_limit: number; // Bytes
   projects: number; max_projects: number;
-  volume: number; volume_limit: number; // Bytes, zugeteilte Ordner (nicht belegt)
+  volume: number; volume_limit: number; // Bytes, zugeteilte Ordner und Datenbanken (nicht belegt)
   rx_month: number; tx_month: number; // Bytes seit dem 1. des Monats
 };
 
@@ -290,8 +290,10 @@ export async function usage(userId?: number): Promise<Usage[]> {
       FROM pod_metrics m, last WHERE m.at = last.at GROUP BY m.user_id
     ),
     img AS (
-      SELECT p.user_id, sum(d.image_bytes) AS bytes, count(*) AS projects, sum(p.volume_mib)::bigint * 1048576 AS volume FROM projects p
+      SELECT p.user_id, sum(d.image_bytes) AS bytes, count(*) AS projects,
+        (coalesce(sum(p.volume_mib), 0) + coalesce(sum(db.size_mib * p.replicas), 0))::bigint * 1048576 AS volume FROM projects p
       LEFT JOIN LATERAL (SELECT image_bytes FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) d ON true
+      LEFT JOIN project_databases db ON db.project_id = p.id
       GROUP BY p.user_id
     ),
     month AS (

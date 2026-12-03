@@ -65,6 +65,10 @@ rules:
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
     verbs: [create, patch]
+  # Datenbanken pro Projekt (Phase 9); die Policy unten lässt sie nur in shipli-u-* zu
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters]
+    verbs: [get, create, patch, delete]
   # Messung: Shipli fragt die Kubelets direkt; bewusst nicht nodes/proxy, das erlaubt exec in jeden Pod
   - apiGroups: [""]
     resources: [nodes]
@@ -78,6 +82,23 @@ kind: ClusterRoleBinding
 metadata:
   name: shipli
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: shipli }
+subjects: [{ kind: ServiceAccount, name: shipli, namespace: shipli-system }]
+---
+# Adressen der API-Server für die NetworkPolicy der Datenbanken (src/databases.ts), nur lesen und nur dieses Objekt
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shipli-api-adressen
+  namespace: default
+rules:
+  - { apiGroups: [discovery.k8s.io], resources: [endpointslices], resourceNames: [kubernetes], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shipli-api-adressen
+  namespace: default
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: shipli-api-adressen }
 subjects: [{ kind: ServiceAccount, name: shipli, namespace: shipli-system }]
 ---
 apiVersion: apps/v1

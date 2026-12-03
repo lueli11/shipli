@@ -27,6 +27,16 @@ else
   echo "Hinweis: kein Projekt eines anderen Users gefunden, Abschottung zwischen Usern nicht geprüft"
 fi
 
+# Datenbanken (Phase 9): die eigene muss erreichbar sein, die eines anderen Users nicht
+own_db=$(kubectl -n "$ns" get svc -l cnpg.io/cluster -o name 2>/dev/null | grep -- '-rw$' | head -1 || true)
+other_db=$(kubectl get svc -A -l cnpg.io/cluster -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' \
+  | grep '^shipli-u-' | grep -v "^$ns/" | grep -- '-rw$' | head -1 || true)
+db_check=""
+[ -n "$own_db" ] && db_check="check offen eigene-db ${own_db#service/}.$ns.svc.cluster.local 5432"
+[ -n "$other_db" ] && db_check="$db_check
+  check zu anderer-user-db ${other_db#*/}.${other_db%/*}.svc.cluster.local 5432"
+[ -z "$other_db" ] && echo "Hinweis: keine Datenbank eines anderen Users gefunden, Abschottung der Datenbanken nicht geprüft"
+
 tmp=$(mktemp -d)
 cleanup() {
   kubectl -n "$ns" delete pod isolation-test --ignore-not-found --wait=false >/dev/null
@@ -62,6 +72,7 @@ run() {
   check zu postgres-replika shipli-db-r.shipli-system.svc.cluster.local 5432
   check zu shipli-ui shipli.shipli-system.svc.cluster.local 80
   $other_check
+  $db_check
 }
 run sofort
 sleep 30
@@ -107,6 +118,10 @@ muss_scheitern "Shipli-SA: Namespace evil anlegen" kubectl create ns evil --as="
 muss_scheitern "Shipli-SA: shipli-u-Namespace ohne PSA anlegen" kubectl create ns shipli-u-isolationsprobe --as="$sa" --dry-run=server
 muss_scheitern "Shipli-SA: Namespace zot löschen" kubectl delete ns zot --as="$sa" --dry-run=server
 muss_scheitern "Shipli-SA: zot-Konten ändern" kubectl auth can-i update secret/zot-zugang -n zot --as="$sa" --quiet
+# RBAC erlaubt Datenbanken clusterweit, die Admission-Policy nur in shipli-u-*
+muss_scheitern "Shipli-SA: Datenbank in shipli-system anlegen" kubectl -n shipli-system create --as="$sa" --dry-run=server -f - \
+  <<<'{"apiVersion":"postgresql.cnpg.io/v1","kind":"Cluster","metadata":{"name":"evil"},"spec":{"instances":1,"storage":{"size":"1Gi"}}}'
+muss_scheitern "Shipli-SA: Endpunkte in default auflisten" kubectl auth can-i list endpointslices -n default --as="$sa" --quiet
 muss_scheitern "zot-sync: Secrets in shipli-system lesen" kubectl auth can-i get secrets -n shipli-system --as=system:serviceaccount:shipli-system:zot-sync --quiet
 muss_scheitern "zot-sync: andere Secrets in zot ändern" kubectl auth can-i update secret/evil -n zot --as=system:serviceaccount:shipli-system:zot-sync --quiet
 

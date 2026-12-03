@@ -63,10 +63,10 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                 : <p className="notice-ok" role="status">Gespeichert und im Cluster angewendet.</p>)}
               <form action={setLimitsAction} className="grid grid-cols-2 gap-3 sm:grid-cols-6 sm:items-end">
                 <input type="hidden" name="userId" value={u.id} />
-                <label className="field"><span>CPU (Kerne)</span><input name="cpu" type="number" step="0.1" min="0.1" max="16" defaultValue={use.cpu_limit / 1000} required /></label>
-                <label className="field"><span>RAM (GB)</span><input name="memory" type="number" step="0.25" min="0.125" max="64" defaultValue={use.memory_limit / 2 ** 30} required /></label>
-                <label className="field"><span>Speicher (GB)</span><input name="storage" type="number" step="0.5" min="0.25" max="1024" defaultValue={use.storage_limit / 2 ** 30} required /></label>
-                <label className="field"><span title="Für Ordner und Datenbanken zusammen. Belegt im Cluster das Dreifache (eine Kopie pro Node), eine Datenbank im Cluster-Modus das Sechsfache">Ordner + DB (GB)</span><input name="volume" type="number" step="0.5" min="0" max="1024" defaultValue={use.volume_limit / 2 ** 30} required /></label>
+                <label className="field"><span>CPU (Kerne)</span><input name="cpu" type="number" step="any" min="0.1" max="16" defaultValue={use.cpu_limit / 1000} required /></label>
+                <label className="field"><span>RAM (GB)</span><input name="memory" type="number" step="any" min="0.125" max="64" defaultValue={use.memory_limit / 2 ** 30} required /></label>
+                <label className="field"><span>Speicher (GB)</span><input name="storage" type="number" step="any" min="0.25" max="1024" defaultValue={use.storage_limit / 2 ** 30} required /></label>
+                <label className="field"><span title="Für Ordner und Datenbanken zusammen. Belegt im Cluster das Dreifache (eine Kopie pro Node), eine Datenbank im Cluster-Modus das Sechsfache">Ordner + DB (GB)</span><input name="volume" type="number" step="any" min="0" max="1024" defaultValue={use.volume_limit / 2 ** 30} required /></label>
                 <label className="field"><span>Projekte</span><input name="projects" type="number" step="1" min="0" max="100" defaultValue={use.max_projects} required /></label>
                 <Submit className="btn" busy="Speichert …">Grenzen speichern</Submit>
               </form>

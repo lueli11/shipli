@@ -136,6 +136,10 @@ test('Build schiebt dasselbe Image an jede erreichbare Registry-Instanz', () => 
   const output = pod.containers[0].args[pod.containers[0].args.indexOf('--output') + 1];
   // Anführungszeichen: BuildKit liest --output als CSV, sonst wäre der zweite Name ein eigenes Feld
   assert.match(output, /^type=image,"name=zot-0:5000\/[^,]+:f{40},zot-1:5000\/[^,]+:f{40}",push=true/);
+  // Cache immer an dieselbe Instanz, sonst findet der nächste Build ihn nur zufällig
+  for (const flag of ['--export-cache', '--import-cache']) {
+    assert.match(pod.containers[0].args[pod.containers[0].args.indexOf(flag) + 1], /ref=zot-0:5000\/[^,]+:buildcache,/);
+  }
 });
 
 test('Dockerfile-Pfade bleiben im Repo', () => {

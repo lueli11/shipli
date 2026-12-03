@@ -102,8 +102,10 @@ export function validate({ user, project, repo, env = {}, build, replicas = 1, v
 
 export const namespaceOf = (user: string) => `shipli-u-${user}`;
 export const hostOf = (user: string, project: string) => `${project}--${user}.${config.domain}`;
+// SHIPLI_HIDE_APP_URL: die Shipli-Adressen sind von aussen nicht erreichbar (z. B. Heim-IP versteckt); Routen bleiben, nur die Anzeige fällt weg
+export const hideAppUrl = () => !!process.env.SHIPLI_HIDE_APP_URL;
 const imageOf = (registry: string, user: string, project: string, sha: string) => `${registry}/${user}/${project}:${sha}`;
-const cacheOf = (user: string, project: string) => `${config.registryPush}/${user}/${project}:buildcache`;
+const cacheOf = (registry: string, user: string, project: string) => `${registry}/${user}/${project}:buildcache`;
 const envSecretOf = (project: string) => `${project}-env`;
 const volumeOf = (project: string) => `${project}-data`;
 export const dbOf = (project: string) => `${project}-db`;
@@ -217,8 +219,10 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               // mehrere Namen in Anführungszeichen (CSV), dasselbe Image an jede Registry-Instanz
               '--output', `type=image,"name=${registries.map((r) => imageOf(r, user, project, sha)).join(',')}",push=true,registry.insecure=true`,
               // BuildKit-State ist ein emptyDir, also Cache pro Projekt in zot; mode=max behält auch die Zwischenschritte (yarn install)
-              '--export-cache', `type=registry,ref=${cacheOf(user, project)},mode=max,registry.insecure=true`,
-              '--import-cache', `type=registry,ref=${cacheOf(user, project)},registry.insecure=true`,
+              // Cache nur an die erste erreichbare Instanz: der Abgleich nimmt buildcache aus (src/zot-sync.ts), über den
+              // Service zot landete er zufällig mal hier, mal dort, und jeder zweite Build fand ihn nicht
+              '--export-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},mode=max,registry.insecure=true`,
+              '--import-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},registry.insecure=true`,
             ],
             resources: { requests: { cpu: '500m', memory: '1Gi' }, limits: { cpu: '2', memory: '3Gi' } },
             // der Git-Token bleibt draussen: ohne Prozess-Sandbox könnten Build-Schritte die Umgebung von buildkitd lesen
@@ -577,7 +581,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   const port = process.env.SHIPLI_HTTP_PORT ? `:${process.env.SHIPLI_HTTP_PORT}` : '';
   const url = `${process.env.SHIPLI_DOMAIN_SCHEME ?? 'http'}://${hostOf(input.user, input.project)}${port}`;
   const secs = Math.round((Date.now() - started) / 1000);
-  out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min: ${url}\n`);
+  out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
   return { url, sha };
 }
 

@@ -1,5 +1,5 @@
 import { redirect } from 'next/navigation';
-import { runtimeLog } from '../../../src/deploy.ts';
+import { hideAppUrl, runtimeLog } from '../../../src/deploy.ts';
 import { getDeployment, getProject, listDeployments, listEnvKeys } from '../../../src/projects.ts';
 import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, setBuildAction, setDatabaseEnvAction, setEnvAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
 import { databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady } from '../../../src/databases.ts';
@@ -36,7 +36,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
   // Hauptdomain erst zeigen, wenn ihr Zertifikat angelegt ist (vorher antwortet sie nicht über HTTPS)
   const primary = domains.find((d) => d.is_primary && d.status === 'cert');
   const addresses = project.url
-    ? [...(primary ? [{ label: 'Hauptdomain', url: `https://${primary.name}` }] : []), { label: 'Shipli-Adresse', url: project.url }]
+    ? [...(primary ? [{ label: 'Hauptdomain', url: `https://${primary.name}` }] : []), ...(hideAppUrl() ? [] : [{ label: 'Shipli-Adresse', url: project.url }])]
     : [];
   const shown = await getDeployment(user.id, Number(selected ?? deployments[0]?.id));
   let runtime = '';

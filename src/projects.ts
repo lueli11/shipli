@@ -1,6 +1,6 @@
 import { Writable } from 'node:stream';
 import { sql } from './db.ts';
-import { deploy, FAIL, imageBytes, removeApp, removeNamespace, scaleApp, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { deploy, FAIL, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { githubApp, installationToken } from './github.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, type User } from './auth.ts';
@@ -16,7 +16,7 @@ export type Deployment = { id: number; status: 'building' | 'done' | 'failed'; s
 export async function listProjects(userId: number): Promise<(Project & { live: string | null; deployment_id: number | null })[]> {
   return sql<(Project & { live: string | null; deployment_id: number | null })[]>`
     SELECT p.id, p.name, p.repo, p.stopped, d.status, d.url, d.id AS deployment_id,
-      CASE WHEN ok.url IS NOT NULL THEN coalesce('https://' || dom.name, ok.url) END AS live
+      CASE WHEN ok.url IS NOT NULL THEN coalesce('https://' || dom.name, CASE WHEN ${!hideAppUrl()} THEN ok.url END) END AS live
     FROM projects p
     LEFT JOIN LATERAL (SELECT id, status, url FROM deployments WHERE project_id = p.id ORDER BY id DESC LIMIT 1) d ON true
     LEFT JOIN LATERAL (SELECT url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) ok ON true
@@ -100,7 +100,7 @@ export async function getDeployment(userId: number, deploymentId: number): Promi
   const [d] = await sql<Deployment[]>`
     SELECT d.id, d.status, d.sha, d.url, d.log, d.created_at FROM deployments d JOIN projects p ON p.id = d.project_id
     WHERE d.id = ${deploymentId} AND p.user_id = ${userId}`;
-  return d;
+  return d && { ...d, url: hideAppUrl() ? null : d.url };
 }
 
 /**

@@ -14,6 +14,15 @@ first=${nodes[0]}
 export SHIPLI_DOMAIN_SCHEME=${SHIPLI_DOMAIN_SCHEME:-http}
 # Longhorn: eine Kopie pro Node, höchstens 3
 export SHIPLI_REPLICAS=$(( ${#nodes[@]} < 3 ? ${#nodes[@]} : 3 ))
+# Backup (infra/backup.yaml): nur mit Ziel; die Schlüssel liegen in backup-s3 im Konfig-Ordner, nicht in der Konfiguration
+export SHIPLI_BACKUP_TARGET=${SHIPLI_BACKUP_TARGET:-} SHIPLI_BACKUP_ENDPOINT=${SHIPLI_BACKUP_ENDPOINT:-}
+export SHIPLI_BACKUP_SECRET=${SHIPLI_BACKUP_TARGET:+shipli-backup}
+if [ -n "$SHIPLI_BACKUP_TARGET" ]; then
+  [ -s "$state/backup-s3" ] || { echo "$state/backup-s3 fehlt (Zeilen AWS_ACCESS_KEY_ID=… und AWS_SECRET_ACCESS_KEY=…)" >&2; exit 1; }
+  SHIPLI_BACKUP_KEY_ID=$(sed -n 's/^AWS_ACCESS_KEY_ID=//p' "$state/backup-s3")
+  SHIPLI_BACKUP_KEY=$(sed -n 's/^AWS_SECRET_ACCESS_KEY=//p' "$state/backup-s3")
+  export SHIPLI_BACKUP_KEY_ID SHIPLI_BACKUP_KEY
+fi
 render() { "$(dirname "${BASH_SOURCE[0]}")/render.sh" "$1"; }
 # Geheimnis aus dem Konfig-Ordner, beim ersten Mal zufällig erzeugt
 secret() { [ -s "$state/$1" ] || (umask 077; openssl rand -hex 24 > "$state/$1"); cat "$state/$1"; }

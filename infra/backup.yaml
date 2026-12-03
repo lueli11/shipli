@@ -1,0 +1,80 @@
+# Backup, nur mit SHIPLI_BACKUP_TARGET (infra/manifests-sync.sh legt die Datei sonst nicht ab).
+# Longhorn sichert alle Volumes ohne eigene Recurring-Jobs (Gruppe default): Ordner der Apps, zot, shipli-db und den
+# Dump unten. Die Volumes von shipli-db sind nur absturzsicher gesichert, darum zusätzlich ein pg_dump zehn Minuten
+# vor dem stündlichen Backup; zurückspielen geht damit in jeden neuen Postgres.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: shipli-backup
+  namespace: longhorn-system
+stringData:
+  AWS_ACCESS_KEY_ID: "${SHIPLI_BACKUP_KEY_ID}"
+  AWS_SECRET_ACCESS_KEY: "${SHIPLI_BACKUP_KEY}"
+  AWS_ENDPOINTS: "${SHIPLI_BACKUP_ENDPOINT}"
+---
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: stuendlich
+  namespace: longhorn-system
+spec:
+  cron: "0 * * * *"
+  task: backup
+  groups: [default]
+  retain: 24
+  concurrency: 2
+---
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: taeglich
+  namespace: longhorn-system
+spec:
+  cron: "30 2 * * *"
+  task: backup
+  groups: [default]
+  retain: 14
+  concurrency: 2
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shipli-db-dumps
+  namespace: shipli-system
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: shipli-db-dump
+  namespace: shipli-system
+spec:
+  schedule: "50 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext: { runAsUser: 26, runAsGroup: 26, fsGroup: 26, runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+          containers:
+            - name: dump
+              # gleiche Hauptversion wie shipli-db (deploy/db.yaml), pg_dump verweigert neuere Server
+              image: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
+              env:
+                - { name: PGHOST, value: shipli-db-rw }
+                - { name: PGDATABASE, value: shipli }
+                - name: PGUSER
+                  valueFrom: { secretKeyRef: { name: shipli-db-app, key: username } }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: shipli-db-app, key: password } }
+              # erst fertig schreiben, dann umbenennen: ein abgebrochener Dump ersetzt nie den letzten guten
+              command: [sh, -ec, 'pg_dump -Fc -f /dumps/shipli.dump.part; mv /dumps/shipli.dump.part "/dumps/shipli-$(date -u +%Y%m%dT%H%MZ).dump"; ls -1t /dumps/shipli-*.dump | tail -n +4 | xargs -r rm --']
+              resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 256Mi } }
+              securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+              volumeMounts: [{ name: dumps, mountPath: /dumps }]
+          volumes: [{ name: dumps, persistentVolumeClaim: { claimName: shipli-db-dumps } }]

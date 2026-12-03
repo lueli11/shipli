@@ -12,6 +12,7 @@ dir=/var/lib/rancher/k3s/server/manifests
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for f in manifests/*.yaml; do render "$f" > "$tmp/${f#manifests/}"; done
+[ -n "$SHIPLI_BACKUP_TARGET" ] && render backup.yaml > "$tmp/backup.yaml"
 
 if [ $apply = 1 ]; then
   # zot lief bis Dezember 2026 als Helm-Chart. Erst ganz abbauen lassen: kämen die neuen Objekte gleichzeitig, löschte

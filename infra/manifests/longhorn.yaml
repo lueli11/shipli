@@ -13,7 +13,15 @@ spec:
     persistence:
       defaultClass: true
       defaultClassReplicaCount: ${SHIPLI_REPLICAS}
+    # Backup-Ziel (infra/backup.yaml); leer = keins
+    defaultBackupStore:
+      backupTarget: ${SHIPLI_BACKUP_TARGET}
+      backupTargetCredentialSecret: ${SHIPLI_BACKUP_SECRET}
     defaultSettings:
       defaultReplicaCount: ${SHIPLI_REPLICAS}
       # Fällt eine Node aus, Pods mit Volume zwangsweise löschen; sonst ziehen Postgres & Co. nie um
       nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
+      # Volumes sind dünn belegt (zot 20 GiB × 2 × Kopien); Schutz bleibt storageMinimalAvailablePercentage 25 %
+      storageOverProvisioningPercentage: 200
+      # Dump-Volumes hängen nur während des Dumps an einem Pod; sonst übersprängen die Backups sie
+      allowRecurringJobWhileVolumeDetached: true

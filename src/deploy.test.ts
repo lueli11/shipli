@@ -81,6 +81,9 @@ test('Build hat Limits und den zot-Zugang nur im build-Container', () => {
   assert.ok(!JSON.stringify(pod.initContainers[0]).includes('zot'));
   // eigenes zot-Konto pro User, sonst überschreibt ein Build Images und Cache anderer
   assert.equal(pod.volumes.find((v: { name: string }) => v.name === 'zot')?.secret?.secretName, 'zot-push-nino');
+  // seccomp Unconfined geht nur mit eigenem User-Namespace
+  assert.equal(pod.hostUsers, false);
+  assert.ok(pod.containers[0].volumeMounts.some((m: { mountPath: string }) => m.mountPath === '/etc/subuid'));
 });
 
 test('Ordner: PVC, Mount und Recreate, ohne Ordner nichts davon', () => {

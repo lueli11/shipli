@@ -177,8 +177,12 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
         spec: {
           restartPolicy: 'Never',
           automountServiceAccountToken: false,
+          // eigener User-Namespace: Builds laufen mit seccomp Unconfined, ein Kernel-Exploit wäre sonst root auf der Node
+          hostUsers: false,
           volumes: [
             { name: 'work', emptyDir: { sizeLimit: '2Gi' } },
+            // das rootless-Image vergibt IDs ab 100000, im User-Namespace des Pods gibt es nur 0–65535 (deploy/shipli.yaml)
+            { name: 'ids', configMap: { name: 'buildkit-ids' } },
             { name: 'buildkit', emptyDir: { sizeLimit: '10Gi' } },
             // zot-Konto des Users (scripts/zot-sync.ts), darf nur <user>/** schreiben: ein präparierter Build kann
             // es lesen, kommt damit aber nicht an Images und Build-Cache anderer User
@@ -239,6 +243,8 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               { name: 'work', mountPath: '/work', readOnly: true },
               { name: 'buildkit', mountPath: '/home/user/.local/share/buildkit' },
               { name: 'zot', mountPath: '/home/user/.docker', readOnly: true },
+              { name: 'ids', mountPath: '/etc/subuid', subPath: 'subuid', readOnly: true },
+              { name: 'ids', mountPath: '/etc/subgid', subPath: 'subgid', readOnly: true },
             ],
           }],
         },

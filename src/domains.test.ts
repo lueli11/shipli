@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { acceptInvite, createInvite, login, userBySession } from './auth.ts';
 import { createProject, deleteAccount, deleteProject, getProject } from './projects.ts';
-import { addDomains, dnsLight, domainManifests, isCloudflare, listDomains, normalizeDomain, setGoogleVerification, validateDomain, validateGoogleFile, googleFileFromContent, withWww } from './domains.ts';
+import { addDomains, dnsLight, domainManifests, isCloudflare, listDomains, normalizeDomain, proofNames, setGoogleVerification, validateDomain, validateGoogleFile, googleFileFromContent, withWww } from './domains.ts';
 import { GET as googleGet } from '../app/api/google/[file]/route.ts';
 import { sql } from './db.ts';
 
@@ -28,6 +28,11 @@ test('kaputte Namen, IPs und gesperrte Domains werden abgelehnt', () => {
 test('www-Variante kommt dazu, in beide Richtungen', () => {
   assert.deepEqual(withWww('example.ch'), ['example.ch', 'www.example.ch']);
   assert.deepEqual(withWww('www.example.ch'), ['www.example.ch', 'example.ch']);
+});
+
+test('TXT-Nachweis gilt auf der Domain selbst und jeder übergeordneten, nie auf der TLD allein', () => {
+  assert.deepEqual(proofNames('example.ch'), ['_shipli.example.ch']);
+  assert.deepEqual(proofNames('www.shop.example.co.uk'), ['_shipli.www.shop.example.co.uk', '_shipli.shop.example.co.uk', '_shipli.example.co.uk', '_shipli.co.uk']);
 });
 
 test('Cloudflare-IPs werden erkannt', () => {
@@ -152,6 +157,30 @@ test('Domain gilt plattformweit nur einmal, auch in anderer Schreibweise', db, a
   assert.deepEqual(list.map((d) => [d.name, d.is_primary]), [[domain, true], [`www.${domain}`, false]]);
   assert.equal((await listDomains(b.id, pa)).length, 0);
   await assert.rejects(addDomains(a.id, pa, ['a', 'b', 'c', 'd'].map((x) => `${x}${domain}`)), /Höchstens 5/);
+});
+
+// shortcut: die Übernahme einer Domain mit Zertifikat (removeDomain beim alten Besitzer) braucht einen Cluster und fehlt hier
+test('Fremde Domain: nur mit TXT-Nachweis übernehmbar', db, async (t) => {
+  const a = await newUser('txt-a');
+  const b = await newUser('txt-b');
+  const pa = await createProject(a, 'web', 'https://github.com/lueli11/webseite');
+  const pb = await createProject(b, 'web', 'https://github.com/lueli11/webseite');
+  const [squat, verified] = [`s${suffix}.example.ch`, `v${suffix}.example.ch`];
+  await addDomains(a.id, pa, [squat, verified]);
+  await sql`UPDATE domains SET status = 'cert' WHERE name = ${verified}`;
+  const [{ domain_token: token }] = await sql<{ domain_token: string }[]>`SELECT domain_token FROM users WHERE id = ${b.id}`;
+  let txt: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request) => {
+    const q = new URL(String(url)).searchParams;
+    return Response.json({ Answer: q.get('type') === 'TXT' && txt.includes(q.get('name')!) ? [{ type: 16, data: `"${token}"` }] : [] });
+  });
+
+  await assert.rejects(addDomains(b.id, pb, [squat]), (err: Error) => err.message.includes(`TXT _shipli.${squat} → ${token}`));
+  txt = [`_shipli.${squat}`];
+  await assert.rejects(addDomains(b.id, pb, [verified]), /schon verwendet/, 'Nachweis gilt nur für die eigene Domain');
+  await addDomains(b.id, pb, [squat]);
+  assert.deepEqual((await listDomains(a.id, pa)).map((d) => d.name), [verified]);
+  assert.deepEqual((await listDomains(b.id, pb)).map((d) => d.name), [squat]);
 });
 
 test('Google-Endpunkt: nur eigener Host, eigene Datei und Domain mit Zertifikat', db, async () => {

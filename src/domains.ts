@@ -91,16 +91,17 @@ export function dnsLight(answers: Answer[], ip: string): Light {
 }
 
 const RESOLVERS = ['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve'];
+const TYPES = { A: 1, AAAA: 28, TXT: 16 } as const;
 
-async function doh(resolver: string, name: string, type: 'A' | 'AAAA'): Promise<string[]> {
+async function doh(resolver: string, name: string, type: keyof typeof TYPES): Promise<string[]> {
   const res = await fetch(`${resolver}?name=${encodeURIComponent(name)}&type=${type}`, {
     headers: { Accept: 'application/dns-json' },
     signal: AbortSignal.timeout(4000),
   });
   if (!res.ok) throw new Error(`DoH ${res.status}`);
   const body = (await res.json()) as { Answer?: { type: number; data: string }[] };
-  // Answer enthält auch die CNAME-Kette, nur die Adressen zählen
-  return (body.Answer ?? []).filter((r) => r.type === (type === 'A' ? 1 : 28)).map((r) => r.data);
+  // Answer enthält auch die CNAME-Kette, nur der gefragte Typ zählt
+  return (body.Answer ?? []).filter((r) => r.type === TYPES[type]).map((r) => r.data);
 }
 
 async function lookup(resolver: string, name: string): Promise<Answer> {
@@ -113,6 +114,34 @@ async function lookup(resolver: string, name: string): Promise<Answer> {
 }
 
 export const checkDns = async (name: string) => dnsLight(await Promise.all(RESOLVERS.map((r) => lookup(r, name))), publicIp());
+
+// --- Besitznachweis --------------------------------------------------------
+// Ohne ihn übernimmt ein User fremde Domains, die schon auf Shipli zeigen: www-CNAME oder Wildcard einer Domain eines
+// anderen Users, ein liegen gelassener Eintrag, Cloudflare-Proxy
+
+/** TXT _shipli.<name> oder auf einer übergeordneten Domain: wer b.ch hat, hat auch www.b.ch. */
+export function proofNames(name: string): string[] {
+  const labels = name.split('.');
+  return labels.slice(0, -1).map((_, i) => `_shipli.${labels.slice(i).join('.')}`);
+}
+
+async function hasProof(name: string, token: string): Promise<boolean> {
+  const found = await Promise.all(proofNames(name).flatMap((n) => RESOLVERS.map((r) => doh(r, n, 'TXT').catch(() => []))));
+  // Cloudflare liefert TXT in Anführungszeichen, Google ohne
+  return found.flat().some((t) => t.replace(/^"|"$/g, '') === token);
+}
+
+async function domainToken(userId: number): Promise<string> {
+  const [{ domain_token }] = await sql<{ domain_token: string }[]>`SELECT domain_token FROM users WHERE id = ${userId}`;
+  return domain_token;
+}
+
+/** Erst DNS und Nachweis zusammen geben das Zertifikat frei; Domains mit Zertifikat brauchen keinen Nachweis mehr. */
+async function domainLight(d: Domain, token: string): Promise<Light> {
+  const light = await checkDns(d.name);
+  if (d.status === 'cert' || light.state !== 'ok' || (await hasProof(d.name, token))) return light;
+  return { state: 'warten', text: 'TXT-Eintrag fehlt' };
+}
 
 // --- Kubernetes ------------------------------------------------------------
 
@@ -271,6 +300,18 @@ export async function addDomains(userId: number, projectId: number, names: strin
   names = [...new Set(names.map(normalizeDomain))];
   names.forEach((n) => validateDomain(n));
   if (!(await projectOf(userId, projectId))) throw new Error('Projekt nicht gefunden');
+  const token = await domainToken(userId);
+  // bei einem anderen User (vorab reserviert, liegen gelassen, Domain verkauft): mit Nachweis geht sie an den Besitzer.
+  // Ohne Zertifikat gibt es im Cluster nichts, nur die Zeile; mit räumt removeDomain dort ab und setzt die Hauptdomain neu
+  const foreign = await sql<{ id: number; name: string; status: Domain['status']; project_id: number; owner_id: number; owner: string }[]>`
+    SELECT d.id, d.name, d.status, d.project_id, u.id AS owner_id, u.name AS owner
+    FROM domains d JOIN projects p ON p.id = d.project_id JOIN users u ON u.id = p.user_id
+    WHERE lower(d.name) IN ${sql(names)} AND p.user_id <> ${userId}`;
+  for (const d of foreign) {
+    if (!(await hasProof(d.name, token))) continue;
+    if (d.status === 'dns') await sql`DELETE FROM domains WHERE id = ${d.id} AND status = 'dns'`;
+    else await removeDomain({ id: d.owner_id, name: d.owner, email: '' }, d.project_id, d.id);
+  }
   try {
     await sql.begin(async (tx) => {
       // FOR UPDATE: zwei gleichzeitige Formulare sollen die Grenze nicht gemeinsam überschreiten
@@ -283,7 +324,10 @@ export async function addDomains(userId: number, projectId: number, names: strin
       }
     });
   } catch (err) {
-    if ((err as { code?: string }).code === '23505') throw new Error(`Eine dieser Domains wird auf Shipli schon verwendet: ${names.join(', ')}`);
+    if ((err as { code?: string }).code === '23505') {
+      const base = names.reduce((a, b) => (a.length <= b.length ? a : b));
+      throw new Error(`Eine dieser Domains wird auf Shipli schon verwendet: ${names.join(', ')}. Gehört sie dir, trage beim DNS-Anbieter TXT _shipli.${base} → ${token} ein und versuche es nochmals.`);
+    }
     throw err;
   }
 }
@@ -327,14 +371,15 @@ export async function hasGoogleFile(host: string, file: string): Promise<boolean
   return !!hit;
 }
 
-export type DomainState = Domain & { dns: Light; cert: Light; record: { type: 'A' | 'CNAME'; value: string } };
+export type DomainState = Domain & { dns: Light; cert: Light; record: { type: 'A' | 'CNAME'; value: string }; txt: { name: string; value: string } };
 
 /** Für den Assistenten: DNS prüfen, bei grünem DNS Zertifikat und Routen anlegen, Stand zurückgeben. */
 export async function checkDomains(user: User, projectId: number): Promise<DomainState[] | undefined> {
   const project = await projectOf(user.id, projectId);
   if (!project) return undefined;
   let domains = await listDomains(user.id, projectId);
-  const dns = new Map(await Promise.all(domains.map(async (d) => [d.id, await checkDns(d.name)] as const)));
+  const token = await domainToken(user.id);
+  const dns = new Map(await Promise.all(domains.map(async (d) => [d.id, await domainLight(d, token)] as const)));
   const ready = domains.filter((d) => d.status === 'dns' && dns.get(d.id)!.state === 'ok');
   if (ready.length) {
     // erst nach grünem DNS: jeder Fehlversuch zählt bei Let's Encrypt (5 pro Stunde und Host)
@@ -351,12 +396,15 @@ export async function checkDomains(user: User, projectId: number): Promise<Domai
     cert = await certs();
   }
   const names = new Set(domains.map((d) => d.name));
-  return domains.map((d, i) => ({
-    ...d,
-    dns: dns.get(d.id)!,
-    cert: cert[i],
-    record: d.name.startsWith('www.') && names.has(d.name.slice(4))
-      ? { type: 'CNAME' as const, value: d.name.slice(4) }
-      : { type: 'A' as const, value: publicIp() },
-  }));
+  return domains.map((d, i) => {
+    // www samt Variante ohne im Projekt: CNAME darauf, und deren TXT-Eintrag gilt mit
+    const apex = d.name.startsWith('www.') && names.has(d.name.slice(4)) ? d.name.slice(4) : undefined;
+    return {
+      ...d,
+      dns: dns.get(d.id)!,
+      cert: cert[i],
+      record: apex ? { type: 'CNAME' as const, value: apex } : { type: 'A' as const, value: publicIp() },
+      txt: { name: `_shipli.${apex ?? d.name}`, value: token },
+    };
+  });
 }

@@ -423,7 +423,11 @@ export async function imageBytes(user: string, project: string, sha: string): Pr
   const top = await get(sha);
   if (!top.manifests) return sizeOf(top);
   let total = 0;
-  for (const m of top.manifests) total += sizeOf(await get(m.digest));
+  // den Index schiebt der Build des Users, ein präparierter Digest wiche sonst im Pfad auf fremde Repos aus
+  for (const m of top.manifests) {
+    if (!DIGEST.test(m.digest)) throw new Error(`Ungültiger Digest im Index von ${user}/${project}:${sha}`);
+    total += sizeOf(await get(m.digest));
+  }
   return total;
 }
 
@@ -514,10 +518,12 @@ export async function pushTargets(): Promise<{ up: string[]; down: string[] }> {
   return { up, down: all.filter((_, i) => !alive[i]) };
 }
 
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+
 export function digestOf(metadata: string | undefined): string | undefined {
   try {
     const d = JSON.parse(metadata ?? '')['containerimage.digest'];
-    return /^sha256:[0-9a-f]{64}$/.test(d) ? d : undefined;
+    return DIGEST.test(d) ? d : undefined;
   } catch {
     return undefined;
   }

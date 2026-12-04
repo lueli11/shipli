@@ -20,7 +20,7 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
     <main>
       <PageHead icon="account" color="var(--t-login)" title={user.name} question={user.email} />
       <ErrorBox error={error} />
-      {saved === 'pw' && <p className="notice-ok mb-4" role="status">Passwort geändert. Andere Geräte sind abgemeldet.</p>}
+      {saved === 'pw' && <p className="notice-ok mb-4" role="status">Passwort geändert. Andere Geräte sind abgemeldet, alle API-Tokens widerrufen.</p>}
       {saved === 'token' && <p className="notice-ok mb-4" role="status">Token widerrufen. Ein Agent damit bekommt ab jetzt keinen Zugriff mehr.</p>}
 
       <section {...card(1)}>

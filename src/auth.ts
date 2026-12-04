@@ -107,8 +107,10 @@ export async function changePassword(user: User, current: string, next: string, 
   if (next.length < MIN_PASSWORD) throw new Error(`Neues Passwort braucht mindestens ${MIN_PASSWORD} Zeichen`);
   await checkPassword(user, current);
   await sql`UPDATE users SET password_hash = ${await hashPassword(next)} WHERE id = ${user.id}`;
-  // andere Geräte abmelden: wer das alte Passwort kannte, soll mit seiner Session nicht weitermachen
+  // andere Geräte abmelden und API-Tokens widerrufen: wer das alte Passwort kannte, soll weder mit seiner Session
+  // noch mit einem selbst angelegten Token weitermachen
   await sql`DELETE FROM sessions WHERE user_id = ${user.id} AND token_hash <> ${sha256(keepSession)}`;
+  await sql`UPDATE api_tokens SET revoked_at = now() WHERE user_id = ${user.id} AND revoked_at IS NULL`;
 }
 
 /** Gibt die E-Mail normalisiert zurück. */
@@ -118,7 +120,8 @@ async function checkNewUser(email: string, name: string): Promise<string> {
   validateName('User', name);
   // Repos eines Users heissen in zot "<user>/…", und shipli/** ist Shipli selbst vorbehalten
   if (name === 'shipli') throw new Error('Der Name "shipli" ist reserviert');
-  const [taken] = await sql`SELECT 1 FROM users WHERE email = ${email} OR name = ${name}`;
+  const [taken] = await sql`SELECT 1 FROM users WHERE email = ${email} OR name = ${name}
+    UNION ALL SELECT 1 FROM deleted_names WHERE name = ${name}`;
   if (taken) throw new Error('E-Mail oder Name ist schon vergeben');
   return email;
 }
@@ -156,6 +159,9 @@ export async function acceptInvite(token: string, password: string): Promise<str
     const [invite] = await tx<{ email: string; name: string; admin: boolean }[]>`
       SELECT email, name, admin FROM invites WHERE token_hash = ${sha256(token)} AND used_at IS NULL AND expires_at > now() FOR UPDATE`;
     if (!invite) throw new Error('Einladung ungültig oder abgelaufen');
+    // Einladung von vor der Sperre (Konto danach gelöscht oder von zot-sync nachgetragen)
+    const [gone] = await tx`SELECT 1 FROM deleted_names WHERE name = ${invite.name}`;
+    if (gone) throw new Error(`Der Name "${invite.name}" ist gesperrt, bitte um eine neue Einladung mit anderem Namen`);
     const [user] = await tx<{ id: number }[]>`
       INSERT INTO users (email, name, password_hash, is_admin) VALUES (${invite.email}, ${invite.name}, ${passwordHash}, ${invite.admin}) RETURNING id`;
     await tx`UPDATE invites SET used_at = now() WHERE token_hash = ${sha256(token)}`;

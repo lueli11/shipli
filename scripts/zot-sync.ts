@@ -2,7 +2,7 @@
 // Im Cluster: Deployment zot-sync in deploy/shipli.yaml.
 import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
 import { sql } from '../src/db.ts';
-import { buildAccounts, dockerConfig, instanceConfig, passwordFromDockerConfig, pushSecret, syncAuth } from '../src/zot-sync.ts';
+import { buildAccounts, dockerConfig, instanceConfig, passwordFromDockerConfig, pushSecret, syncAuth, zotInstance } from '../src/zot-sync.ts';
 
 const kc = new KubeConfig();
 kc.loadFromDefault();
@@ -55,7 +55,25 @@ async function sync() {
   }
 }
 
+// Namen gelöschter Konten von vor deleted_names (04.12.2026) nachtragen: Repos in zot ohne User dazu. Katalog vor der
+// DB-Abfrage: jedes Repo darin hat dann einen User oder steht schon in deleted_names
+async function lockOrphans() {
+  const headers = { Authorization: `Basic ${Buffer.from(`puller:${system.puller}`).toString('base64')}` };
+  const catalog = async (i: number) => {
+    const res = await fetch(`http://${zotInstance(i)}/v2/_catalog`, { headers, signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`zot-${i} antwortet ${res.status}`);
+    return ((await res.json()) as { repositories?: string[] }).repositories ?? [];
+  };
+  const repos = await Promise.all([0, 1].map((i) => catalog(i).catch((err) => (console.error(`Katalog: ${(err as Error).message}`), []))));
+  const names = [...new Set(repos.flat().map((r) => r.split('/')[0]))].filter((n) => n !== 'shipli');
+  if (!names.length) return;
+  const added = await sql<{ name: string }[]>`INSERT INTO deleted_names (name) SELECT n FROM unnest(${names}::text[]) AS n
+    WHERE n NOT IN (SELECT name FROM users) ON CONFLICT DO NOTHING RETURNING name`;
+  if (added.length) console.log(`gesperrt, Repos in zot ohne User: ${added.map((r) => r.name).join(', ')}`);
+}
+
 for (;;) {
   await sync().catch((err) => console.error(`zot-sync: ${(err as Error).message}`));
+  await lockOrphans().catch((err) => console.error(`zot-sync: ${(err as Error).message}`));
   await new Promise((r) => setTimeout(r, 15_000));
 }

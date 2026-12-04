@@ -50,6 +50,7 @@ const domainView = (domains: DomainState[]) => domains.map((d) => ({
   dns: `${d.dns.state}: ${d.dns.text}`,
   zertifikat: `${d.cert.state}: ${d.cert.text}`,
   dns_eintrag: { typ: d.record.type, name: d.name, wert: d.record.value },
+  ...(d.status === 'dns' && { txt_eintrag: { typ: 'TXT', name: d.txt.name, wert: d.txt.value } }),
 }));
 
 async function domainsOf(user: TokenUser, project: number) {
@@ -230,10 +231,10 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
   }, async ({ project_id, domain, www }) => {
     const name = normalizeDomain(domain);
     await addDomains(user.id, project_id, www ? withWww(name) : [name]);
-    return { domains: await domainsOf(user, project_id), hinweis: 'DNS-Einträge eintragen, danach get_domain_status abfragen. Das Zertifikat kommt von selbst, sobald DNS stimmt.' };
+    return { domains: await domainsOf(user, project_id), hinweis: 'DNS-Einträge eintragen (A bzw. CNAME und den TXT-Nachweis), danach get_domain_status abfragen. Das Zertifikat kommt von selbst, sobald beide stimmen.' };
   });
 
-  tool('get_domain_status', 'Ampel für DNS und Zertifikat jeder Domain. Legt das Zertifikat an, sobald DNS stimmt.', {
+  tool('get_domain_status', 'Ampel für DNS und Zertifikat jeder Domain. Legt das Zertifikat an, sobald DNS und TXT-Nachweis stimmen.', {
     project_id: projectId,
   }, async ({ project_id }) => ({ domains: await domainsOf(user, project_id) }));
 

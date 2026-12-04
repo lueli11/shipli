@@ -85,8 +85,12 @@ export async function deleteAccount(user: User, password: string, confirm: strin
   if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
   // zuerst im Cluster: schlägt das fehl, bleibt das Konto und Löschen lässt sich wiederholen
   await removeNamespace(user.name);
-  // Projekte, Variablen, Verlauf, Domains, Sessions und GitHub-Verbindung hängen per ON DELETE CASCADE am User
-  await sql`DELETE FROM users WHERE id = ${user.id}`;
+  // Projekte, Variablen, Verlauf, Domains, Sessions und GitHub-Verbindung hängen per ON DELETE CASCADE am User.
+  // Name sperren: wer ihn neu bekäme, erbte die Images in zot
+  await sql.begin(async (tx) => {
+    await tx`INSERT INTO deleted_names (name) VALUES (${user.name}) ON CONFLICT DO NOTHING`;
+    await tx`DELETE FROM users WHERE id = ${user.id}`;
+  });
 }
 
 export async function listDeployments(userId: number, projectId: number): Promise<Omit<Deployment, 'log'>[]> {

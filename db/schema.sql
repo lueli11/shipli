@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS domains (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS domains_name ON domains (lower(name));
+-- Besitznachweis für eigene Domains: TXT _shipli.<domain> mit diesem Wert, erst dann gibt es ein Zertifikat
+ALTER TABLE users ADD COLUMN IF NOT EXISTS domain_token text NOT NULL DEFAULT replace(gen_random_uuid()::text, '-', '');
+
+-- Namen gelöschter Konten werden nie wieder vergeben: zot-Rechte hängen am Namen, ein neuer User erbte sonst die
+-- Images des alten (<name>/**)
+CREATE TABLE IF NOT EXISTS deleted_names (
+  name text PRIMARY KEY,
+  deleted_at timestamptz NOT NULL DEFAULT now()
+);
 
 -- GitHub App pro User (wie bei Dokploy): privat, also kann nur sein eigenes GitHub-Konto sie installieren
 CREATE TABLE IF NOT EXISTS github_apps (

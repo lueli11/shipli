@@ -78,7 +78,8 @@ export function Domains({ projectId, deployed }: { projectId: number; deployed: 
               <Lamp label="Zertifikat" light={d.cert} />
             </div>
             {d.dns.state !== 'ok' && (
-              <p className="mt-2 text-sm text-muted">Beim DNS-Anbieter eintragen: <code className="chip">{d.record.type} {d.name} → {d.record.value}</code></p>
+              <p className="mt-2 text-sm text-muted">Beim DNS-Anbieter eintragen: <code className="chip">{d.record.type} {d.name} → {d.record.value}</code>
+                {d.status === 'dns' && <> und <code className="chip break-all">TXT {d.txt.name} → {d.txt.value}</code></>}</p>
             )}
           </div>
           <div className="flex gap-2">

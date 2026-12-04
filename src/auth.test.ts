@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { acceptInvite, changePassword, clientIp, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userBySession, verifyPassword } from './auth.ts';
+import { acceptInvite, changePassword, clientIp, createApiToken, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userByApiToken, userBySession, verifyPassword } from './auth.ts';
 import { createProject, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush } from './projects.ts';
 import { sql } from './db.ts';
 
@@ -10,6 +10,7 @@ const suffix = randomBytes(3).toString('hex');
 after(async () => {
   await sql`DELETE FROM users WHERE name LIKE ${'t' + suffix + '%'}`;
   await sql`DELETE FROM invites WHERE name LIKE ${'t' + suffix + '%'}`;
+  await sql`DELETE FROM deleted_names WHERE name LIKE ${'t' + suffix + '%'}`;
   await sql`DELETE FROM login_failures WHERE key LIKE ${'%t' + suffix + '%'} OR key LIKE 'ip:203.0.113.%'`;
   await sql.end();
 });
@@ -88,11 +89,14 @@ test('Passwort ändern: altes nötig, andere Geräte abgemeldet, eigene Session 
   const mine = await acceptInvite(await createInvite(email, name), 'altes-passwort');
   const other = (await login(email, 'altes-passwort'))!;
   const user = (await userBySession(mine))!;
+  const token = await createApiToken(user.id, 'laptop');
   await assert.rejects(changePassword(user, 'falsches-pw', 'neues-passwort', mine), /falsch/);
+  assert.ok(await userByApiToken(`Bearer ${token}`), 'falsches Passwort widerruft nichts');
   await assert.rejects(changePassword(user, 'altes-passwort', 'kurz', mine), /mindestens/);
   await changePassword(user, 'altes-passwort', 'neues-passwort', mine);
   assert.ok(await userBySession(mine));
   assert.equal(await userBySession(other), undefined);
+  assert.equal(await userByApiToken(`Bearer ${token}`), undefined);
   assert.equal(await login(email, 'altes-passwort'), undefined);
   assert.ok(await login(email, 'neues-passwort'));
 });
@@ -128,6 +132,21 @@ test('Registrierung folgt der Einstellung im Admin', db, async () => {
     await assert.rejects(register(input, '192.0.2.3'), /vergeben/);
     for (let i = 0; i < 2; i++) await register({ ...input, name: `${name}${i}`, email: `${name}${i}@example.com` }, '192.0.2.3').catch(() => {});
     await assert.rejects(register({ ...input, name: `${name}x`, email: `${name}x@example.com` }, '192.0.2.3'), /Zu viele/);
+  } finally {
+    await setRegistration(before, true);
+  }
+});
+
+test('Name eines gelöschten Kontos wird nie wieder vergeben, auch nicht per Registrierung', db, async () => {
+  const name = `t${suffix}-weg`;
+  const early = await createInvite(`${name}-alt@example.com`, name);
+  await sql`INSERT INTO deleted_names (name) VALUES (${name})`;
+  await assert.rejects(acceptInvite(early, 'langes-passwort'), /gesperrt/);
+  await assert.rejects(createInvite(`${name}@example.com`, name), /vergeben/);
+  const before = await getRegistration();
+  try {
+    await setRegistration('open', true);
+    await assert.rejects(register({ email: `${name}2@example.com`, name, password: 'langes-passwort' }), /vergeben/);
   } finally {
     await setRegistration(before, true);
   }

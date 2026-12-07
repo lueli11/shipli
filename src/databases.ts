@@ -55,9 +55,9 @@ export function dbManifests(user: string, project: string, sizeMib: number, inst
         imageName: DB_IMAGE,
         resources: { requests: { cpu: '50m', memory: '256Mi' }, limits: { memory: `${DB_MEMORY}Mi` } },
         storage: { size: `${sizeMib}Mi` },
-        // Standard wäre 1 GB WAL und unbegrenzt für eine ausgefallene Replika: das füllt ein kleines Volume, dann
-        // startet Postgres nicht mehr
-        postgresql: { parameters: { max_wal_size: wal, max_slot_wal_keep_size: wal } },
+        // Standard wäre 1 GB WAL, unbegrenzt für eine ausgefallene Replika und wal_keep_size 512 MB (CNPG): das füllt
+        // ein kleines Volume, dann startet Postgres nicht mehr (landingpage-db 05.12.2026, 512 MiB voll)
+        postgresql: { parameters: { max_wal_size: wal, max_slot_wal_keep_size: wal, wal_keep_size: wal } },
         // toter Node: Ersatz nach 30 s statt 5 min, wie bei den Apps
         affinity: { tolerations: ['not-ready', 'unreachable'].map((t) => ({ key: `node.kubernetes.io/${t}`, operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 30 })) },
       },

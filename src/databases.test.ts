@@ -21,6 +21,7 @@ test('Datenbank: Cluster und Policy im Namespace des Users, Grösse, Ressourcen,
   assert.equal(cluster.spec.enableSuperuserAccess, undefined);
   assert.equal(cluster.spec.bootstrap, undefined);
   assert.equal(cluster.spec.postgresql.parameters.max_slot_wal_keep_size, '256MB');
+  assert.equal(cluster.spec.postgresql.parameters.wal_keep_size, '256MB');
   assert.deepEqual(cluster.spec.affinity.tolerations.map((t: any) => t.tolerationSeconds), [30, 30]);
 });
 

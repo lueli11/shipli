@@ -4,6 +4,12 @@ A small, self-hosted platform like Vercel or Netlify. You run it on your own Pro
 
 The interface is in German.
 
+| Projects | One project |
+|---|---|
+| ![Project list with live addresses and build status](docs/projects.png) | ![Project page with domains and the latest build log](docs/project.png) |
+
+*Screenshots with demo data.*
+
 ## What it does
 
 - Invite-only sign-up; every user works in their own isolated namespace
@@ -67,6 +73,19 @@ Configuration and secrets (k3s token, registry passwords, initial admin password
 Once you are logged in, go to "Neues Projekt" and create your GitHub App (one per user, private). Then invite friends under "User".
 
 ## How it works
+
+```mermaid
+flowchart LR
+  push[git push] -->|webhook| shipli[Shipli<br>Next.js + Postgres]
+  shipli --> build[Build job<br>BuildKit + Railpack]
+  build --> zot[(zot registry)]
+  shipli --> app
+  zot --> app
+  subgraph ns[Namespace of one user]
+    app[App, 1 or 2 pods] --- db[(Postgres<br>CloudNativePG)]
+  end
+  visitor[Visitor] -->|HTTPS| traefik[Traefik<br>cert-manager] --> app
+```
 
 - **Builds** run as Kubernetes jobs in `shipli-builds` with rootless BuildKit and Railpack, and push to zot. Each user has their own zot account that can only write `<user>/**`. `scripts/zot-sync.ts` maintains these accounts under its own service account.
 - **Apps** run in `shipli-u-<user>` with Pod Security `restricted`, a ResourceQuota and a NetworkPolicy. Apps cannot reach other users, the nodes, the Kubernetes API or private networks.

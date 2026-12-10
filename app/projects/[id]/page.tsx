@@ -72,8 +72,8 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
       >
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5"><Status status={deployments[0]?.status ?? null} /></span>
-          {project.replicas > 1 && <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5 text-sm">Cluster · 2 Kopien</span>}
-          {project.stopped && <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5 text-sm">Gestoppt</span>}
+          {project.replicas > 1 && <span className="rounded-full border-2 border-line bg-surface text-ink px-3 py-0.5 text-sm">Cluster · 2 Kopien</span>}
+          {project.stopped && <span className="rounded-full border-2 border-line bg-surface text-ink px-3 py-0.5 text-sm">Gestoppt</span>}
           <form action={deployAction}>
             <input type="hidden" name="projectId" value={project.id} />
             <Submit className="btn-primary" busy="Startet …">Jetzt deployen</Submit>

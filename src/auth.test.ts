@@ -2,7 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { acceptInvite, changePassword, clientIp, createApiToken, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userByApiToken, userBySession, verifyPassword } from './auth.ts';
-import { createProject, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush } from './projects.ts';
+import { concurrentBuilds, createProject, deploysAhead, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush } from './projects.ts';
 import { sql } from './db.ts';
 
 const db = { skip: !process.env.DATABASE_URL && 'DATABASE_URL fehlt' };
@@ -72,6 +72,33 @@ test('Deploy ohne Lebenszeichen gibt das Projekt nach 2 min frei', db, async () 
   await sql`UPDATE deployments SET alive_at = now() - interval '3 minutes' WHERE id = ${dep}`;
   await failStaleDeploys();
   assert.equal((await getDeployment(u.id, dep))!.status, 'failed');
+});
+
+test('Warteschlange: ältere offene Deploys kommen zuerst, fertige und tote zählen nicht', db, async () => {
+  const u = await newUser('queue');
+  const deps: number[] = [];
+  for (const name of ['eins', 'zwei', 'drei']) {
+    const p = await createProject(u, name, 'https://github.com/lueli11/webseite');
+    deps.push((await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${p}) RETURNING id`)[0].id);
+  }
+  // andere Testdateien legen in derselben DB Deploys an, darum nur die eigenen vergleichen
+  const ahead = async (id: number) => (await deploysAhead(id)).filter((d) => deps.includes(d)).sort((a, b) => a - b);
+  assert.deepEqual(await ahead(deps[0]), []);
+  assert.deepEqual(await ahead(deps[2]), [deps[0], deps[1]]);
+  await sql`UPDATE deployments SET status = 'done' WHERE id = ${deps[0]}`;
+  assert.deepEqual(await ahead(deps[2]), [deps[1]]);
+  await sql`UPDATE deployments SET alive_at = now() - interval '3 minutes' WHERE id = ${deps[1]}`;
+  assert.deepEqual(await ahead(deps[2]), []);
+});
+
+test('SHIPLI_CONCURRENT_BUILDS: leer oder unsinnig heisst ohne Grenze', () => {
+  const before = process.env.SHIPLI_CONCURRENT_BUILDS;
+  for (const [value, want] of [['1', 1], ['2', 2], ['', Infinity], ['0', Infinity], ['-1', Infinity], ['abc', Infinity]] as const) {
+    process.env.SHIPLI_CONCURRENT_BUILDS = value;
+    assert.equal(concurrentBuilds(), want, value);
+  }
+  if (before === undefined) delete process.env.SHIPLI_CONCURRENT_BUILDS;
+  else process.env.SHIPLI_CONCURRENT_BUILDS = before;
 });
 
 test('Push startet gestoppte Projekte nicht', db, async () => {

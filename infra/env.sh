@@ -12,6 +12,7 @@ state=$(dirname "$SHIPLI_ENV")
 read -ra nodes <<<"$SHIPLI_NODES"
 first=${nodes[0]}
 export SHIPLI_DOMAIN_SCHEME=${SHIPLI_DOMAIN_SCHEME:-http} SHIPLI_HIDE_APP_URL=${SHIPLI_HIDE_APP_URL:-}
+export SHIPLI_CONCURRENT_BUILDS=${SHIPLI_CONCURRENT_BUILDS:-}
 # Longhorn: eine Kopie pro Node, höchstens 3
 export SHIPLI_REPLICAS=$(( ${#nodes[@]} < 3 ? ${#nodes[@]} : 3 ))
 # Backup (infra/backup.yaml): nur mit Ziel; die Schlüssel liegen in backup-s3 im Konfig-Ordner, nicht in der Konfiguration

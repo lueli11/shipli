@@ -136,6 +136,7 @@ spec:
             - { name: SHIPLI_DOMAIN, value: "${SHIPLI_DOMAIN}" }
             - { name: SHIPLI_DOMAIN_SCHEME, value: "${SHIPLI_DOMAIN_SCHEME}" }
             - { name: SHIPLI_HIDE_APP_URL, value: "${SHIPLI_HIDE_APP_URL}" }
+            - { name: SHIPLI_CONCURRENT_BUILDS, value: "${SHIPLI_CONCURRENT_BUILDS}" }
             - { name: SHIPLI_TRUSTED_IPS, value: '${SHIPLI_TRUSTED_IPS}' }
             - { name: SHIPLI_BLOCKED_DOMAINS, value: "${SHIPLI_BLOCKED_DOMAINS}" }
             - { name: SHIPLI_REGISTRY_PUSH, value: "zot.zot.svc.cluster.local:5000" }

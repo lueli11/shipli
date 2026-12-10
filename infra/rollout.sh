@@ -29,7 +29,7 @@ sqlq() {
 }
 # Ein Neustart von Shipli bricht laufende Deploys ab (sie laufen im Prozess von Next.js), also erst warten
 running() {
-  sqlq "SELECT count(*) FROM deployments WHERE status = 'building' AND created_at > now() - interval '20 minutes'" 2>/dev/null || echo 0
+  sqlq "SELECT count(*) FROM deployments WHERE status = 'building' AND alive_at > now() - interval '2 minutes'" 2>/dev/null || echo 0
 }
 for i in $(seq 1 120); do
   n=$(running)

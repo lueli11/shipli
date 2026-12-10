@@ -1,6 +1,6 @@
 import { Writable } from 'node:stream';
 import { sql } from './db.ts';
-import { deploy, FAIL, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { deploy, FAIL, STEP, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { githubApp, installationToken } from './github.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, type User } from './auth.ts';
@@ -69,7 +69,7 @@ export async function deleteProject(user: User, projectId: number, confirm: stri
   if (confirm.trim() !== project.name) throw new Error(`Zum Löschen genau "${project.name}" eintippen`);
   // ein laufender Build würde die App nach dem Löschen wieder anlegen
   const [building] = await sql`SELECT 1 FROM deployments WHERE project_id = ${projectId} AND status = 'building'
-    AND created_at > now() - interval '20 minutes'`;
+    AND alive_at > now() - interval '2 minutes'`;
   if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
   // zuerst im Cluster: schlägt das fehl, bleibt das Projekt in der Liste und Löschen lässt sich wiederholen
   for (const d of await listDomains(user.id, projectId)) await deleteDomainObjects(user.name, project.name, d);
@@ -81,7 +81,7 @@ export async function deleteAccount(user: User, password: string, confirm: strin
   if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
   await checkPassword(user, password);
   const [building] = await sql`SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id
-    WHERE p.user_id = ${user.id} AND d.status = 'building' AND d.created_at > now() - interval '20 minutes'`;
+    WHERE p.user_id = ${user.id} AND d.status = 'building' AND d.alive_at > now() - interval '2 minutes'`;
   if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
   // zuerst im Cluster: schlägt das fehl, bleibt das Konto und Löschen lässt sich wiederholen
   await removeNamespace(user.name);
@@ -114,6 +114,32 @@ export async function getDeployment(userId: number, deploymentId: number): Promi
 export const failStaleDeploys = () => sql`UPDATE deployments SET status = 'failed', finished_at = now(),
   log = log || ${'\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n'}
   WHERE status = 'building' AND alive_at < now() - interval '2 minutes'`;
+
+/** SHIPLI_CONCURRENT_BUILDS: so viele Deploys laufen höchstens gleichzeitig, über alle User; leer = ohne Grenze. */
+export const concurrentBuilds = () => {
+  const n = Number(process.env.SHIPLI_CONCURRENT_BUILDS);
+  return n >= 1 ? Math.floor(n) : Infinity;
+};
+
+/** Laufende und wartende Deploys, die vor diesem an der Reihe sind. Über die DB, weil jede Replika eigene Deploys ausführt. */
+export async function deploysAhead(id: number): Promise<number[]> {
+  await failStaleDeploys();
+  return (await sql<{ id: number }[]>`SELECT id FROM deployments WHERE status = 'building' AND id < ${id}`).map((d) => d.id);
+}
+
+/** Wartet, bis weniger als SHIPLI_CONCURRENT_BUILDS ältere Deploys offen sind. */
+async function waitForTurn(id: number, out: Writable): Promise<void> {
+  const max = concurrentBuilds();
+  if (max === Infinity) return;
+  for (let told = false; ; told = true) {
+    // Warten kann lange dauern, ein Umschalten der Datenbank soll den Deploy nicht abbrechen
+    const ahead = await deploysAhead(id).catch(() => undefined);
+    if (ahead && ahead.length < max) return;
+    if (!told) out.write(`${STEP}Warten, bis ein Build fertig ist (höchstens ${max} gleichzeitig)
+`);
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
 
 /** Legt den Deploy an und gibt eine Funktion zurück, die ihn ausführt (für after()). */
 export async function startDeploy(user: User, projectId: number, sha?: string): Promise<{ id: number; run: () => Promise<void> }> {
@@ -244,6 +270,8 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   const beat = setInterval(() => void sql`UPDATE deployments SET alive_at = now() WHERE id = ${id}`.catch(() => {}), 20_000);
   let result: { status: 'done' | 'failed'; sha?: string; url?: string };
   try {
+    // vor den Variablen und dem Git-Token (1 h gültig), damit beide beim Start aktuell sind
+    await waitForTurn(id, out);
     const env = await sql<{ key: string; value: string }[]>`SELECT e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     const app = await githubApp(userId);

@@ -130,7 +130,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     return { project_id, gestoppt: false };
   });
 
-  tool('get_deploy_status', `Stand eines Deploys: building, done oder failed, dazu Commit und Adresse. Wartet bis zu ${WAIT_MS / 1000} s, solange building; ein Build dauert 1 bis 10 min, dann einfach wieder aufrufen.`, {
+  tool('get_deploy_status', `Stand eines Deploys: building, done oder failed, dazu Commit und Adresse. Wartet bis zu ${WAIT_MS / 1000} s, solange building; ein Build dauert 1 bis 10 min, mit Warteschlange länger (steht im Build-Log), dann einfach wieder aufrufen.`, {
     deployment_id: id,
     wait: z.boolean().optional().describe('Standard true'),
   }, async ({ deployment_id, wait = true }) => {

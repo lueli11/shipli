@@ -164,6 +164,8 @@ load() {
 
 # --- Schritte (jeder überspringt, was schon fertig ist) -------------------------------------------------------------
 
+# auf langsamen Platten startet k3s während der Installation neu, dann ist die API kurz weg
+again() { local i; for i in 1 2 3 4 5; do "$@" && return; echo "No answer, trying again in 20 s …" >&2; sleep 20; done; "$@"; }
 vssh() { local ip=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new "ubuntu@$ip" "$@"; }
 
 create_vms() {
@@ -193,7 +195,7 @@ install_k3s() {
     [ "$i" = 0 ] && continue
     vssh "${nodes[i]}" systemctl is-active -q k3s || "$src/infra/k3s-node.sh" "${nodes[i]}" join
   done
-  k wait --for=condition=Ready node --all --timeout=600s >/dev/null
+  again k wait --for=condition=Ready node --all --timeout=600s >/dev/null
   "$src/infra/manifests-sync.sh" --apply >/dev/null
   echo "Waiting for Longhorn, cert-manager, zot and Traefik (5 to 10 min the first time) …"
   for _ in $(seq 1 120); do
@@ -201,7 +203,7 @@ install_k3s() {
       && k get storageclass longhorn >/dev/null 2>&1 && break
     sleep 10
   done
-  k -n cert-manager rollout status deploy/cert-manager-webhook --timeout=600s >/dev/null
+  again k -n cert-manager rollout status deploy/cert-manager-webhook --timeout=600s >/dev/null
 }
 
 finish() {
@@ -253,11 +255,15 @@ case $cmd in
     ;;
   add-node)
     load
-    [ "${#nodes[@]}" = 1 ] || die "only works from 1 to 3 nodes (now ${#nodes[@]})"
-    ask_nodes 2 3
-    SHIPLI_NODES=${nodes[*]} SHIPLI_PVE_HOSTS=${pve[*]} SHIPLI_VMIDS=${vmids[*]}
-    save
-    load
+    case ${#nodes[@]} in
+      1)
+        ask_nodes 2 3
+        SHIPLI_NODES=${nodes[*]} SHIPLI_PVE_HOSTS=${pve[*]} SHIPLI_VMIDS=${vmids[*]}
+        save
+        load ;;
+      3) echo "The configuration already lists 3 nodes, continuing where it stopped" ;;
+      *) die "only works from 1 to 3 nodes (now ${#nodes[@]})" ;;
+    esac
     create_vms
     install_k3s
     # Longhorn: neue Volumes bekommen 3 Kopien über die Vorlage, bestehende hier

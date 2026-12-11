@@ -141,7 +141,8 @@ export async function createFirstAdmin(email: string, name: string, password: st
   const hash = await hashPassword(password);
   const rows = await sql`
     INSERT INTO users (email, name, password_hash, is_admin)
-    SELECT ${email.trim().toLowerCase()}, ${name}, ${hash}, true WHERE NOT EXISTS (SELECT 1 FROM users)`;
+    SELECT ${email.trim().toLowerCase()}, ${name}, ${hash}, true WHERE NOT EXISTS (SELECT 1 FROM users)
+    ON CONFLICT DO NOTHING`; // beide Replikas starten gleichzeitig, sonst bleibt die zweite mit einem Fehler hängen
   return rows.count === 1;
 }
 

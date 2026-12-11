@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { acceptInvite, changePassword, clientIp, createApiToken, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userByApiToken, userBySession, verifyPassword } from './auth.ts';
 import { concurrentBuilds, createProject, deploysAhead, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush } from './projects.ts';
@@ -25,6 +26,32 @@ test('Erster Admin nur, solange es keinen User gibt', db, async () => {
   await newUser('vorher');
   assert.equal(await createFirstAdmin(`t${suffix}-admin@example.com`, `t${suffix}-admin`, 'start-passwort'), false);
   assert.equal((await sql`SELECT 1 FROM users WHERE name = ${`t${suffix}-admin`}`).length, 0);
+});
+
+// Neuinstallation: beide Replikas starten gleichzeitig. Eigene leere Datenbank, weil es darin keinen User geben darf
+test('Erster Admin: die zweite Replika scheitert nicht, wenn die erste gerade anlegt', db, async () => {
+  const name = `t${suffix}_admin`;
+  await sql.unsafe(`CREATE DATABASE ${name}`);
+  try {
+    const url = new URL(process.env.DATABASE_URL!);
+    url.pathname = `/${name}`;
+    const env = { ...process.env, DATABASE_URL: url.href };
+    execFileSync(process.execPath, ['scripts/db-init.ts'], { env });
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      const { sql } = await import('./src/db.ts');
+      const { createFirstAdmin } = await import('./src/auth.ts');
+      let second;
+      await sql.begin(async (tx) => {
+        await tx\`INSERT INTO users (email, name, password_hash, is_admin) VALUES ('a@example.com', 'admin', 'x', true)\`;
+        second = createFirstAdmin('a@example.com', 'admin', 'start-passwort').catch((e) => e.message);
+        await new Promise((r) => setTimeout(r, 1000)); // wartet jetzt auf die erste
+      });
+      console.log(await second);
+      await sql.end();`], { env, encoding: 'utf8' });
+    assert.equal(out.trim(), 'false');
+  } finally {
+    await sql.unsafe(`DROP DATABASE ${name}`);
+  }
 });
 
 test('Passwort-Hash prüft richtig', async () => {

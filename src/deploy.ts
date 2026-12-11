@@ -225,7 +225,8 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               // BuildKit-State ist ein emptyDir, also Cache pro Projekt in zot; mode=max behält auch die Zwischenschritte (yarn install)
               // Cache nur an die erste erreichbare Instanz: der Abgleich nimmt buildcache aus (src/zot-sync.ts), über den
               // Service zot landete er zufällig mal hier, mal dort, und jeder zweite Build fand ihn nicht
-              '--export-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},mode=max,registry.insecure=true`,
+              // ignore-error: bricht nur der Cache-Upload ab, ist das Image trotzdem da und der Deploy gültig
+              '--export-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},mode=max,registry.insecure=true,ignore-error=true`,
               '--import-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},registry.insecure=true`,
             ],
             resources: { requests: { cpu: '500m', memory: '1Gi' }, limits: { cpu: '2', memory: '3Gi' } },

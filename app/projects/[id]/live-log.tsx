@@ -4,10 +4,13 @@ import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Status } from '../../status.tsx';
 import { summarizeLog } from '../../../src/log-view.ts';
+import { translateLog } from '../../../src/i18n.ts';
+import { useT } from '../../lang.tsx';
 
 type State = { status: string; log: string; url: string | null };
 
 export function LiveLog({ id, initial }: { id: number; initial: State }) {
+  const t = useT();
   const [state, setState] = useState(initial);
   const [debug, setDebug] = useState(false);
   const pre = useRef<HTMLPreElement>(null);
@@ -31,7 +34,7 @@ export function LiveLog({ id, initial }: { id: number; initial: State }) {
   }, [state.log, debug]);
 
   const { text, hidden } = summarizeLog(state.log);
-  const shown = debug ? state.log : text;
+  const shown = translateLog(debug ? state.log : text, t);
 
   return (
     <>
@@ -40,8 +43,8 @@ export function LiveLog({ id, initial }: { id: number; initial: State }) {
         {state.url && <a className="link text-sm" href={state.url} target="_blank" rel="noopener">{state.url}</a>}
         <label className="pick ml-auto"><input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} /> Debug</label>
       </div>
-      <pre className="log" ref={pre} aria-live="polite">{shown || 'Warte auf den Build …'}</pre>
-      {!debug && hidden > 0 && <p className="mt-2 text-xs text-muted">{hidden} Zeilen ausgeblendet, alles unter „Debug“.</p>}
+      <pre className="log" ref={pre} aria-live="polite">{shown || t('Warte auf den Build …')}</pre>
+      {!debug && hidden > 0 && <p className="mt-2 text-xs text-muted">{hidden} {t('Zeilen ausgeblendet, alles unter „Debug“.')}</p>}
     </>
   );
 }

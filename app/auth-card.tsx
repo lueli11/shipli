@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { LangSwitch } from './lang.tsx';
 
 /** Login und Einladung: eine Karte mitten auf dem Punktraster. */
 export function AuthCard({ subtitle, children }: { subtitle: ReactNode; children: ReactNode }) {
@@ -13,6 +14,7 @@ export function AuthCard({ subtitle, children }: { subtitle: ReactNode; children
           </div>
         </div>
         {children}
+        <LangSwitch />
       </div>
     </main>
   );

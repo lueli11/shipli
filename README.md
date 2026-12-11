@@ -2,7 +2,7 @@
 
 A small, self-hosted platform like Vercel or Netlify. You run it on your own Proxmox servers, invite your friends, they connect a GitHub repo, add their own domain, and a few minutes later their site is live with HTTPS.
 
-The interface is in German.
+The interface comes in English and German. It follows your browser language, and a link at the bottom of every page switches it.
 
 | Projects | One project |
 |---|---|
@@ -70,7 +70,11 @@ Then point an A record for the Shipli host to your public IP. The certificate fo
 
 Configuration and secrets (k3s token, registry passwords, initial admin password) live in `~/.config/shipli/` on the machine where you ran the installer. Back that folder up.
 
-Once you are logged in, go to "Neues Projekt" and create your GitHub App (one per user, private). Then invite friends under "User".
+Once you are logged in, go to "New project" and create your GitHub App (one per user, private). Then invite friends under "Users".
+
+### Backups
+
+Backups are off until you give Shipli an S3 bucket. Set `SHIPLI_BACKUP_TARGET` and `SHIPLI_BACKUP_ENDPOINT` in `~/.config/shipli/shipli.env`, put the keys into `backup-s3` next to it (see [`install/shipli.env.example`](install/shipli.env.example)) and run `infra/manifests-sync.sh --apply` from `~/shipli/current`. Longhorn then saves all volumes hourly and daily, and the Shipli database is dumped every hour.
 
 ## How it works
 

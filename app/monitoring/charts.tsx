@@ -6,11 +6,12 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Area, AreaChart, CartesianGrid, Label, PolarAngleAxis, PolarRadiusAxis, RadialBar, RadialBarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { Point } from '../../src/metrics.ts';
+import { useT } from '../lang.tsx';
 
 
 const C = { cpu: 'var(--t-projects)', memory: 'var(--t-project)', disk: 'var(--warn)', in: 'var(--t-login)', out: 'var(--accent)' };
 const time = (v: string) => new Date(v).toLocaleTimeString('de-CH', { hour: '2-digit', minute: '2-digit' });
-const fullTime = (v: string) => new Date(v).toLocaleString('de-CH', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const fullTime = (v: string, locale: string) => new Date(v).toLocaleString(locale, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
 function ChartCard({ title, sub, children }: { title: string; sub: ReactNode; children: ReactNode }) {
   return (
@@ -23,9 +24,10 @@ function ChartCard({ title, sub, children }: { title: string; sub: ReactNode; ch
 }
 
 function Tip({ label, rows }: { label?: string | number; rows: [string, string][] }) {
+  const t = useT();
   return (
     <div className="card grid grid-cols-2 gap-2 p-2 text-sm">
-      <div className="flex flex-col"><span className="text-[0.7rem] text-muted uppercase">Zeit</span><span className="font-bold">{label ? fullTime(String(label)) : ''}</span></div>
+      <div className="flex flex-col"><span className="text-[0.7rem] text-muted uppercase">{t('Zeit')}</span><span className="font-bold">{label ? fullTime(String(label), t.locale) : ''}</span></div>
       {rows.map(([k, v]) => <div key={k} className="flex flex-col"><span className="text-[0.7rem] text-muted uppercase">{k}</span><span className="font-bold">{v}</span></div>)}
     </div>
   );
@@ -42,9 +44,10 @@ const axis = { tickLine: false, axisLine: false, tick: { fill: 'var(--ink-muted)
 
 /** cpuLabel: beim User „der garantierten CPU“, beim Server leer */
 export function CPUChart({ data, cpuLabel = '' }: { data: Point[]; cpuLabel?: string }) {
+  const t = useT();
   const last = data.at(-1);
   return (
-    <ChartCard title="CPU" sub={`Auslastung: ${last?.cpu ?? 0} %${cpuLabel}`}>
+    <ChartCard title="CPU" sub={t('Auslastung: {0} %', last?.cpu ?? 0) + cpuLabel}>
       <ResponsiveContainer>
         <AreaChart data={data}>
           <defs><Fill id="fillCPU" color={C.cpu} /></defs>
@@ -60,10 +63,11 @@ export function CPUChart({ data, cpuLabel = '' }: { data: Point[]; cpuLabel?: st
 }
 
 export function MemoryChart({ data }: { data: Point[] }) {
+  const t = useT();
   const last = data.at(-1);
   const pct = last && last.memTotalGB ? Math.round((last.memUsedGB / last.memTotalGB) * 100) : 0;
   return (
-    <ChartCard title="RAM" sub={`Belegt: ${last?.memUsedGB ?? 0} GB von ${last?.memTotalGB ?? 0} GB (${pct} %)`}>
+    <ChartCard title="RAM" sub={t('Belegt: {0} GB von {1} GB ({2} %)', last?.memUsedGB ?? 0, last?.memTotalGB ?? 0, pct)}>
       <ResponsiveContainer>
         <AreaChart data={data}>
           <defs><Fill id="fillMemory" color={C.memory} /></defs>
@@ -78,12 +82,13 @@ export function MemoryChart({ data }: { data: Point[] }) {
   );
 }
 
-export function DiskChart({ data, title = 'Platte' }: { data?: Point; title?: string }) {
+export function DiskChart({ data, title }: { data?: Point; title?: string }) {
+  const t = useT();
   const used = data?.diskUsedGB ?? 0;
   const total = data?.diskTotalGB ?? 0;
   const pct = total ? (used / total) * 100 : 0;
   return (
-    <ChartCard title={title} sub={`${used.toFixed(1)} GB belegt von ${total.toFixed(1)} GB`}>
+    <ChartCard title={title ?? t('Platte')} sub={t('{0} GB belegt von {1} GB', used.toFixed(1), total.toFixed(1))}>
       <ResponsiveContainer>
         {/* ganzer Kreis als grauer Hintergrund, der belegte Teil beginnt oben und läuft im Uhrzeigersinn */}
         <RadialBarChart data={[{ disk: Math.min(pct, 100) }]} startAngle={90} endAngle={-270} innerRadius={80} outerRadius={110} barSize={24}>
@@ -93,7 +98,7 @@ export function DiskChart({ data, title = 'Platte' }: { data?: Point; title?: st
             <Label content={({ viewBox }) => viewBox && 'cx' in viewBox && 'cy' in viewBox ? (
               <text x={viewBox.cx} y={viewBox.cy} textAnchor="middle" dominantBaseline="middle">
                 <tspan x={viewBox.cx} y={viewBox.cy} style={{ fill: 'var(--ink)', fontSize: 34, fontWeight: 800 }}>{pct.toFixed(1)} %</tspan>
-                <tspan x={viewBox.cx} y={(viewBox.cy ?? 0) + 24} style={{ fill: 'var(--ink-muted)', fontSize: 14 }}>belegt</tspan>
+                <tspan x={viewBox.cx} y={(viewBox.cy ?? 0) + 24} style={{ fill: 'var(--ink-muted)', fontSize: 14 }}>{t('belegt')}</tspan>
               </text>
             ) : null} />
           </PolarRadiusAxis>
@@ -104,9 +109,10 @@ export function DiskChart({ data, title = 'Platte' }: { data?: Point; title?: st
 }
 
 export function NetworkChart({ data }: { data: Point[] }) {
+  const t = useT();
   const last = data.at(-1);
   return (
-    <ChartCard title="Netz" sub={`Jetzt: ↓ ${last?.networkIn ?? 0} kB/s ↑ ${last?.networkOut ?? 0} kB/s`}>
+    <ChartCard title={t('Netz')} sub={t('Jetzt: ↓ {0} kB/s ↑ {1} kB/s', last?.networkIn ?? 0, last?.networkOut ?? 0)}>
       <ResponsiveContainer>
         <AreaChart data={data}>
           <defs><Fill id="fillNetIn" color={C.in} /><Fill id="fillNetOut" color={C.out} /></defs>
@@ -114,7 +120,7 @@ export function NetworkChart({ data }: { data: Point[] }) {
           <XAxis dataKey="timestamp" {...axis} tickMargin={8} minTickGap={32} tickFormatter={time} />
           <YAxis {...axis} tickFormatter={(v) => `${v}`} width={56} />
           <Tooltip cursor={false} content={({ active, payload, label }) => active && payload?.length ? (
-            <Tip label={label} rows={[['Netz', `↓ ${payload[0].payload.networkIn} kB/s · ↑ ${payload[0].payload.networkOut} kB/s`]]} />
+            <Tip label={label} rows={[[t('Netz'), `↓ ${payload[0].payload.networkIn} kB/s · ↑ ${payload[0].payload.networkOut} kB/s`]]} />
           ) : null} />
           <Area name="rein" dataKey="networkIn" type="monotone" isAnimationActive={false} fill="url(#fillNetIn)" stroke={C.in} strokeWidth={2} />
           <Area name="raus" dataKey="networkOut" type="monotone" isAnimationActive={false} fill="url(#fillNetOut)" stroke={C.out} strokeWidth={2} />
@@ -135,6 +141,7 @@ export function MetricsView({ url, select, cpuLabel, diskTitle }: {
   cpuLabel?: string;
   diskTitle?: string;
 }) {
+  const t = useT();
   const [points, setPoints] = useState<keyof typeof POINTS>('120');
   const [refresh, setRefresh] = useState<keyof typeof REFRESH>('30000');
   const [choice, setChoice] = useState(select?.options[0]?.[0] ?? '');
@@ -150,36 +157,36 @@ export function MetricsView({ url, select, cpuLabel, diskTitle }: {
       return r.json();
     }).then((d) => { if (alive) { setData(d); setError(''); } }, (e) => alive && setError(e.message));
     load();
-    const t = setInterval(load, Number(refresh));
-    return () => { alive = false; clearInterval(t); };
+    const timer = setInterval(load, Number(refresh));
+    return () => { alive = false; clearInterval(timer); };
   }, [url, points, refresh, choice, select]);
 
   return (
     <div className="grid gap-4">
       <div className="flex flex-wrap items-end gap-3">
         {select && (
-          <label className="field min-w-40"><span>{select.label}</span>
+          <label className="field min-w-40"><span>{t(select.label)}</span>
             <select value={choice} onChange={(e) => setChoice(e.target.value)}>
-              {select.options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              {select.options.map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
             </select>
           </label>
         )}
-        <label className="field min-w-40"><span>Datenpunkte</span>
+        <label className="field min-w-40"><span>{t('Datenpunkte')}</span>
           <select value={points} onChange={(e) => setPoints(e.target.value as keyof typeof POINTS)}>
-            {Object.entries(POINTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            {Object.entries(POINTS).map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
           </select>
         </label>
-        <label className="field min-w-32"><span>Aktualisieren alle</span>
+        <label className="field min-w-32"><span>{t('Aktualisieren alle')}</span>
           <select value={refresh} onChange={(e) => setRefresh(e.target.value as keyof typeof REFRESH)}>
-            {Object.entries(REFRESH).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            {Object.entries(REFRESH).map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
           </select>
         </label>
       </div>
-      {error && <p className="notice-bad" role="alert">{error}</p>}
+      {error && <p className="notice-bad" role="alert">{t(error)}</p>}
       {!data ? (
-        <p className="card p-5 text-muted">Lädt …</p>
+        <p className="card p-5 text-muted">{t('Lädt …')}</p>
       ) : data.length === 0 ? (
-        <p className="card p-5 text-muted">Noch keine Messwerte. Shipli misst alle 30 Sekunden, sobald eine App läuft.</p>
+        <p className="card p-5 text-muted">{t('Noch keine Messwerte. Shipli misst alle 30 Sekunden, sobald eine App läuft.')}</p>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <CPUChart data={data} cpuLabel={cpuLabel} />

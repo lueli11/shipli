@@ -7,9 +7,11 @@ import { Status } from './status.tsx';
 import { PageHead } from './page-head.tsx';
 import { GithubIcon } from './github-icon.tsx';
 import { Submit } from './submit.tsx';
+import { getT } from './i18n.ts';
 
 
 export default async function Home({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
+  const t = await getT();
   const user = await requireUser();
   const { error } = await searchParams;
   const [projects, app] = await Promise.all([listProjects(user.id), githubApp(user.id)]);
@@ -24,9 +26,9 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
   }
   return (
     <main>
-      <PageHead icon="projects" color="var(--t-projects)" title="Projekte" question="Was läuft gerade?" />
+      <PageHead icon="projects" color="var(--t-projects)" title={t('Projekte')} question={t('Was läuft gerade?')} />
       {projects.length === 0 ? (
-        <p className="card rise p-5 text-muted" style={{ ['--i' as string]: 1 }}>Noch keine Projekte. Leg unten dein erstes an.</p>
+        <p className="card rise p-5 text-muted" style={{ ['--i' as string]: 1 }}>{t('Noch keine Projekte. Leg unten dein erstes an.')}</p>
       ) : (
         <ul className="grid gap-4 sm:grid-cols-2">
           {projects.map((p, i) => (
@@ -40,7 +42,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
                     {p.live.replace(/^https?:\/\//, '')} ↗
                   </a>
                 )}
-                {p.stopped ? <span className="text-sm text-muted">Gestoppt</span> : <Status status={p.status} />}
+                {p.stopped ? <span className="text-sm text-muted">{t('Gestoppt')}</span> : <Status status={p.status} />}
               </div>
             </li>
           ))}
@@ -48,40 +50,40 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
       )}
 
       <section className="card rise mt-8 p-5" style={{ ['--i' as string]: projects.length + 1 }}>
-        <h2 className="label mb-4">Neues Projekt</h2>
+        <h2 className="label mb-4">{t('Neues Projekt')}</h2>
         <ErrorBox error={error || repoError} />
         <form action={createProjectAction} className="flex flex-wrap items-end gap-3">
-          <label className="field min-w-44 flex-1"><span>Name</span><input name="name" placeholder="Meine Seite" required /></label>
+          <label className="field min-w-44 flex-1"><span>Name</span><input name="name" placeholder={t('Meine Seite')} required /></label>
           {repos.length > 0 ? (
             <label className="field min-w-56 flex-[2]"><span>Repo</span>
               <select name="repo" required>
-                {repos.map((r) => <option key={r.url} value={r.url}>{r.fullName}{r.private ? ' (privat)' : ''}</option>)}
+                {repos.map((r) => <option key={r.url} value={r.url}>{r.fullName}{r.private ? t(' (privat)') : ''}</option>)}
               </select>
             </label>
           ) : (
-            <label className="field min-w-56 flex-[2]"><span>Öffentliches GitHub-Repo</span><input name="repo" type="url" placeholder="https://github.com/user/repo" required /></label>
+            <label className="field min-w-56 flex-[2]"><span>{t('Öffentliches GitHub-Repo')}</span><input name="repo" type="url" placeholder="https://github.com/user/repo" required /></label>
           )}
-          <label className="field w-48"><span>Betriebsart</span>
+          <label className="field w-48"><span>{t('Betriebsart')}</span>
             <select name="mode" defaultValue="single">
-              <option value="single">Einzeln (1 Kopie)</option>
-              <option value="cluster">Cluster (2 Kopien)</option>
+              <option value="single">{t('Einzeln (1 Kopie)')}</option>
+              <option value="cluster">{t('Cluster (2 Kopien)')}</option>
             </select>
           </label>
-          <Submit className="btn-primary" busy="Wird angelegt …">Anlegen</Submit>
+          <Submit className="btn-primary" busy={t('Wird angelegt …')}>{t('Anlegen')}</Submit>
         </form>
-        <p className="mt-3 text-sm text-muted">Cluster: zwei Kopien auf verschiedenen Servern, die App übersteht den Ausfall eines Servers und deployt ohne Unterbruch. Braucht doppelt so viel CPU und RAM, hat keinen dauerhaften Ordner, und die App darf nichts nur im Speicher halten (z. B. Sessions). Lässt sich später nicht ändern.</p>
+        <p className="mt-3 text-sm text-muted">{t('Cluster: zwei Kopien auf verschiedenen Servern, die App übersteht den Ausfall eines Servers und deployt ohne Unterbruch. Braucht doppelt so viel CPU und RAM, hat keinen dauerhaften Ordner, und die App darf nichts nur im Speicher halten (z. B. Sessions). Lässt sich später nicht ändern.')}</p>
         <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-[var(--hair)] pt-4 text-sm text-muted">
           {!app && <>
-            <a className="btn" href="/api/github/create-app"><GithubIcon /> GitHub App erstellen</a>
-            <span>für private Repos und Deploy bei jedem Push. Shipli legt sie bei GitHub für dich an, danach wählst du die Repos aus.</span>
+            <a className="btn" href="/api/github/create-app"><GithubIcon /> {t('GitHub App erstellen')}</a>
+            <span>{t('für private Repos und Deploy bei jedem Push. Shipli legt sie bei GitHub für dich an, danach wählst du die Repos aus.')}</span>
           </>}
           {app && !app.installation_id && <>
-            <a className="btn" href="/api/github/install"><GithubIcon /> App installieren</a>
-            <span>Deine App <a className="link" href={app.html_url}>{app.slug}</a> ist erstellt, aber noch auf keinem Repo installiert.</span>
+            <a className="btn" href="/api/github/install"><GithubIcon /> {t('App installieren')}</a>
+            <span>{t('Deine App')} <a className="link" href={app.html_url}>{app.slug}</a> {t('ist erstellt, aber noch auf keinem Repo installiert.')}</span>
           </>}
           {app?.installation_id && <>
-            <span className="inline-flex items-center gap-2"><GithubIcon /> Verbunden über <a className="link" href={app.html_url}>{app.slug}</a>. Nach jedem Push auf den Hauptbranch deployt Shipli neu.</span>
-            <a className="btn btn-sm" href="/api/github/install">Repos freigeben</a>
+            <span className="inline-flex items-center gap-2"><GithubIcon /> {t('Verbunden über')} <a className="link" href={app.html_url}>{app.slug}</a>{t('. Nach jedem Push auf den Hauptbranch deployt Shipli neu.')}</span>
+            <a className="btn btn-sm" href="/api/github/install">{t('Repos freigeben')}</a>
           </>}
         </div>
       </section>

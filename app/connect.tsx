@@ -1,7 +1,11 @@
+'use client';
+
 import { CopyButton } from './copy-button.tsx';
+import { useT } from './lang.tsx';
 
 /** Fertige Befehle für Claude Code und Codex; /konto füllt sie direkt nach dem Erzeugen mit dem echten Token. */
 export function Connect({ url, token }: { url: string; token: string }) {
+  const t = useT();
   const endpoint = `${url}/api/mcp`;
   const blocks = [
     {
@@ -25,11 +29,11 @@ export function Connect({ url, token }: { url: string; token: string }) {
       {blocks.map((b) => (
         <div key={b.title}>
           <div className="mb-2 flex items-center justify-between gap-3">
-            <h3 className="font-semibold">{b.title}</h3>
+            <h3 className="font-semibold">{t(b.title)}</h3>
             <CopyButton text={b.code} />
           </div>
           <pre className="log">{b.code}</pre>
-          <p className="mt-1.5 text-sm text-muted">{b.note}</p>
+          <p className="mt-1.5 text-sm text-muted">{t(b.note)}</p>
         </div>
       ))}
     </div>

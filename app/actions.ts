@@ -2,7 +2,8 @@
 
 import { after } from 'next/server';
 import { redirect } from 'next/navigation';
-import { headers } from 'next/headers';
+import { cookies, headers } from 'next/headers';
+import { getT } from './i18n.ts';
 import { acceptInvite, changePassword, clientIp, createApiToken, createInvite, deleteSession, login, register, revokeApiToken, setRegistration } from '../src/auth.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
@@ -35,6 +36,10 @@ export async function loginAction(form: FormData) {
   redirect('/');
 }
 
+export async function setLangAction(form: FormData) {
+  (await cookies()).set('lang', field(form, 'lang') === 'de' ? 'de' : 'en', { path: '/', maxAge: 365 * 24 * 3600, sameSite: 'lax' });
+}
+
 export async function logoutAction() {
   const token = await takeSessionCookie();
   if (token) await deleteSession(token);
@@ -62,7 +67,8 @@ export async function registerAction(form: FormData) {
     );
     if ('invite' in result) {
       const link = `${process.env.SHIPLI_APP_URL ?? 'http://localhost:3000'}/invite/${result.invite}`;
-      await sendMail(result.email, 'Dein Shipli-Konto', `Hallo\n\nÖffne diesen Link und lege dein Passwort fest (7 Tage gültig):\n${link}\n\nHast du dich nicht registriert, ignoriere diese Mail.`);
+      const t = await getT();
+      await sendMail(result.email, t('Dein Shipli-Konto'), t('Hallo\n\nÖffne diesen Link und lege dein Passwort fest (7 Tage gültig):\n{0}\n\nHast du dich nicht registriert, ignoriere diese Mail.', link));
     }
   } catch (err) {
     return withError('/registrieren', err);

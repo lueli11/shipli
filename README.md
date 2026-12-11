@@ -42,6 +42,7 @@ You need:
 
 - Proxmox VE 8 or newer
 - 4 cores, 8 GB RAM and 60 GB disk per VM (override with `SHIPLI_VM_CORES`, `SHIPLI_VM_MEMORY`, `SHIPLI_VM_DISK`; below 40 GB Longhorn has no room for the registry)
+- a fast SSD: etcd waits for every single write. On slow or busy consumer SSDs k3s restarts a few times during the install and builds can stall; `SHIPLI_CONCURRENT_BUILDS=1` helps there
 - one free static IP per VM, plus two more IPs in the same network: one for the Kubernetes API and one for ingress
 - a public IPv4 address
 

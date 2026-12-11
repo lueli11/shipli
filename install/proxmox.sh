@@ -266,12 +266,24 @@ case $cmd in
     esac
     create_vms
     install_k3s
-    # Longhorn: neue Volumes bekommen 3 Kopien über die Vorlage, bestehende hier
+    # Longhorn legt die StorageClass mit 3 Kopien erst nach einer Weile neu an. Vorher angelegte Volumes hätten nur eine
+    # (Ausfalltest 11.12.2026: zweite Datenbank-Instanz weg), also erst danach zweite Instanz und Registry ausrollen
+    for _ in $(seq 1 60); do [ "$(k get storageclass longhorn -o 'jsonpath={.parameters.numberOfReplicas}' 2>/dev/null)" = 3 ] && break; sleep 10; done
+    "$src/infra/rollout.sh" "$SHIPLI_IMAGE"
+    echo "Waiting for the second database instance …"
+    again k -n shipli-system wait clusters.postgresql.cnpg.io/shipli-db --for='jsonpath={.status.readyInstances}=2' --timeout=900s >/dev/null
     for v in $(k -n longhorn-system get volumes.longhorn.io -o name); do
       k -n longhorn-system patch "$v" --type merge -p '{"spec":{"numberOfReplicas":3}}' >/dev/null
     done
-    # zweite Datenbank-Instanz und zweite Registry bekannt machen
-    "$src/infra/rollout.sh" "$SHIPLI_IMAGE"
+    echo "Copying all volumes to the new nodes (safe against a node failure only after this) …"
+    for i in $(seq 1 180); do
+      # nur eingehängte: ein abgelöstes Volume hat keinen Zustand
+      vols=$(k -n longhorn-system get volumes.longhorn.io -o 'jsonpath={range .items[*]}{.status.state}={.status.robustness}{"\n"}{end}' 2>/dev/null | grep '^attached=' || true)
+      all=$(grep -c . <<<"$vols" || true) ok=$(grep -c '=healthy$' <<<"$vols" || true)
+      [ "$all" -gt 0 ] && [ "$all" = "$ok" ] && break
+      [ "$i" = 180 ] && die "after 30 min only $ok of $all volumes have three copies (kubectl -n longhorn-system get volumes.longhorn.io)"
+      sleep 10
+    done
     echo "Shipli now runs on 3 nodes: $SHIPLI_NODES"
     ;;
   add-disk)

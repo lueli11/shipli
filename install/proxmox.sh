@@ -277,12 +277,12 @@ case $cmd in
     done
     echo "Copying all volumes to the new nodes (safe against a node failure only after this) …"
     for i in $(seq 1 180); do
+      sleep 10   # zuerst: gleich nach dem Patch meldet Longhorn noch den alten Zustand
       # nur eingehängte: ein abgelöstes Volume hat keinen Zustand
       vols=$(k -n longhorn-system get volumes.longhorn.io -o 'jsonpath={range .items[*]}{.status.state}={.status.robustness}{"\n"}{end}' 2>/dev/null | grep '^attached=' || true)
       all=$(grep -c . <<<"$vols" || true) ok=$(grep -c '=healthy$' <<<"$vols" || true)
       [ "$all" -gt 0 ] && [ "$all" = "$ok" ] && break
       [ "$i" = 180 ] && die "after 30 min only $ok of $all volumes have three copies (kubectl -n longhorn-system get volumes.longhorn.io)"
-      sleep 10
     done
     echo "Shipli now runs on 3 nodes: $SHIPLI_NODES"
     ;;

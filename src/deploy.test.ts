@@ -143,6 +143,8 @@ test('Build schiebt dasselbe Image an jede erreichbare Registry-Instanz', () => 
   for (const flag of ['--export-cache', '--import-cache']) {
     assert.match(pod.containers[0].args[pod.containers[0].args.indexOf(flag) + 1], /ref=zot-0:5000\/[^,]+:buildcache,/);
   }
+  // sonst gilt ein fertig hochgeladenes Image als fehlgeschlagener Build (11.12.2026)
+  assert.match(pod.containers[0].args[pod.containers[0].args.indexOf('--export-cache') + 1], /,ignore-error=true$/);
 });
 
 test('Dockerfile-Pfade bleiben im Repo', () => {

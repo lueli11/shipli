@@ -202,15 +202,17 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: zot-sync }
 subjects: [{ kind: ServiceAccount, name: zot-sync, namespace: shipli-system }]
 ---
-# Builds laufen mit hostUsers: false, der Pod hat nur die IDs 0–65535; das rootless-Image erwartet sonst 100000+
+# Builds laufen mit hostUsers: false, der Pod hat nur die IDs 0–65535; das rootless-Image erwartet sonst 100000+.
+# Im Build ist 0 = user (1000), danach kommen die Bereiche der Reihe nach: 1–999 und 1001–65535 ergeben genau 0–65534.
+# Mit 1001–65535 allein fehlte 65534 (nogroup), und jedes apt-get scheiterte mit „setgroups 65534 failed“
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: buildkit-ids
   namespace: shipli-builds
 data:
-  subuid: "user:1001:64535\n"
-  subgid: "user:1001:64535\n"
+  subuid: "user:1:999\nuser:1001:64535\n"
+  subgid: "user:1:999\nuser:1001:64535\n"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

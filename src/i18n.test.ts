@@ -60,6 +60,11 @@ test('jeder Text hat eine Übersetzung', () => {
     const visit = (n: ts.Node) => {
       if (ts.isCallExpression(n) && n.expression.getText() === 't') check(n.arguments[0]);
       if (ts.isNewExpression(n) && n.expression.getText() === 'Error') check(n.arguments?.[0]);
+      // Schritte im Build-Log: `${STEP}Image bauen`; der Schluss von „Läuft nach“ ist zusammengesetzt
+      if (ts.isTemplateExpression(n) && n.templateSpans[0].expression.getText() === 'STEP') {
+        const text = sample(n)!.trim().slice(1);
+        if (!text.startsWith('Läuft nach') && en(text) === text) missing.push(`${file}: ${text}`);
+      }
       ts.forEachChild(n, visit);
     };
     visit(source);

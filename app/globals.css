@@ -316,6 +316,26 @@ a:hover > .coin,
 [popover].card { color: var(--ink); margin: auto; max-width: min(24rem, calc(100vw - 2rem)); }
 [popover]::backdrop { background: rgb(0 0 0 / 0.35); }
 
+/* Konto-Menü: hängt am Knopf; Browser ohne Anchor Positioning zeigen es mittig wie die anderen Popover */
+.account { padding-left: 0.35rem; border-radius: 999px; }
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 999px;
+  background: var(--t-login);
+  color: var(--on-color);
+  font-weight: 800;
+}
+.account-menu { width: 14rem; padding-top: 0.35rem; }
+/* .tabs liegt auf schmalen Bildschirmen sonst waagrecht */
+.account-menu .tabs { flex-direction: column; }
+@supports (position-area: bottom span-left) {
+  [popover].account-menu { inset: auto; margin: 0.5rem 0 0; position-area: bottom span-left; position-try-fallbacks: flip-inline; }
+  .account-menu::backdrop { background: none; }
+}
+
 .pick input { width: 1rem; height: 1rem; flex: none; accent-color: var(--accent); }
 .pick:has(input:checked) { color: var(--ink); background: color-mix(in srgb, var(--accent) 22%, var(--surface)); }
 .pick:has(input:focus-visible) { outline: 3px solid var(--focus); outline-offset: 2px; }

@@ -1,7 +1,6 @@
 // Englisch zu den deutschen Texten im Code (src/i18n.ts). {0}, {1} … sind Werte; src/i18n.test.ts meldet, was fehlt.
 export const EN: Record<string, string> = {
   // Rahmen und allgemeine Knöpfe
-  'Kontoeinstellungen': 'Account settings',
   'Konto {0}': 'Account {0}',
   'Konto verwalten': 'Manage account',
   'Abmelden': 'Log out',

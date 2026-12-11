@@ -31,11 +31,19 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
                 Shipli
               </a>
               <Nav admin={user.is_admin} />
-              <div className="ml-auto flex items-center gap-2">
-                <a href="/konto" className="chip" title={t('Kontoeinstellungen')}>{user.name}</a>
-                <form action={logoutAction}>
-                  <Submit className="btn btn-sm">{t('Abmelden')}</Submit>
-                </form>
+              <button type="button" className="btn btn-sm account ml-auto" popoverTarget="account-menu" aria-label={t('Konto {0}', user.name)}>
+                <span className="avatar" aria-hidden="true">{user.name[0].toUpperCase()}</span>
+                <span className="max-w-32 truncate">{user.name}</span>
+                <span aria-hidden="true">▾</span>
+              </button>
+              <div id="account-menu" popover="auto" className="card account-menu">
+                <p className="truncate px-5 pt-1.5 pb-2 text-sm text-muted" title={user.email}>{user.email}</p>
+                <div className="tabs border-t-2 border-line">
+                  <a href="/konto">{t('Konto verwalten')}</a>
+                  <form action={logoutAction}>
+                    <Submit className="btn btn-sm mt-1.5 w-full" busy={t('Wird abgemeldet …')}>{t('Abmelden')}</Submit>
+                  </form>
+                </div>
               </div>
             </header>
             {children}

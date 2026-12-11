@@ -1,4 +1,4 @@
-# Datenbank von Shipli: zwei Instanzen auf verschiedenen Nodes, CloudNativePG schaltet bei Ausfall des Primary um.
+# Datenbank von Shipli: zwei Instanzen auf verschiedenen Nodes (mit einer VM eine), CloudNativePG schaltet bei Ausfall des Primary um.
 # Nur beim ersten Mal angelegt (infra/rollout.sh), weil bootstrap nur bei der Erstellung gilt. bootstrap muss am Ende
 # stehen: für den Umzug vom alten Postgres hängt rollout.sh den Import hier an.
 apiVersion: postgresql.cnpg.io/v1
@@ -7,7 +7,7 @@ metadata:
   name: shipli-db
   namespace: shipli-system
 spec:
-  instances: 2
+  instances: ${SHIPLI_COPIES}
   affinity:
     enablePodAntiAffinity: true
     podAntiAffinityType: required

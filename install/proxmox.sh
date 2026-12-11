@@ -12,15 +12,15 @@
 set -euo pipefail
 REPO=${SHIPLI_REPO:-lueli11/shipli}
 cmd=${1:-install}
-die() { echo "Fehler: $*" >&2; exit 1; }
-command -v qm >/dev/null && { [ "$(id -u)" = 0 ] || die "auf dem Proxmox-Host als root ausführen"; }
-for c in curl perl openssl ssh base64; do command -v $c >/dev/null || die "$c fehlt"; done
+die() { echo "Error: $*" >&2; exit 1; }
+command -v qm >/dev/null && { [ "$(id -u)" = 0 ] || die "run this as root on the Proxmox host"; }
+for c in curl perl openssl ssh base64; do command -v $c >/dev/null || die "$c is missing"; done
 
 # Per curl gestartet (kein Pfad) oder update: Repo in der gewünschten Version holen und das Skript von dort starten
 if [ -z "${BASH_SOURCE[0]:-}" ] || { [ "$cmd" = update ] && [ -z "${SHIPLI_FETCHED:-}" ]; }; then
   version=${2:-${SHIPLI_VERSION:-}}
   [ -n "$version" ] || version=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
-  [ -n "$version" ] || die "keine Version gefunden (SHIPLI_VERSION setzen, z. B. main)"
+  [ -n "$version" ] || die "no version found (set SHIPLI_VERSION, e.g. main)"
   dir=$HOME/shipli/$version
   rm -rf "$dir.part" && mkdir -p "$dir.part"
   curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$version" | tar -xz -C "$dir.part" --strip-components=1
@@ -40,15 +40,15 @@ ask() {
   local var=$1 q=$2 def=${3:-} v
   [ -n "${!var:-}" ] && return 0
   if [ -n "${SHIPLI_YES:-}" ]; then v=$def
-  elif command -v whiptail >/dev/null; then v=$(whiptail --title Shipli --inputbox "$q" 14 76 "$def" 3>&1 1>&2 2>&3) || die "abgebrochen"
+  elif command -v whiptail >/dev/null; then v=$(whiptail --title Shipli --inputbox "$q" 14 76 "$def" 3>&1 1>&2 2>&3) || die "cancelled"
   else read -rp "$q [$def]: " v; v=${v:-$def}; fi
-  [ -n "$v" ] || [ "${4:-}" = optional ] || die "$var fehlt"
+  [ -n "$v" ] || [ "${4:-}" = optional ] || die "$var is missing"
   printf -v "$var" %s "$v"
 }
 yesno() {
   [ -n "${SHIPLI_YES:-}" ] && return "${2:-0}"
   if command -v whiptail >/dev/null; then whiptail --title Shipli --yesno "$1" 14 76
-  else local a; read -rp "$1 [j/n]: " a; [[ $a = [jJyY]* ]]; fi
+  else local a; read -rp "$1 [y/n]: " a; [[ $a = [jJyY]* ]]; fi
 }
 pve_local() { command -v qm >/dev/null; }
 # Proxmox-Hosts im Cluster, die laufen, dieser zuerst (ohne Cluster nur dieser; nicht auf einem Proxmox-Host: keine)
@@ -82,9 +82,9 @@ ask_nodes() {
   read -ra add <<<"${SHIPLI_ADD_PVE_HOSTS:-}"
   for ((i = from; i <= to; i++)); do
     ip="" host=""
-    ask ip "IP der VM $SHIPLI_NAME-$i (frei, statisch)" "$( [ "$i" -gt 1 ] && next_ip "${nodes[0]}" $((i - 1)) )"
-    ask host "Proxmox-Host für $SHIPLI_NAME-$i${hosts[*]:+ (im Cluster: ${hosts[*]})}" "${add[i - from]:-${hosts[$(( (i - 1) % (${#hosts[@]} > 0 ? ${#hosts[@]} : 1) ))]:-}}"
-    on_host "$host" <<<'command -v qm >/dev/null' || die "$host ist kein erreichbarer Proxmox-Host (root-SSH?)"
+    ask ip "IP of VM $SHIPLI_NAME-$i (unused, static)" "$( [ "$i" -gt 1 ] && next_ip "${nodes[0]}" $((i - 1)) )"
+    ask host "Proxmox host for $SHIPLI_NAME-$i${hosts[*]:+ (in the cluster: ${hosts[*]})}" "${add[i - from]:-${hosts[$(( (i - 1) % (${#hosts[@]} > 0 ? ${#hosts[@]} : 1) ))]:-}}"
+    on_host "$host" <<<'command -v qm >/dev/null' || die "$host is not a reachable Proxmox host (root SSH?)"
     nodes+=("$ip") pve+=("$host") vmids+=("$(free_vmid "$host" "${vmids[@]}")")
   done
 }
@@ -94,58 +94,58 @@ configure() {
   local mode=${SHIPLI_MODE:-}
   if [ -z "$mode" ]; then
     if [ -n "${SHIPLI_YES:-}" ]; then mode=1
-    else mode=$(whiptail --title Shipli --menu "Wie viele VMs?" 14 76 2 1 "Eine VM (einfach, kein Ausfallschutz)" 3 "Drei VMs, HA (je eine pro Proxmox-Host)" 3>&1 1>&2 2>&3) || die "abgebrochen"; fi
+    else mode=$(whiptail --title Shipli --menu "How many VMs?" 14 76 2 1 "One VM (simple, no failover)" 3 "Three VMs, HA (one per Proxmox host)" 3>&1 1>&2 2>&3) || die "cancelled"; fi
   fi
-  ask SHIPLI_NAME "Name der VMs (es werden <name>-1, -2, -3)" shipli
+  ask SHIPLI_NAME "Name of the VMs (becomes <name>-1, -2, -3)" shipli
   if [ -n "${SHIPLI_NODES:-}" ]; then
     # ohne Fragen: SHIPLI_NODES, dazu optional SHIPLI_PVE_HOSTS (sonst alle hier) und SHIPLI_VMIDS (sonst frei)
     read -ra nodes <<<"$SHIPLI_NODES"; read -ra pve <<<"${SHIPLI_PVE_HOSTS:-}"; read -ra vmids <<<"${SHIPLI_VMIDS:-}"
     mode=${#nodes[@]}
     for i in "${!nodes[@]}"; do
-      pve[i]=${pve[i]:-$(pve_local && hostname)}; [ -n "${pve[i]}" ] || die "SHIPLI_PVE_HOSTS fehlt"
+      pve[i]=${pve[i]:-$(pve_local && hostname)}; [ -n "${pve[i]}" ] || die "SHIPLI_PVE_HOSTS is missing"
       vmids[i]=${vmids[i]:-$(free_vmid "${pve[i]}" "${vmids[@]}")}
     done
   else
     ask_nodes 1 "$mode"
   fi
   [ "$mode" = 3 ] && [ "$(printf '%s\n' "${pve[@]}" | sort -u | wc -l)" -lt 3 ] && \
-    { yesno "Die 3 VMs liegen nicht auf 3 verschiedenen Proxmox-Hosts. Fällt ein Host aus, ist Shipli trotzdem weg. Weiter?" || die "abgebrochen"; }
-  ask SHIPLI_PREFIX "Netzmaske der VMs (Präfix)" 24
-  ask SHIPLI_GATEWAY "Gateway der VMs" "${nodes[0]%.*}.1"
-  ask SHIPLI_API_VIP "Freie IP für die Kubernetes-API (bleibt erreichbar, wenn eine VM ausfällt)" "$(next_ip "${nodes[-1]}" 1)"
-  ask SHIPLI_INGRESS_IP "Freie IP für den Eingang (Port 80/443 kommen hier an)" "$(next_ip "${nodes[-1]}" 2)"
-  ask SHIPLI_BRIDGE "Netzwerk-Bridge" vmbr0
-  ask SHIPLI_VLAN "VLAN-Tag (leer = ohne)" "" optional
-  ask SHIPLI_STORAGE "Proxmox-Storage für die Disks (auf jedem gewählten Host)" local-lvm
-  ask SHIPLI_HOST "Adresse der Oberfläche, z. B. shipli.example.com" ""
-  ask SHIPLI_ADMIN_EMAIL "E-Mail des Admins (Login)" ""
-  ask SHIPLI_PUBLIC_IP "Öffentliche IPv4 (darauf zeigen die DNS-Einträge)" "$(curl -fsS -m 5 https://api.ipify.org || true)"
-  ask SHIPLI_DOMAIN "Basis der App-Adressen (<projekt>--<user>.<basis>)" "${SHIPLI_PUBLIC_IP//./-}.sslip.io"
+    { yesno "The 3 VMs are not on 3 different Proxmox hosts. If one host fails, Shipli can still go down. Continue?" || die "cancelled"; }
+  ask SHIPLI_PREFIX "Netmask of the VMs (prefix length)" 24
+  ask SHIPLI_GATEWAY "Gateway of the VMs" "${nodes[0]%.*}.1"
+  ask SHIPLI_API_VIP "Unused IP for the Kubernetes API (stays reachable if a VM fails)" "$(next_ip "${nodes[-1]}" 1)"
+  ask SHIPLI_INGRESS_IP "Unused IP for ingress (ports 80/443 arrive here)" "$(next_ip "${nodes[-1]}" 2)"
+  ask SHIPLI_BRIDGE "Network bridge" vmbr0
+  ask SHIPLI_VLAN "VLAN tag (empty = none)" "" optional
+  ask SHIPLI_STORAGE "Proxmox storage for the disks (on every chosen host)" local-lvm
+  ask SHIPLI_HOST "Address of the web interface, e.g. shipli.example.com" ""
+  ask SHIPLI_ADMIN_EMAIL "Email of the admin (login)" ""
+  ask SHIPLI_PUBLIC_IP "Public IPv4 (the DNS records point to it)" "$(curl -fsS -m 5 https://api.ipify.org || true)"
+  ask SHIPLI_DOMAIN "Base of the app addresses (<project>--<user>.<base>)" "${SHIPLI_PUBLIC_IP//./-}.sslip.io"
   local parent=$SHIPLI_HOST; [ "$(tr -cd . <<<"$SHIPLI_HOST" | wc -c)" -ge 2 ] && parent=${SHIPLI_HOST#*.}
-  ask SHIPLI_BLOCKED_DOMAINS "Eigene Domains, die User nicht eintragen dürfen (mit Komma)" "$parent"
+  ask SHIPLI_BLOCKED_DOMAINS "Your own domains that users must not claim (comma separated)" "$parent"
   if [ -z "${SHIPLI_TRUSTED_IPS:-}" ]; then
-    if yesno "Läuft vor Shipli schon ein Reverse-Proxy auf Port 80/443 (SNI-Passthrough, siehe examples/)?" 1; then
-      local ips=""; ask ips "IPs des Proxys (mit Leerzeichen), nur ihnen glaubt Traefik die Absender-IP" ""
+    if yesno "Is there already a reverse proxy on port 80/443 in front of Shipli (SNI passthrough, see examples/)?" 1; then
+      local ips=""; ask ips "IPs of the proxy (space separated), Traefik trusts the client IP only from them" ""
       SHIPLI_TRUSTED_IPS="[$(for i in $ips; do printf '"%s", ' "$i"; done | sed 's/, $//')]"
     else SHIPLI_TRUSTED_IPS="[]"; fi
   fi
-  ask SHIPLI_SSH_KEY "Eigener SSH-Public-Key für die VMs (leer = nur dieser Proxmox-Host)" "" optional
+  ask SHIPLI_SSH_KEY "Your SSH public key for the VMs (empty = only this machine)" "" optional
   SHIPLI_IMAGE=${SHIPLI_IMAGE:-ghcr.io/$REPO:$SHIPLI_VERSION}
   SHIPLI_NODES=${nodes[*]} SHIPLI_PVE_HOSTS=${pve[*]} SHIPLI_VMIDS=${vmids[*]}
 
-  yesno "Shipli $SHIPLI_VERSION installieren?
+  yesno "Install Shipli $SHIPLI_VERSION?
 
-VMs:        $(for i in "${!nodes[@]}"; do printf '%s-%s (%s) auf %s, ' "$SHIPLI_NAME" $((i + 1)) "${nodes[i]}" "${pve[i]}"; done | sed 's/, $//')
-Je VM:      ${SHIPLI_VM_CORES:-4} Kerne, ${SHIPLI_VM_MEMORY:-8192} MB RAM, ${SHIPLI_VM_DISK:-60G} Disk
-API / Eingang: $SHIPLI_API_VIP / $SHIPLI_INGRESS_IP
-Oberfläche: https://$SHIPLI_HOST (Admin $SHIPLI_ADMIN_EMAIL)" || die "abgebrochen"
+VMs:        $(for i in "${!nodes[@]}"; do printf '%s-%s (%s) on %s, ' "$SHIPLI_NAME" $((i + 1)) "${nodes[i]}" "${pve[i]}"; done | sed 's/, $//')
+Per VM:     ${SHIPLI_VM_CORES:-4} cores, ${SHIPLI_VM_MEMORY:-8192} MB RAM, ${SHIPLI_VM_DISK:-60G} disk
+API / ingress: $SHIPLI_API_VIP / $SHIPLI_INGRESS_IP
+Interface:  https://$SHIPLI_HOST (admin $SHIPLI_ADMIN_EMAIL)" || die "cancelled"
   save
 }
 
 save() {
   local v
   (umask 077
-   echo "# Shipli-Installation, geschrieben von install/proxmox.sh. Vorlage und Erklärung: install/shipli.env.example"
+   echo "# Shipli installation, written by install/proxmox.sh. Template and explanation: install/shipli.env.example"
    for v in SHIPLI_VERSION SHIPLI_IMAGE SHIPLI_NAME SHIPLI_NODES SHIPLI_PVE_HOSTS SHIPLI_VMIDS SHIPLI_PREFIX SHIPLI_GATEWAY \
      SHIPLI_API_VIP SHIPLI_INGRESS_IP SHIPLI_BRIDGE SHIPLI_VLAN SHIPLI_STORAGE SHIPLI_HOST SHIPLI_ADMIN_EMAIL SHIPLI_PUBLIC_IP \
      SHIPLI_DOMAIN SHIPLI_DOMAIN_SCHEME SHIPLI_BLOCKED_DOMAINS SHIPLI_TRUSTED_IPS SHIPLI_SSH_KEY SHIPLI_VM_CORES SHIPLI_VM_MEMORY SHIPLI_VM_DISK \
@@ -172,22 +172,22 @@ create_vms() {
   local i name have
   for i in "${!nodes[@]}"; do
     name=$SHIPLI_NAME-$((i + 1)) have=$(vm_name "${pve[i]}" "${vmids[i]}")
-    if [ "$have" = "$name" ]; then echo "VM ${vmids[i]} $name gibt es schon"; continue; fi
-    [ -z "$have" ] || die "VM-ID ${vmids[i]} gehört schon zu $have"
+    if [ "$have" = "$name" ]; then echo "VM ${vmids[i]} $name already exists"; continue; fi
+    [ -z "$have" ] || die "VM ID ${vmids[i]} already belongs to $have"
     ssh-keygen -q -R "${nodes[i]}" >/dev/null 2>&1 || true
     "$src/infra/proxmox-vm.sh" "$(target "${pve[i]}")" "${vmids[i]}" "$name" "${nodes[i]}" "$state/ssh-keys"
   done
   for i in "${!nodes[@]}"; do
-    echo "Warte auf ${nodes[i]} (SSH, cloud-init) …"
+    echo "Waiting for ${nodes[i]} (SSH, cloud-init, system updates; up to 10 min) …"
     for _ in $(seq 1 100); do vssh "${nodes[i]}" 'cloud-init status --wait >/dev/null 2>&1; true' 2>/dev/null && continue 2; sleep 6; done
-    die "VM ${nodes[i]} ist nach 10 min per SSH nicht erreichbar (Netz, VLAN, Gateway prüfen)"
+    die "VM ${nodes[i]} is not reachable over SSH after 10 min (check network, VLAN, gateway)"
   done
 }
 
 install_k3s() {
   local i
   vssh "$first" systemctl is-active -q k3s || "$src/infra/k3s-node.sh" "$first" init
-  echo "Warte auf die API-Adresse $SHIPLI_API_VIP …"
+  echo "Waiting for the API address $SHIPLI_API_VIP …"
   for _ in $(seq 1 60); do [ "$(curl -sk -o /dev/null -w '%{http_code}' -m 3 "https://$SHIPLI_API_VIP:6443/" || true)" != 000 ] && break; sleep 5; done
   for i in "${!nodes[@]}"; do
     [ "$i" = 0 ] && continue
@@ -195,7 +195,7 @@ install_k3s() {
   done
   k wait --for=condition=Ready node --all --timeout=600s >/dev/null
   "$src/infra/manifests-sync.sh" --apply >/dev/null
-  echo "Warte auf Longhorn, cert-manager, zot und Traefik (beim ersten Mal 5 bis 10 min) …"
+  echo "Waiting for Longhorn, cert-manager, zot and Traefik (5 to 10 min the first time) …"
   for _ in $(seq 1 120); do
     k get crd clusterissuers.cert-manager.io ingressroutes.traefik.io >/dev/null 2>&1 && k get ns zot >/dev/null 2>&1 \
       && k get storageclass longhorn >/dev/null 2>&1 && break
@@ -210,20 +210,21 @@ finish() {
   else mkdir -p ~/.local/bin && ln -sf "$HOME/shipli/current/install/proxmox.sh" ~/.local/bin/shipli; fi
   cat <<EOF
 
-Shipli $SHIPLI_VERSION läuft.
+Shipli $SHIPLI_VERSION is running.
 
-  Oberfläche:   https://$SHIPLI_HOST
+  Interface:    https://$SHIPLI_HOST
   Login:        $SHIPLI_ADMIN_EMAIL
-  Passwort:     $(cat "$state/admin-password")   (Start-Passwort, unter „Konto“ ändern)
+  Password:     $(cat "$state/admin-password")   (initial password, change it under “Account”)
 
-Noch zu tun, damit es von aussen geht:
-  1. DNS: A-Eintrag $SHIPLI_HOST -> $SHIPLI_PUBLIC_IP
-  2. $( [ "$SHIPLI_TRUSTED_IPS" = "[]" ] && echo "Router: TCP 80 und 443 an $SHIPLI_INGRESS_IP weiterleiten" || echo "Proxy: SNI-Passthrough an $SHIPLI_INGRESS_IP (Beispiele in $src/examples/)")
-  Das Zertifikat kommt von selbst, sobald beides stimmt. Danach unter „Neues Projekt“ die GitHub App anlegen
-  und unter „User“ Freunde einladen.
+Left to do so it works from outside:
+  1. DNS: A record $SHIPLI_HOST -> $SHIPLI_PUBLIC_IP
+  2. $( [ "$SHIPLI_TRUSTED_IPS" = "[]" ] && echo "Router: forward TCP 80 and 443 to $SHIPLI_INGRESS_IP" || echo "Proxy: SNI passthrough to $SHIPLI_INGRESS_IP (examples in $src/examples/)")
+  The certificate follows by itself once both are correct. Then create the GitHub App under “New project”
+  and invite friends under “Users”.
 
-Verwalten mit: shipli update | shipli add-node | shipli add-disk <GB>
-Konfiguration und Geheimnisse liegen in $state/, diesen Ordner sichern.
+Manage with: shipli update | shipli add-node | shipli add-disk <GB>
+Configuration and secrets are in $state/, back that folder up.
+Backups of apps and databases are off until you set a target: see SHIPLI_BACKUP_TARGET in install/shipli.env.example.
 EOF
 }
 
@@ -231,8 +232,8 @@ case $cmd in
   install)
     if [ -f "$SHIPLI_ENV" ]; then
       # eine von Hand geschriebene Konfiguration (eigener Cluster) soll der Installer nicht als seine nehmen
-      grep -q '^SHIPLI_VMIDS=' "$SHIPLI_ENV" || die "$SHIPLI_ENV stammt nicht vom Installer (SHIPLI_ENV auf eine neue Datei setzen)"
-      echo "Bestehende Konfiguration $SHIPLI_ENV, setze die Installation fort"
+      grep -q '^SHIPLI_VMIDS=' "$SHIPLI_ENV" || die "$SHIPLI_ENV was not written by the installer (point SHIPLI_ENV to a new file)"
+      echo "Found configuration $SHIPLI_ENV, continuing the installation"
     else configure; fi
     load
     create_vms
@@ -252,7 +253,7 @@ case $cmd in
     ;;
   add-node)
     load
-    [ "${#nodes[@]}" = 1 ] || die "geht nur von 1 auf 3 Nodes (jetzt ${#nodes[@]})"
+    [ "${#nodes[@]}" = 1 ] || die "only works from 1 to 3 nodes (now ${#nodes[@]})"
     ask_nodes 2 3
     SHIPLI_NODES=${nodes[*]} SHIPLI_PVE_HOSTS=${pve[*]} SHIPLI_VMIDS=${vmids[*]}
     save
@@ -263,11 +264,13 @@ case $cmd in
     for v in $(k -n longhorn-system get volumes.longhorn.io -o name); do
       k -n longhorn-system patch "$v" --type merge -p '{"spec":{"numberOfReplicas":3}}' >/dev/null
     done
-    echo "Shipli läuft jetzt auf 3 Nodes: $SHIPLI_NODES"
+    # zweite Datenbank-Instanz und zweite Registry bekannt machen
+    "$src/infra/rollout.sh" "$SHIPLI_IMAGE"
+    echo "Shipli now runs on 3 nodes: $SHIPLI_NODES"
     ;;
   add-disk)
     load
-    size=${2:-}; [[ $size =~ ^[0-9]+$ ]] || die "Aufruf: shipli add-disk <GB>"
+    size=${2:-}; [[ $size =~ ^[0-9]+$ ]] || die "usage: shipli add-disk <GB>"
     for i in "${!nodes[@]}"; do
       # freien scsi-Platz suchen, Disk mit Seriennummer anhängen (darüber findet die VM sie)
       n=$(on_host "${pve[i]}" "${vmids[i]}" <<<'qm config "$1" | sed -n "s/^scsi\([0-9]*\):.*/\1/p" | sort -n | tail -1')
@@ -277,7 +280,7 @@ case $cmd in
 set -euo pipefail
 n=$1 dir=/var/lib/longhorn-disk$1
 for _ in $(seq 1 30); do dev=$(lsblk -dno PATH,SERIAL | awk -v s="shipli$n" '$2==s{print $1}'); [ -n "$dev" ] && break; sleep 2; done
-[ -n "$dev" ] || { echo "Disk shipli$n taucht in der VM nicht auf" >&2; exit 1; }
+[ -n "$dev" ] || { echo "Disk shipli$n does not show up in the VM" >&2; exit 1; }
 sudo mkfs.ext4 -q "$dev"
 sudo mkdir -p "$dir"
 echo "UUID=$(sudo blkid -s UUID -o value "$dev") $dir ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab >/dev/null
@@ -286,8 +289,8 @@ REMOTE
       node=$(vssh "${nodes[i]}" hostname)
       k -n longhorn-system patch nodes.longhorn.io "$node" --type merge \
         -p "{\"spec\":{\"disks\":{\"disk$n\":{\"path\":\"/var/lib/longhorn-disk$n\",\"allowScheduling\":true,\"diskType\":\"filesystem\",\"storageReserved\":0,\"tags\":[]}}}}" >/dev/null
-      echo "$node: ${size} GB als disk$n in Longhorn"
+      echo "$node: ${size} GB as disk$n in Longhorn"
     done
     ;;
-  *) die "unbekannter Befehl $cmd (install, update, add-node, add-disk)" ;;
+  *) die "unknown command $cmd (install, update, add-node, add-disk)" ;;
 esac

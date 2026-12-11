@@ -52,4 +52,4 @@ if systemctl list-unit-files multipathd.service >/dev/null 2>&1; then
 fi
 curl -sfL https://get.k3s.io | sudo INSTALL_K3S_VERSION=$K3S_VERSION sh -s - server
 REMOTE
-echo "k3s auf $ip ($mode) installiert"
+echo "k3s installed on $ip ($mode)"

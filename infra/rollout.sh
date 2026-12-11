@@ -13,7 +13,7 @@ pin() {
   digest=$(curl -fsSI -H "Authorization: Bearer $tok" -H 'Accept: application/vnd.oci.image.index.v1+json' \
     -H 'Accept: application/vnd.oci.image.manifest.v1+json' "https://ghcr.io/v2/$path/manifests/$tag" \
     | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' | tr -d '\r')
-  [ -n "$digest" ] || { echo "Image $1 nicht gefunden" >&2; exit 1; }
+  [ -n "$digest" ] || { echo "Image $1 not found" >&2; exit 1; }
   echo "$repo@$digest"
 }
 image=$(pin "$1")
@@ -34,8 +34,8 @@ running() {
 for i in $(seq 1 120); do
   n=$(running)
   [ "$n" = 0 ] && break
-  [ "$i" = 1 ] && echo "Warte auf $n laufende(n) Deploy(s), höchstens 20 min …"
-  [ "$i" = 120 ] && { echo "Abbruch: nach 20 min laufen noch $n Deploy(s), nichts ausgerollt" >&2; exit 1; }
+  [ "$i" = 1 ] && echo "Waiting for $n running deploy(s), at most 20 min …"
+  [ "$i" = 120 ] && { echo "Aborted: $n deploy(s) still running after 20 min, nothing rolled out" >&2; exit 1; }
   sleep 10
 done
 
@@ -44,12 +44,12 @@ done
 migrate=0
 if ! k -n shipli-system get clusters.postgresql.cnpg.io shipli-db >/dev/null 2>&1; then
   # der Operator kommt aus infra/manifests/cnpg.yaml; vor ihm gibt es weder die CRD noch den Webhook
-  for i in $(seq 1 60); do k get crd clusters.postgresql.cnpg.io >/dev/null 2>&1 && break; [ "$i" = 60 ] && { echo "CloudNativePG fehlt (infra/manifests/cnpg.yaml)" >&2; exit 1; }; sleep 5; done
+  for i in $(seq 1 60); do k get crd clusters.postgresql.cnpg.io >/dev/null 2>&1 && break; [ "$i" = 60 ] && { echo "CloudNativePG is missing (infra/manifests/cnpg.yaml)" >&2; exit 1; }; sleep 5; done
   k -n cnpg-system rollout status deploy/cloudnative-pg --timeout=300s
   db=$(infra/render.sh deploy/db.yaml)
   if k -n shipli-system get statefulset postgres >/dev/null 2>&1; then
     migrate=1
-    echo "Datenbank zieht auf CloudNativePG um, die Oberfläche ist dafür ein paar Minuten offline (Apps laufen weiter)"
+    echo "Moving the database to CloudNativePG, the interface is offline for a few minutes (apps keep running)"
     k -n shipli-system scale deploy/shipli deploy/zot-sync --replicas=0
     k -n shipli-system wait pod -l 'app in (shipli, zot-sync)' --for=delete --timeout=120s 2>/dev/null || true
     db+="
@@ -65,6 +65,8 @@ if ! k -n shipli-system get clusters.postgresql.cnpg.io shipli-db >/dev/null 2>&
   k apply -f - <<<"$db"
   k -n shipli-system wait clusters.postgresql.cnpg.io/shipli-db --for=condition=Ready --timeout=900s
 fi
+# db.yaml gilt nur beim Anlegen: von einer auf drei VMs kommt hier die zweite Instanz dazu
+k -n shipli-system patch clusters.postgresql.cnpg.io shipli-db --type merge -p "{\"spec\":{\"instances\":$SHIPLI_COPIES}}" >/dev/null
 k apply -f - <<<"$manifest" | grep -v unchanged || true
 # beim ersten Mal kommen Longhorn-Volume und Image dazu, das dauert länger
 k -n shipli-system rollout status deploy/shipli --timeout="${SHIPLI_ROLLOUT_TIMEOUT:-300s}"
@@ -73,10 +75,10 @@ k -n shipli-system rollout status deploy/zot-sync --timeout=120s
 for z in $(k -n zot get deploy,statefulset -o name); do k -n zot rollout status "$z" --timeout="${SHIPLI_ROLLOUT_TIMEOUT:-300s}"; done
 if [ $migrate = 1 ]; then
   users=$(sqlq "SELECT count(*) FROM users")
-  [ "${users:-0}" -gt 0 ] || { echo "Nach dem Umzug keine User in shipli-db, altes Postgres bleibt stehen" >&2; exit 1; }
+  [ "${users:-0}" -gt 0 ] || { echo "No users in shipli-db after the move, the old Postgres stays" >&2; exit 1; }
   # Daten bleiben im Volume data-postgres-0, bis jemand es löscht
   k -n shipli-system delete statefulset/postgres service/postgres
-  echo "Datenbank umgezogen ($users User). Altes Volume: kubectl -n shipli-system delete pvc data-postgres-0, wenn alles läuft"
+  echo "Database moved ($users users). Old volume: kubectl -n shipli-system delete pvc data-postgres-0 once everything works"
 fi
 # -k: das Zertifikat gibt es erst, wenn DNS und Portweiterleitung stehen. Traefik lädt den neuen Pod erst nach ein
 # paar Sekunden (davor 503), darum bis 60 s warten
@@ -85,5 +87,5 @@ for _ in $(seq 1 12); do
   [ "$ui" = 200 ] && break; sleep 5
 done
 zot=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$first:30500/v2/" || true)
-[ "$ui" = 200 ] && [ "$zot" = 401 ] || { echo "Nach dem Rollout: Oberfläche $ui (soll 200), zot ohne Login $zot (soll 401)" >&2; exit 1; }
-echo "Shipli läuft mit $image"
+[ "$ui" = 200 ] && [ "$zot" = 401 ] || { echo "After the rollout: interface $ui (expected 200), zot without login $zot (expected 401)" >&2; exit 1; }
+echo "Shipli is running with $image"

@@ -141,7 +141,7 @@ spec:
             - { name: SHIPLI_BLOCKED_DOMAINS, value: "${SHIPLI_BLOCKED_DOMAINS}" }
             - { name: SHIPLI_REGISTRY_PUSH, value: "zot.zot.svc.cluster.local:5000" }
             # beide Instanzen einzeln: nach dem Build holt sich jede das Image (src/deploy.ts replicateImage)
-            - { name: SHIPLI_REGISTRY_INSTANCES, value: "zot-0.zot.svc.cluster.local:5000 zot-1.zot.svc.cluster.local:5000" }
+            - { name: SHIPLI_REGISTRY_INSTANCES, value: "${SHIPLI_ZOT_INSTANCES}" }
             - { name: SHIPLI_REGISTRY_PULL, value: "localhost:30500" }
             - { name: SHIPLI_PUBLIC_IP, value: "${SHIPLI_PUBLIC_IP}" }
             # zum Ausprobieren letsencrypt-staging (Rate-Limits: 5 Fehlversuche pro Stunde und Host)

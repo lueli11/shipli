@@ -24,4 +24,4 @@ for ns in shipli-system shipli-builds; do k get ns "$ns" >/dev/null 2>&1 || k cr
   # Shipli liest damit die Imagegrösse für „Nutzung“
   sec zot-read shipli-system "auth=puller:$(secret zot-puller)"
 } | k apply -f - >/dev/null
-echo "Secrets in shipli-system aktuell"
+echo "Secrets in shipli-system are up to date"

@@ -11,9 +11,9 @@ spec:
   targetNamespace: cnpg-system
   createNamespace: true
   valuesContent: |-
-    # zwei, auf verschiedenen Nodes: ohne Operator schaltet niemand um. Mit einem lag er beim Ausfalltest am 01.12.2026
+    # zwei (mit einer VM einer), auf verschiedenen Nodes: ohne Operator schaltet niemand um. Mit einem lag er beim Ausfalltest am 01.12.2026
     # auf demselben Node wie der Primary, die DB war dadurch 2 min weg statt Sekunden
-    replicaCount: 2
+    replicaCount: ${SHIPLI_COPIES}
     affinity:
       podAntiAffinity:
         requiredDuringSchedulingIgnoredDuringExecution:

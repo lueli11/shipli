@@ -86,6 +86,7 @@ spec:
               - { key: htpasswd, path: htpasswd }
               - { key: sync-auth.json, path: sync-auth.json }
 ---
+# HA: nur ab zwei Nodes (infra/manifests-sync.sh)
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -96,6 +97,7 @@ spec:
   accessModes: [ReadWriteOnce]
   resources: { requests: { storage: 20Gi } }
 ---
+# HA: nur ab zwei Nodes (infra/manifests-sync.sh)
 apiVersion: v1
 kind: Service
 metadata:
@@ -105,6 +107,7 @@ spec:
   selector: { app: zot, zot/instanz: "1" }
   ports: [{ port: 5000 }]
 ---
+# HA: nur ab zwei Nodes (infra/manifests-sync.sh)
 apiVersion: apps/v1
 kind: Deployment
 metadata:

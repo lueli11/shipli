@@ -403,7 +403,6 @@ export const EN: Record<string, string> = {
 
   // Meldungen: Projekte und Deploy
   'Projekt nicht gefunden': 'Project not found',
-  'Höchstens {0} Projekte pro Konto': 'At most {0} projects per account',
   'Du hast schon {0} von {1} Projekten. Lösche eines oder frag den Admin nach mehr.': 'You already have {0} of {1} projects. Delete one or ask the admin for more.',
   'Projekt "{0}" gibt es schon': 'Project "{0}" already exists',
   'Projekt "{0}": darf nicht auf -db-rw, -db-ro oder -db-r enden': 'Project "{0}": must not end in -db-rw, -db-ro or -db-r',

@@ -39,15 +39,10 @@ export async function getProject(userId: number, projectId: number): Promise<Pro
   return p;
 }
 
-const MAX_PROJECTS = 3;
-
 export async function createProject(user: User, name: string, repo: string, replicas = 1): Promise<number> {
   repo = repo.trim().replace(/\.git$|\/$/, '');
   name = toName(name);
   validate({ user: user.name, project: name, repo, replicas });
-  // die ResourceQuota im Namespace ist auf drei Apps ausgelegt
-  const [{ n }] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM projects WHERE user_id = ${user.id}`;
-  if (n >= MAX_PROJECTS && !user.is_admin) throw new Error(`Höchstens ${MAX_PROJECTS} Projekte pro Konto`);
   try {
     return await sql.begin(async (tx) => {
       // FOR UPDATE: zwei gleichzeitige Anfragen können die Grenze nicht gemeinsam überschreiten

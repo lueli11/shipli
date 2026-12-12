@@ -127,6 +127,13 @@ test('Projektgrenze gilt', db, async () => {
   await assert.rejects(createProject(u, 'zwei', 'https://github.com/a/b'), /1 von 1 Projekten/);
 });
 
+test('Höhere Projektgrenze gilt auch ohne Admin (MCP-Token)', db, async () => {
+  const u = await newUser('q');
+  await sql`UPDATE users SET max_projects = 5 WHERE id = ${u.id}`;
+  for (const n of ['eins', 'zwei', 'drei', 'vier', 'fuenf']) await createProject(u, n, 'https://github.com/a/b');
+  await assert.rejects(createProject(u, 'sechs', 'https://github.com/a/b'), /5 von 5 Projekten/);
+});
+
 test('User sieht nur die eigenen Messwerte', db, async () => {
   const [a, b] = [await newUser('a'), await newUser('b')];
   const at = new Date();

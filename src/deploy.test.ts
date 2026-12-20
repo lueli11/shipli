@@ -86,6 +86,20 @@ test('Build hat Limits und den zot-Zugang nur im build-Container', () => {
   assert.ok(pod.containers[0].volumeMounts.some((m: { mountPath: string }) => m.mountPath === '/etc/subuid'));
 });
 
+test('Build: Platte auch ausserhalb der Volumes begrenzt, sonst schreibt ein Build die Node voll', () => {
+  const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
+  const gi = (v?: string) => Number(v?.match(/^(\d+)Gi$/)?.[1]);
+  const [prepare, build] = [pod.initContainers[0].resources, pod.containers[0].resources];
+  for (const r of [prepare, build]) {
+    assert.ok(gi(r.limits['ephemeral-storage']) > 0);
+    // ohne eigene Anforderung gälte das Limit als Anforderung, und Builds fänden auf kleinen Nodes keinen Platz
+    assert.ok(gi(r.requests['ephemeral-storage']) <= 1);
+  }
+  // das Limit des Pods zählt die Volumes mit: ein Build, der sie ausnutzt, darf nicht daran scheitern
+  const volumes = pod.volumes.reduce((n: number, v: { emptyDir?: { sizeLimit: string } }) => n + (v.emptyDir ? gi(v.emptyDir.sizeLimit) : 0), 0);
+  assert.ok(gi(build.limits['ephemeral-storage']) >= volumes + 2);
+});
+
 test('Ordner: PVC, Mount und Recreate, ohne Ordner nichts davon', () => {
   const kinds = (o: unknown[]) => (o as { kind: string }[]).map((x) => x.kind);
   const deployment = (o: unknown[]) => (o as { kind: string; spec: any }[]).find((x) => x.kind === 'Deployment')!.spec;

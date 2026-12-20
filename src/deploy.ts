@@ -192,7 +192,7 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             name: 'prepare',
             image: 'alpine:3.22',
             command: ['sh', '-euc', PREPARE],
-            resources: { requests: { cpu: '100m', memory: '128Mi' }, limits: { cpu: '1', memory: '512Mi' } },
+            resources: { requests: { cpu: '100m', memory: '128Mi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '1', memory: '512Mi', 'ephemeral-storage': '2Gi' } },
             envFrom,
             // Werte nur als Env, nie ins Skript eingesetzt: keine Shell-Injection über Repo-URL oder Variablen
             env: [
@@ -229,7 +229,9 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               '--export-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},mode=max,registry.insecure=true,ignore-error=true`,
               '--import-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},registry.insecure=true`,
             ],
-            resources: { requests: { cpu: '500m', memory: '1Gi' }, limits: { cpu: '2', memory: '3Gi' } },
+            // Platte: beide Volumes (12Gi) zählen mit, dazu 2Gi für den Container selbst; ohne Limit schriebe ein Build
+            // neben den Volumes die Node voll, samt den Daten der anderen
+            resources: { requests: { cpu: '500m', memory: '1Gi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '2', memory: '3Gi', 'ephemeral-storage': '14Gi' } },
             // der Git-Token bleibt draussen: ohne Prozess-Sandbox könnten Build-Schritte die Umgebung von buildkitd lesen
             envFrom,
             env: [{ name: 'BUILDKITD_FLAGS', value: '--oci-worker-no-process-sandbox' }, { name: 'SHIPLI_BUILD_ARGS', value: docker ? keys.join(' ') : '' }],

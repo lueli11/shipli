@@ -201,6 +201,14 @@ test('Erfundene Einladungen kosten keine Rechenzeit', db, async () => {
   assert.ok(invite < hash / 2, `Einladung ${invite.toFixed(1)} ms, Hash ${hash.toFixed(1)} ms`);
 });
 
+test('Überlange E-Mail wird sofort abgelehnt', db, async () => {
+  const long = 'a@' + '.'.repeat(60_000) + '@';
+  const start = performance.now();
+  await assert.rejects(createInvite(long, `t${suffix}-lang`), /ungültig/);
+  assert.equal(await login(`${randomBytes(4000).toString('hex')}@example.com`, 'falsches-passwort'), undefined);
+  assert.ok(performance.now() - start < 500, `${Math.round(performance.now() - start)} ms`);
+});
+
 test('Registrierung: gleichzeitige Versuche kommen nicht an der Drossel vorbei', db, async () => {
   await sql`DELETE FROM login_failures WHERE key = 'reg:192.0.2.9'`;
   const before = await getRegistration();

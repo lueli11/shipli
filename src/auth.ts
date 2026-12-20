@@ -8,6 +8,7 @@ const scrypt = promisify(scryptCb) as (password: string, salt: Buffer, keylen: n
 const sha256 = (token: string) => createHash('sha256').update(token).digest('hex');
 const newToken = () => randomBytes(32).toString('base64url');
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_EMAIL = 254; // längere gibt es nicht (RFC 5321), und EMAIL braucht auf langem Text quadratisch lang
 const MIN_PASSWORD = 10;
 
 export type User = { id: number; email: string; name: string; is_admin?: boolean };
@@ -90,6 +91,7 @@ export function clientIp(h: { get(name: string): string | null }, trusted = proc
 /** ip: echte Client-IP, siehe clientIp. */
 export async function login(email: string, password: string, ip?: string, now = Date.now()): Promise<string | undefined> {
   email = email.trim().toLowerCase();
+  if (email.length > MAX_EMAIL) return undefined;
   const undo = await countAttempt([[email, MAX_FAILURES], ...(ip ? [[`ip:${ip}`, MAX_IP_FAILURES] as [string, number]] : [])], now);
   if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const token = await checkLogin(email, password);
@@ -129,7 +131,7 @@ export async function changePassword(user: User, current: string, next: string, 
 /** Gibt die E-Mail normalisiert zurück. */
 async function checkNewUser(email: string, name: string): Promise<string> {
   email = email.trim().toLowerCase();
-  if (!EMAIL.test(email)) throw new Error(`E-Mail "${email}" ist ungültig`);
+  if (email.length > MAX_EMAIL || !EMAIL.test(email)) throw new Error(`E-Mail "${email.slice(0, MAX_EMAIL)}" ist ungültig`);
   validateName('User', name);
   // Repos eines Users heissen in zot "<user>/…", und shipli/** ist Shipli selbst vorbehalten
   if (name === 'shipli') throw new Error('Der Name "shipli" ist reserviert');

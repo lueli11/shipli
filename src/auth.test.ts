@@ -163,6 +163,15 @@ test('Login-Sperre pro IP: viele E-Mails von derselben IP', db, async () => {
   assert.equal(await login(`t${suffix}-spray-neu@example.com`, 'egal-egal', '198.51.100.7'), undefined);
 });
 
+// ein einzelner Anschluss bekommt bei IPv6 ein ganzes /64, also beliebig viele Adressen
+test('Login-Sperre pro IP: IPv6 zählt pro /64', db, async () => {
+  const net = `2001:db8:${randomBytes(2).toString('hex')}:0`;
+  for (let i = 0; i < 30; i++) await login(`t${suffix}-v6-${i}@example.com`, 'falsch-falsch', `${net}:${i}::1`);
+  await assert.rejects(login(`t${suffix}-v6-x@example.com`, 'falsch-falsch', `${net.slice(0, -2)}::99`), /Zu viele/);
+  assert.equal(await login(`t${suffix}-v6-x@example.com`, 'falsch-falsch', `${net.slice(0, -1)}1::1`), undefined);
+  await sql`DELETE FROM login_failures WHERE key LIKE 'ip:2001:db8:%'`;
+});
+
 // zählte die Sperre erst nach der Prüfung, kämen gleichzeitige Anfragen alle an ihr vorbei
 test('Login-Sperre hält auch gleichzeitige Versuche auf, ein richtiger Login zählt nicht', db, async () => {
   const name = `t${suffix}-parallel`;

@@ -88,11 +88,19 @@ export function clientIp(h: { get(name: string): string | null }, trusted = proc
   return proxies.check(real, family(real)) ? cf : real;
 }
 
+/** Wofür die Drossel zählt: bei IPv6 das /64, ein einzelner Anschluss hat darin beliebig viele Adressen. */
+function throttled(ip: string): string {
+  if (isIP(ip) !== 6 || ip.includes('.')) return ip; // mit Punkten: eingepackte IPv4
+  const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));
+  const groups = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
+}
+
 /** ip: echte Client-IP, siehe clientIp. */
 export async function login(email: string, password: string, ip?: string, now = Date.now()): Promise<string | undefined> {
   email = email.trim().toLowerCase();
   if (email.length > MAX_EMAIL) return undefined;
-  const undo = await countAttempt([[email, MAX_FAILURES], ...(ip ? [[`ip:${ip}`, MAX_IP_FAILURES] as [string, number]] : [])], now);
+  const undo = await countAttempt([[email, MAX_FAILURES], ...(ip ? [[`ip:${throttled(ip)}`, MAX_IP_FAILURES] as [string, number]] : [])], now);
   if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const token = await checkLogin(email, password);
   if (token) await undo();
@@ -218,7 +226,7 @@ export async function register(
 ): Promise<{ session: string } | { invite: string; email: string }> {
   const mode = await getRegistration();
   if (mode === 'invite') throw new Error('Shipli läuft nur auf Einladung');
-  if (ip && !(await countAttempt([[`reg:${ip}`, MAX_REGISTRATIONS]], now))) {
+  if (ip && !(await countAttempt([[`reg:${throttled(ip)}`, MAX_REGISTRATIONS]], now))) {
     throw new Error('Zu viele Registrierungen von dieser Adresse, warte 15 Minuten');
   }
   const name = input.name.trim().toLowerCase();
@@ -273,7 +281,7 @@ export async function revokeApiToken(userId: number, tokenId: number): Promise<v
  */
 export async function userByApiToken(header: string | null, ip?: string, now = Date.now()): Promise<TokenUser | undefined> {
   // eigener Schlüssel, damit ein kaputter Agent nicht das Login-Formular derselben IP sperrt
-  const key = ip && `mcp:${ip}`;
+  const key = ip && `mcp:${throttled(ip)}`;
   if (key && (await blocked(key, MAX_IP_FAILURES, now))) throw new Error('Zu viele falsche Tokens von dieser Adresse, warte 15 Minuten');
   if (!header) return undefined;
   const token = header.match(/^Bearer\s+(\S+)$/i)?.[1] ?? '';

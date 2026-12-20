@@ -24,7 +24,12 @@ const config = {
   domain: process.env.SHIPLI_DOMAIN ?? '127.0.0.1.sslip.io',
   buildNamespace: 'shipli-builds',
   railpackVersion: 'v0.43.0',
-  buildkitImage: 'moby/buildkit:v0.35.0-rootless',
+  // alles, was Builds von aussen holen, per Prüfsumme: ein Tag kann jemand nachträglich austauschen. Beim Aktualisieren
+  // Version und Prüfsumme zusammen ändern (die vom Index: docker buildx imagetools inspect <image>)
+  railpackSha256: '248a8f60f36854aabed6124113631078a802de3461660855fc4de9c26065c1fb',
+  railpackFrontend: 'ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc',
+  buildkitImage: 'moby/buildkit:v0.35.0-rootless@sha256:5987568f92dafbfb679879de59c1cd8d26597f5f6635c314e166164e2615870c',
+  alpineImage: 'alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f',
 };
 
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/; // kein "--", damit "<projekt>--<user>" eindeutig bleibt
@@ -124,8 +129,9 @@ export const labels = (user: string, project?: string) => ({
   ...(project && { 'shipli/project': project }),
 });
 
-const PREPARE = `
-apk add --no-cache git curl >/dev/null
+// Nur hier gibt es den Git-Token, und hier läuft nichts aus dem Repo
+const CLONE = `
+apk add --no-cache git >/dev/null
 git init -q /work/src && cd /work/src
 if [ -n "\${SHIPLI_GIT_TOKEN:-}" ]; then
   git config http.extraHeader "Authorization: Basic $(printf 'x-access-token:%s' "$SHIPLI_GIT_TOKEN" | base64 | tr -d '\\n')"
@@ -133,16 +139,21 @@ fi
 git fetch -q --depth 1 "$REPO" "$SHA" && git checkout -q FETCH_HEAD
 # .git enthält Zeitstempel (und den Token) und würde sonst bei jedem Build den Cache für "copy /app" brechen
 rm -rf .git
-if [ -z "$SHIPLI_DOCKERFILE" ]; then
+if [ -n "$SHIPLI_DOCKERFILE" ] && [ ! -f "$SHIPLI_DOCKERFILE" ]; then
+  echo "✖ $SHIPLI_DOCKERFILE gibt es im Repo nicht"; exit 1
+fi
+`;
+
+const PREPARE = `
+apk add --no-cache curl >/dev/null
 # shortcut: nur x86_64, für arm64-Nodes die Architektur aus uname ableiten
-curl -fsSL "https://github.com/railwayapp/railpack/releases/download/$RAILPACK_VERSION/railpack-$RAILPACK_VERSION-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /usr/local/bin railpack
+curl -fsSL -o /tmp/railpack.tar.gz "https://github.com/railwayapp/railpack/releases/download/$RAILPACK_VERSION/railpack-$RAILPACK_VERSION-x86_64-unknown-linux-musl.tar.gz"
+echo "$RAILPACK_SHA256  /tmp/railpack.tar.gz" | sha256sum -c -s
+tar -xzf /tmp/railpack.tar.gz -C /usr/local/bin railpack
 mkdir -p /work/plan
 set --
 for k in $SHIPLI_ENV_KEYS; do set -- "$@" --env "$k=$(printenv "$k")"; done
 railpack prepare /work/src --plan-out /work/plan/railpack-plan.json "$@"
-elif [ ! -f "/work/src/$SHIPLI_DOCKERFILE" ]; then
-  echo "✖ $SHIPLI_DOCKERFILE gibt es im Repo nicht"; exit 1
-fi
 `;
 
 export function buildJob(input: DeployInput, sha: string, secrets: { env: string; git?: string }, registries = [config.registryPush]) {
@@ -159,11 +170,12 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
     ]
     : [
       '--frontend=gateway.v0',
-      '--opt', `source=ghcr.io/railwayapp/railpack-frontend:${config.railpackVersion}`,
+      '--opt', `source=${config.railpackFrontend}`,
       '--local', 'context=/work/src',
       '--local', 'dockerfile=/work/plan',
     ];
   const envFrom = [{ secretRef: { name: secrets.env } }];
+  const prepareResources = { requests: { cpu: '100m', memory: '128Mi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '1', memory: '512Mi', 'ephemeral-storage': '2Gi' } };
   return {
     apiVersion: 'batch/v1',
     kind: 'Job',
@@ -188,23 +200,35 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             // es lesen, kommt damit aber nicht an Images und Build-Cache anderer User
             { name: 'zot', secret: { secretName: `zot-push-${user}`, items: [{ key: '.dockerconfigjson', path: 'config.json' }] } },
           ],
-          initContainers: [{
-            name: 'prepare',
-            image: 'alpine:3.22',
-            command: ['sh', '-euc', PREPARE],
-            resources: { requests: { cpu: '100m', memory: '128Mi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '1', memory: '512Mi', 'ephemeral-storage': '2Gi' } },
-            envFrom,
-            // Werte nur als Env, nie ins Skript eingesetzt: keine Shell-Injection über Repo-URL oder Variablen
-            env: [
-              { name: 'REPO', value: repo },
-              { name: 'SHA', value: sha },
-              { name: 'RAILPACK_VERSION', value: config.railpackVersion },
-              { name: 'SHIPLI_ENV_KEYS', value: keys.join(' ') },
-              { name: 'SHIPLI_DOCKERFILE', value: docker?.file ?? '' },
-              ...(secrets.git ? [{ name: 'SHIPLI_GIT_TOKEN', valueFrom: { secretKeyRef: { name: secrets.git, key: 'token' } } }] : []),
-            ],
-            volumeMounts: [{ name: 'work', mountPath: '/work' }],
-          }],
+          // Werte nur als Env, nie ins Skript eingesetzt: keine Shell-Injection über Repo-URL oder Variablen
+          initContainers: [
+            {
+              name: 'clone',
+              image: config.alpineImage,
+              command: ['sh', '-euc', CLONE],
+              resources: prepareResources,
+              env: [
+                { name: 'REPO', value: repo },
+                { name: 'SHA', value: sha },
+                { name: 'SHIPLI_DOCKERFILE', value: docker?.file ?? '' },
+                ...(secrets.git ? [{ name: 'SHIPLI_GIT_TOKEN', valueFrom: { secretKeyRef: { name: secrets.git, key: 'token' } } }] : []),
+              ],
+              volumeMounts: [{ name: 'work', mountPath: '/work' }],
+            },
+            ...(docker ? [] : [{
+              name: 'prepare',
+              image: config.alpineImage,
+              command: ['sh', '-euc', PREPARE],
+              resources: prepareResources,
+              envFrom,
+              env: [
+                { name: 'RAILPACK_VERSION', value: config.railpackVersion },
+                { name: 'RAILPACK_SHA256', value: config.railpackSha256 },
+                { name: 'SHIPLI_ENV_KEYS', value: keys.join(' ') },
+              ],
+              volumeMounts: [{ name: 'work', mountPath: '/work' }],
+            }]),
+          ],
           containers: [{
             name: 'build',
             image: config.buildkitImage,
@@ -518,8 +542,9 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   const podName = await waitFor('Build-Pod', 60_000, async () =>
     (await core.listNamespacedPod({ namespace: ns, labelSelector: `job-name=${jobName}` })).items[0]?.metadata?.name);
 
-  for (const container of ['prepare', 'build']) {
-    out.write(container === 'prepare' ? `${STEP}Code holen und Build planen\n` : `\n${STEP}Image bauen\n`);
+  const steps: Record<string, string> = { clone: `${STEP}Code holen\n`, prepare: `${STEP}Build planen\n`, build: `\n${STEP}Image bauen\n` };
+  for (const container of ['clone', ...(input.build?.type === 'dockerfile' ? [] : ['prepare']), 'build']) {
+    out.write(steps[container]);
     const state = await waitFor(`Container ${container}`, 300_000, async () => {
       const s = containerState(await core.readNamespacedPod({ name: podName, namespace: ns }), container);
       return s?.running || s?.terminated ? s : undefined;
@@ -529,7 +554,7 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     const done = new Promise((r) => stream.on('end', r));
     await new Log(kc).log(ns, podName, container, stream, { follow: true });
     await done;
-    if (container === 'prepare' && state.terminated && state.terminated.exitCode !== 0) break;
+    if (container !== 'build' && state.terminated && state.terminated.exitCode !== 0) break;
   }
 
   const status = await waitFor('Build-Ende', 900_000, async () => {

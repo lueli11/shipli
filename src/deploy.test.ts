@@ -48,13 +48,27 @@ test('NetworkPolicy sperrt private Netze', () => {
   for (const net of ['10.0.0.0/8', '192.168.0.0/16']) assert.ok(except.includes(net));
 });
 
-test('Git-Token nur im prepare-Container, Variablen als Build-Secrets', () => {
-  const job = buildJob({ ...ok, env: { B: '2', A: '1' }, gitToken: 'x' }, 'f'.repeat(40), { env: 'e', git: 'g' });
-  const pod = job.spec.template.spec;
-  assert.ok(JSON.stringify(pod.initContainers[0].env).includes('SHIPLI_GIT_TOKEN'));
-  assert.ok(!JSON.stringify(pod.containers[0]).includes('SHIPLI_GIT_TOKEN'));
+test('Git-Token nur im clone-Container, dort weder Variablen noch Code aus dem Repo', () => {
+  const pod = buildJob({ ...ok, env: { B: '2', A: '1' }, gitToken: 'x' }, 'f'.repeat(40), { env: 'e', git: 'g' }).spec.template.spec;
+  const [clone, prepare] = pod.initContainers;
+  assert.deepEqual([clone.name, prepare.name], ['clone', 'prepare']);
+  assert.ok(JSON.stringify(clone.env).includes('SHIPLI_GIT_TOKEN'));
+  assert.ok(!('envFrom' in clone) && !clone.command[2].includes('railpack'));
+  // Railpack liest das Repo, BuildKit führt es aus: beide sehen nur die Variablen des Projekts
+  for (const c of [prepare, pod.containers[0]]) {
+    assert.ok(!JSON.stringify(c).includes('SHIPLI_GIT_TOKEN') && !JSON.stringify(c).includes('"g"'), c.name);
+    assert.deepEqual(c.envFrom, [{ secretRef: { name: 'e' } }]);
+  }
   const args = pod.containers[0].args.join(' ');
   assert.ok(args.includes('id=A,env=A') && args.includes('id=B,env=B') && args.includes('secrets-hash='));
+});
+
+test('Build: alles von aussen per Prüfsumme, ein Tag könnte jemand austauschen', () => {
+  const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
+  for (const c of [...pod.initContainers, ...pod.containers]) assert.match(c.image, /@sha256:[0-9a-f]{64}$/, c.name);
+  assert.match(pod.containers[0].args.find((a: string) => a.startsWith('source='))!, /@sha256:[0-9a-f]{64}$/);
+  const prepare = pod.initContainers.find((c) => c.name === 'prepare')!;
+  assert.ok(prepare.command[2].indexOf('sha256sum -c') < prepare.command[2].indexOf('tar -x'));
 });
 
 test('Namespace mit PSA restricted, App im eigenen User-Namespace und per Digest', () => {
@@ -89,8 +103,8 @@ test('Build hat Limits und den zot-Zugang nur im build-Container', () => {
 test('Build: Platte auch ausserhalb der Volumes begrenzt, sonst schreibt ein Build die Node voll', () => {
   const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
   const gi = (v?: string) => Number(v?.match(/^(\d+)Gi$/)?.[1]);
-  const [prepare, build] = [pod.initContainers[0].resources, pod.containers[0].resources];
-  for (const r of [prepare, build]) {
+  const build = pod.containers[0].resources;
+  for (const r of [...pod.initContainers.map((c) => c.resources), build]) {
     assert.ok(gi(r.limits['ephemeral-storage']) > 0);
     // ohne eigene Anforderung gälte das Limit als Anforderung, und Builds fänden auf kleinen Nodes keinen Platz
     assert.ok(gi(r.requests['ephemeral-storage']) <= 1);
@@ -138,9 +152,9 @@ test('Dockerfile-Build: Pfad, Kontext, Stage und Variablen als Build-Argumente',
   assert.equal(pod.initContainers[0].env.find((e: { name: string }) => e.name === 'SHIPLI_DOCKERFILE')!.value, 'docker/web.Dockerfile');
   const railpack = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
   assert.equal(railpack.containers[0].env.find((e: { name: string }) => e.name === 'SHIPLI_BUILD_ARGS')!.value, '');
-  // Repo holen gilt für beide Build-Arten, nur Railpack hängt am if (Fehler bis 01.12.2026: Dockerfile-Builds ohne Code)
-  const script = pod.initContainers[0].command[2] as string;
-  assert.ok(script.indexOf('git fetch') < script.indexOf('if [ -z "$SHIPLI_DOCKERFILE" ]'));
+  // das Repo holen beide Build-Arten, Railpack plant nur ohne Dockerfile (Fehler bis 01.12.2026: Dockerfile-Builds ohne Code)
+  assert.deepEqual(pod.initContainers.map((c) => c.name), ['clone']);
+  assert.ok(pod.initContainers[0].command[2].includes('git fetch'));
 });
 
 test('Ordner ist für Images mit eigenem USER beschreibbar', () => {

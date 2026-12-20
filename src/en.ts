@@ -451,7 +451,10 @@ export const EN: Record<string, string> = {
   // Schritte im Build-Log
   'Registry-Instanz {0} nicht erreichbar, sie holt das Image später nach': 'Registry instance {0} not reachable, it will fetch the image later',
   'Commit {0} von {1}': 'Commit {0} of {1}',
+  // bis Dezember 2026, steht noch in alten Logs
   'Code holen und Build planen': 'Fetching the code and planning the build',
+  'Code holen': 'Fetching the code',
+  'Build planen': 'Planning the build',
   'Image bauen': 'Building the image',
   'Log gekürzt, {0} MB ausgelassen': 'Log shortened, {0} MB left out',
   'Image gebaut, App starten': 'Image built, starting the app',

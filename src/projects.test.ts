@@ -39,7 +39,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   if (last === 'pods') return json({ items: pathname.includes('shipli-builds') ? [{ metadata: { name: 'b1-pod' } }] : [] });
   if (last === 'b1-pod') {
     const done = { terminated: { exitCode: 0, message: JSON.stringify({ 'containerimage.digest': `sha256:${'a'.repeat(64)}` }) } };
-    return json({ metadata: { name: last }, status: { initContainerStatuses: [{ name: 'prepare', state: done }], containerStatuses: [{ name: 'build', state: done }] } });
+    return json({ metadata: { name: last }, status: { initContainerStatuses: ['clone', 'prepare'].map((name) => ({ name, state: done })), containerStatuses: [{ name: 'build', state: done }] } });
   }
   if (pathname.endsWith('/jobs/b1')) return json({ status: { succeeded: 1 } });
   if (req.method === 'GET' && pathname.includes('/deployments/')) {

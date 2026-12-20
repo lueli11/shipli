@@ -436,6 +436,7 @@ export const EN: Record<string, string> = {
   'Commit {0} von {1}': 'Commit {0} of {1}',
   'Code holen und Build planen': 'Fetching the code and planning the build',
   'Image bauen': 'Building the image',
+  'Log gekürzt, {0} MB ausgelassen': 'Log shortened, {0} MB left out',
   'Image gebaut, App starten': 'Image built, starting the app',
   'Mit dauerhaftem Ordner {0}: die alte Version stoppt zuerst': 'With persistent folder {0}: the old version stops first',
   'Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst': 'No room for a second pod, the old version stops first',

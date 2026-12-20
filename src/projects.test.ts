@@ -1,0 +1,116 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { acceptInvite, createInvite, userBySession } from './auth.ts';
+import { createProject, getDeployment, startDeploy } from './projects.ts';
+import { sql } from './db.ts';
+
+// Deploy von Anfang bis Ende gegen eine nachgebaute Kubernetes-API auf localhost, ohne Cluster und ohne GitHub
+const db = { skip: !process.env.DATABASE_URL && 'DATABASE_URL fehlt' };
+const suffix = randomBytes(3).toString('hex');
+const sha = 'f'.repeat(40);
+
+const kinds: Record<string, string> = {
+  Namespace: 'namespaces', ResourceQuota: 'resourcequotas', LimitRange: 'limitranges', Secret: 'secrets', Service: 'services',
+  PersistentVolumeClaim: 'persistentvolumeclaims', NetworkPolicy: 'networkpolicies', Deployment: 'deployments',
+  IngressRoute: 'ingressroutes', Cluster: 'clusters',
+};
+let buildLog: (res: ServerResponse) => void | Promise<void> = (res) => void res.end('gebaut\n');
+const calls: string[] = [];
+
+async function cluster(req: IncomingMessage, res: ServerResponse) {
+  const { pathname } = new URL(req.url!, 'http://x');
+  calls.push(`${req.method} ${pathname}`);
+  let body = '';
+  for await (const chunk of req) body += chunk;
+  const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+  const last = pathname.split('/').at(-1)!;
+  if (pathname.startsWith('/v2/')) return json({ layers: [{ size: 1000 }] }); // zot
+  if (/^\/apis?\/([^/]+\/)?v1(alpha1)?$/.test(pathname)) {
+    return json({ resources: Object.entries(kinds).map(([kind, name]) => ({ kind, name, namespaced: kind !== 'Namespace' })) });
+  }
+  if (pathname.endsWith('/log')) return req.url!.includes('container=build') ? buildLog(res) : void res.end('geholt\n');
+  if (req.method === 'POST') return json({ ...JSON.parse(body), metadata: { name: 'b1', uid: 'u1' } });
+  if (last === 'pods') return json({ items: pathname.includes('shipli-builds') ? [{ metadata: { name: 'b1-pod' } }] : [] });
+  if (last === 'b1-pod') {
+    const done = { terminated: { exitCode: 0, message: JSON.stringify({ 'containerimage.digest': `sha256:${'a'.repeat(64)}` }) } };
+    return json({ metadata: { name: last }, status: { initContainerStatuses: [{ name: 'prepare', state: done }], containerStatuses: [{ name: 'build', state: done }] } });
+  }
+  if (pathname.endsWith('/jobs/b1')) return json({ status: { succeeded: 1 } });
+  if (req.method === 'GET' && pathname.includes('/deployments/')) {
+    return json({ metadata: { generation: 1 }, status: { observedGeneration: 1, updatedReplicas: 1, availableReplicas: 1 } });
+  }
+  if (req.method === 'GET' || req.method === 'DELETE') return json({ kind: 'Status', code: 404 }, 404);
+  return json(JSON.parse(body));
+}
+const server = createServer((req, res) => void cluster(req, res));
+await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+const dir = mkdtempSync(join(tmpdir(), 'shipli-test-'));
+process.env.KUBECONFIG = join(dir, 'config');
+process.env.SHIPLI_REGISTRY_API = url;
+delete process.env.SHIPLI_REGISTRY_INSTANCES;
+writeFileSync(process.env.KUBECONFIG, JSON.stringify({
+  apiVersion: 'v1', kind: 'Config', 'current-context': 'test', users: [{ name: 'test', user: {} }],
+  clusters: [{ name: 'test', cluster: { server: url, 'insecure-skip-tls-verify': true } }], contexts: [{ name: 'test', context: { cluster: 'test', user: 'test' } }],
+}));
+
+after(async () => {
+  await sql`DELETE FROM users WHERE name LIKE ${'p' + suffix + '%'}`;
+  await sql`DELETE FROM invites WHERE name LIKE ${'p' + suffix + '%'}`;
+  await sql.end();
+  server.closeAllConnections();
+  server.close();
+  rmSync(dir, { recursive: true });
+});
+
+async function newUser(tag: string) {
+  const name = `p${suffix}-${tag}`;
+  return (await userBySession(await acceptInvite(await createInvite(`${name}@example.com`, name), 'langes-passwort')))!;
+}
+
+test('Deploy läuft durch, das ganze Log bleibt', db, async () => {
+  const u = await newUser('normal');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const d = await startDeploy(u, id, sha);
+  await d.run();
+  const done = (await getDeployment(u.id, d.id))!;
+  assert.equal(done.status, 'done', done.log);
+  assert.match(done.log, /geholt[\s\S]*gebaut[\s\S]*Läuft nach/);
+});
+
+// das Log schreibt der Code im Repo: ohne Grenze füllte ein Build den Speicher und die Datenbank von Shipli
+test('Build-Log: Anfang und Ende bleiben, ein endloses Log füllt die Datenbank nicht', db, async () => {
+  const u = await newUser('log');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  buildLog = async (res) => {
+    res.write('erste Zeile\n');
+    const line = Buffer.from(`${'x'.repeat(1023)}\n`.repeat(1024));
+    for (let mb = 0; mb < 30; mb++) if (!res.write(line)) await new Promise((r) => res.once('drain', r));
+    // ein Nullzeichen lehnt Postgres ab, der Deploy bliebe ohne Log und ohne Ende stehen
+    res.end('Nullzeichen \0 hier\nletzte Zeile mit der Ursache\n');
+  };
+  const d = await startDeploy(u, id, sha);
+  await d.run();
+  const done = (await getDeployment(u.id, d.id))!;
+  assert.equal(done.status, 'done');
+  assert.ok(done.log.length < 2 * 2 ** 20, `${done.log.length} Zeichen gespeichert`);
+  assert.match(done.log, /^[\s\S]*erste Zeile\n/);
+  assert.match(done.log, /\n▸ Log gekürzt, 29 MB ausgelassen\n/);
+  assert.match(done.log, /letzte Zeile mit der Ursache\n[\s\S]*Läuft nach/);
+});
+
+test('Logs alter Deploys werden geleert, die 20 neuesten bleiben', db, async () => {
+  const u = await newUser('alt');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  buildLog = (res) => void res.end('gebaut\n');
+  await sql`INSERT INTO deployments (project_id, status, log) SELECT ${id}, 'done', 'altes Log' FROM generate_series(1, 22)`;
+  await (await startDeploy(u, id, sha)).run();
+  const logs = await sql<{ log: string }[]>`SELECT log FROM deployments WHERE project_id = ${id} ORDER BY id DESC`;
+  assert.deepEqual(logs.map((l) => l.log.length > 0), logs.map((_, i) => i < 20));
+});

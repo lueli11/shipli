@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { Transform } from 'node:stream';
 import {
   BatchV1Api,
   CoreV1Api,
@@ -456,6 +456,36 @@ const containerState = (pod: V1Pod, name: string) =>
 export const apply = (objects: KubernetesObjectApi, obj: KubernetesObject) =>
   objects.patch(obj, undefined, undefined, 'shipli', true, PatchStrategy.ServerSideApply);
 
+const LOG_HEAD = 2 ** 20;
+const LOG_TAIL = 2 ** 18;
+
+/**
+ * Log eines Build-Containers: der Anfang (1 MiB) sofort, vom Rest nur das Ende (256 KiB), dort steht die Ursache eines
+ * Fehlers. Das Log schreibt der Code im Repo, ohne Grenze füllte er den Speicher und die Datenbank von Shipli.
+ */
+function clipLog(): Transform {
+  let room = LOG_HEAD;
+  let dropped = 0;
+  let tail = Buffer.alloc(0);
+  return new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      const head = chunk.subarray(0, room);
+      room -= head.length;
+      if (head.length < chunk.length) tail = Buffer.concat([tail, chunk.subarray(head.length)]);
+      // erst ab dem Doppelten kürzen, sonst kopiert jedes Stück das ganze Ende
+      if (tail.length > 2 * LOG_TAIL) {
+        dropped += tail.length - LOG_TAIL;
+        tail = tail.subarray(-LOG_TAIL);
+      }
+      cb(null, head);
+    },
+    flush(cb) {
+      if (dropped) this.push(`\n${STEP}Log gekürzt, ${Math.ceil(dropped / 2 ** 20)} MB ausgelassen\n`);
+      cb(null, tail);
+    },
+  });
+}
+
 /** Baut das Image und gibt seinen Digest zurück. Den Namespace shipli-builds legt deploy/shipli.yaml an. */
 async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJS.WritableStream): Promise<string> {
   const core = kc.makeApiClient(CoreV1Api);
@@ -492,7 +522,7 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
       const s = containerState(await core.readNamespacedPod({ name: podName, namespace: ns }), container);
       return s?.running || s?.terminated ? s : undefined;
     });
-    const stream = new PassThrough();
+    const stream = clipLog();
     stream.pipe(out, { end: false });
     const done = new Promise((r) => stream.on('end', r));
     await new Log(kc).log(ns, podName, container, stream, { follow: true });

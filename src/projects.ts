@@ -255,7 +255,8 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   let pending = '';
   let chain = Promise.resolve();
   const flush = () => {
-    const text = pending;
+    // Nullzeichen nimmt Postgres nicht an, der Deploy bliebe ohne Ende stehen
+    const text = pending.replaceAll('\0', '');
     pending = '';
     // nacheinander anhängen, sonst kann der Log durcheinander geraten
     if (text) chain = chain.then(async () => { await sql`UPDATE deployments SET log = log || ${text} WHERE id = ${id}`; });
@@ -288,6 +289,9 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   flush();
   await chain;
   await sql`UPDATE deployments SET status = ${result.status}, sha = ${result.sha ?? null}, url = ${result.url ?? null}, finished_at = now() WHERE id = ${id}`;
+  // ältere als die Liste zeigt (listDeployments): sonst wächst die Datenbank mit jedem Deploy weiter
+  await sql`UPDATE deployments SET log = '' WHERE log <> '' AND project_id = (SELECT project_id FROM deployments WHERE id = ${id})
+    AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY id DESC LIMIT 20) neu)`;
   // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder
   if (result.status === 'done') await sql`UPDATE projects SET stopped = false WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
   if (result.sha) {

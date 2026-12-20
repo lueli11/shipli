@@ -195,6 +195,12 @@ test('Antwortzeit beim Login verrät nicht, ob es die E-Mail gibt', db, async ()
   assert.ok(unknown > known / 2, `unbekannt ${unknown.toFixed(1)} ms, bekannt ${known.toFixed(1)} ms`);
 });
 
+test('Erfundene Einladungen kosten keine Rechenzeit', db, async () => {
+  const hash = await fastest(() => hashPassword('langes-passwort'));
+  const invite = await fastest(() => acceptInvite('erfunden', 'langes-passwort'));
+  assert.ok(invite < hash / 2, `Einladung ${invite.toFixed(1)} ms, Hash ${hash.toFixed(1)} ms`);
+});
+
 test('Registrierung: gleichzeitige Versuche kommen nicht an der Drossel vorbei', db, async () => {
   await sql`DELETE FROM login_failures WHERE key = 'reg:192.0.2.9'`;
   const before = await getRegistration();

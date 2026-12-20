@@ -167,6 +167,8 @@ export async function inviteByToken(token: string): Promise<{ email: string; nam
 
 export async function acceptInvite(token: string, password: string): Promise<string> {
   if (password.length < MIN_PASSWORD) throw new Error(`Passwort braucht mindestens ${MIN_PASSWORD} Zeichen`);
+  // vor dem Hash: der kostet rund 30 ms und 16 MB, und die Seite ist ohne Konto erreichbar
+  if (!(await inviteByToken(token))) throw new Error('Einladung ungültig oder abgelaufen');
   const passwordHash = await hashPassword(password);
   const userId = await sql.begin(async (tx) => {
     // FOR UPDATE: ein Link lässt sich auch bei zwei gleichzeitigen Klicks nur einmal einlösen

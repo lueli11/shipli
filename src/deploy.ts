@@ -79,7 +79,7 @@ export function validateEnvKey(key: string): void {
 }
 
 // Ordner über diesen Pfaden machen den Container kaputt; /app ist der Code aus dem Image
-const SYSTEM_PATHS = ['/app', '/proc', '/sys', '/dev', '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/run', '/var/run'];
+const SYSTEM_PATHS = ['/app', '/proc', '/sys', '/dev', '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/run', '/var/run', '/tmp'];
 
 export function validateVolumePath(path: string): void {
   const parts = path.split('/').slice(1);
@@ -107,7 +107,7 @@ export const hideAppUrl = () => !!process.env.SHIPLI_HIDE_APP_URL;
 const imageOf = (registry: string, user: string, project: string, sha: string) => `${registry}/${user}/${project}:${sha}`;
 const cacheOf = (registry: string, user: string, project: string) => `${registry}/${user}/${project}:buildcache`;
 const envSecretOf = (project: string) => `${project}-env`;
-const volumeOf = (project: string) => `${project}-data`;
+export const volumeOf = (project: string) => `${project}-data`;
 export const dbOf = (project: string) => `${project}-db`;
 
 /** Container-Variablen der App; die Datenbank-URL kommt aus dem Secret von CloudNativePG, Shipli kopiert sie nirgends hin. */
@@ -456,6 +456,13 @@ const containerState = (pod: V1Pod, name: string) =>
 export const apply = (objects: KubernetesObjectApi, obj: KubernetesObject) =>
   objects.patch(obj, undefined, undefined, 'shipli', true, PatchStrategy.ServerSideApply);
 
+/** Meldet Longhorn das Volume als ausgefallen (alle Kopien weg)? Ohne Longhorn (k3d) oder ohne Leserecht: nein. */
+async function volumeFaulted(objects: KubernetesObjectApi, name?: string): Promise<boolean> {
+  if (!name) return false;
+  const v = await objects.read({ apiVersion: 'longhorn.io/v1beta2', kind: 'Volume', metadata: { name, namespace: 'longhorn-system' } }).catch(() => undefined);
+  return (v as { status?: { robustness?: string } } | undefined)?.status?.robustness === 'faulted';
+}
+
 /** Baut das Image und gibt seinen Digest zurück. Den Namespace shipli-builds legt deploy/shipli.yaml an. */
 async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJS.WritableStream): Promise<string> {
   const core = kc.makeApiClient(CoreV1Api);
@@ -581,6 +588,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     if (input.volume && Date.now() - applied > 60_000) {
       const pvc = await core.readNamespacedPersistentVolumeClaim({ name: volumeOf(input.project), namespace });
       if (pvc.status?.phase !== 'Bound') throw new Error('Im Cluster ist gerade kein Platz für deinen Ordner. Frag den Admin.');
+      if (await volumeFaulted(objects, pvc.spec?.volumeName)) throw new Error('Dein Ordner ist ausgefallen, keine seiner Kopien ist lesbar. Frag den Admin, er kann ihn aus dem Backup zurückholen.');
     }
     // z. B. Quota voll oder Pod verstösst gegen PSA: sonst nur eine stumme Zeitüberschreitung. Stoppt die alte
     // Version zuerst, belegt ihr Pod die Quota noch, bis er weg ist; so lange ist ReplicaFailure kein Fehler

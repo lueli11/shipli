@@ -186,6 +186,8 @@ CREATE TABLE IF NOT EXISTS login_failures (
   at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS login_failures_key_at ON login_failures (key, at);
+-- ein Versuch zählt schon, bevor er geprüft wird (gleichzeitige Anfragen); klappt er, wird genau diese Zeile gelöscht
+ALTER TABLE login_failures ADD COLUMN IF NOT EXISTS id bigserial;
 
 -- Lebenszeichen der Replika, die den Deploy ausführt; bleibt es aus (Node weg), gilt der Deploy nach 2 min als abgebrochen
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS alive_at timestamptz NOT NULL DEFAULT now();

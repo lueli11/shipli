@@ -53,10 +53,22 @@ async function blocked(key: string, max: number, now: number): Promise<boolean> 
   return n >= max;
 }
 
-const recordFailure = (keys: string[], now: number) =>
-  sql`INSERT INTO login_failures ${sql(keys.map((key) => ({ key, at: new Date(now) })))}`;
-
-export const loginBlocked = (email: string, now = Date.now()) => blocked(email, MAX_FAILURES, now);
+/**
+ * Zählt den Versuch, bevor er geprüft wird: sonst kämen gleichzeitige Anfragen alle an der Sperre vorbei, weil noch
+ * keine von ihnen gezählt ist. undefined: gesperrt; sonst eine Funktion, die den Versuch wieder streicht.
+ */
+async function countAttempt(limits: [key: string, max: number][], now: number): Promise<(() => Promise<void>) | undefined> {
+  const rows = await sql<{ id: string }[]>`INSERT INTO login_failures ${sql(limits.map(([key]) => ({ key, at: new Date(now) })))} RETURNING id`;
+  const undo = async () => { await sql`DELETE FROM login_failures WHERE id IN ${sql(rows.map((r) => r.id))}`; };
+  for (const [key, max] of limits) {
+    // der eigene Versuch ist schon dabei; gesperrte zählen nicht, sonst verlängerte jeder die Sperre
+    if (await blocked(key, max + 1, now)) {
+      await undo();
+      return undefined;
+    }
+  }
+  return undo;
+}
 
 /**
  * Echte Client-IP: X-Real-Ip von Traefik, ausser die Verbindung kommt von einem Proxy aus SHIPLI_TRUSTED_IPS ohne
@@ -78,12 +90,10 @@ export function clientIp(h: { get(name: string): string | null }, trusted = proc
 /** ip: echte Client-IP, siehe clientIp. */
 export async function login(email: string, password: string, ip?: string, now = Date.now()): Promise<string | undefined> {
   email = email.trim().toLowerCase();
-  const keys = [email, ...(ip ? [`ip:${ip}`] : [])];
-  if ((await loginBlocked(email, now)) || (ip && (await blocked(`ip:${ip}`, MAX_IP_FAILURES, now)))) {
-    throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
-  }
+  const undo = await countAttempt([[email, MAX_FAILURES], ...(ip ? [[`ip:${ip}`, MAX_IP_FAILURES] as [string, number]] : [])], now);
+  if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const token = await checkLogin(email, password);
-  if (!token) await recordFailure(keys, now);
+  if (token) await undo();
   return token;
 }
 
@@ -95,12 +105,11 @@ async function checkLogin(email: string, password: string): Promise<string | und
 
 /** Prüft das Passwort eines eingeloggten Users; Fehlversuche zählen zur Login-Sperre. */
 export async function checkPassword(user: User, password: string): Promise<void> {
-  if (await loginBlocked(user.email)) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
+  const undo = await countAttempt([[user.email, MAX_FAILURES]], Date.now());
+  if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const [row] = await sql<{ password_hash: string }[]>`SELECT password_hash FROM users WHERE id = ${user.id}`;
-  if (!row || !(await verifyPassword(password, row.password_hash))) {
-    await recordFailure([user.email], Date.now());
-    throw new Error('Passwort ist falsch');
-  }
+  if (!row || !(await verifyPassword(password, row.password_hash))) throw new Error('Passwort ist falsch');
+  await undo();
 }
 
 export async function changePassword(user: User, current: string, next: string, keepSession: string): Promise<void> {
@@ -201,10 +210,8 @@ export async function register(
 ): Promise<{ session: string } | { invite: string; email: string }> {
   const mode = await getRegistration();
   if (mode === 'invite') throw new Error('Shipli läuft nur auf Einladung');
-  const key = ip && `reg:${ip}`;
-  if (key) {
-    if (await blocked(key, MAX_REGISTRATIONS, now)) throw new Error('Zu viele Registrierungen von dieser Adresse, warte 15 Minuten');
-    await recordFailure([key], now);
+  if (ip && !(await countAttempt([[`reg:${ip}`, MAX_REGISTRATIONS]], now))) {
+    throw new Error('Zu viele Registrierungen von dieser Adresse, warte 15 Minuten');
   }
   const name = input.name.trim().toLowerCase();
   if (mode === 'email') {
@@ -268,7 +275,7 @@ export async function userByApiToken(header: string | null, ip?: string, now = D
         WHERE token_hash = ${sha256(token)} AND revoked_at IS NULL AND expires_at > now() RETURNING id, user_id)
       SELECT u.id, u.email, u.name, t.id AS token_id FROM t JOIN users u ON u.id = t.user_id`
     : [];
-  if (!user && key) await recordFailure([key], now);
+  if (!user && key) await sql`INSERT INTO login_failures (key, at) VALUES (${key}, ${new Date(now)})`;
   return user;
 }
 

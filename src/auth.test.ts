@@ -118,9 +118,9 @@ test('Warteschlange: ältere offene Deploys kommen zuerst, fertige und tote zäh
   assert.deepEqual(await ahead(deps[2]), []);
 });
 
-test('SHIPLI_CONCURRENT_BUILDS: leer oder unsinnig heisst ohne Grenze', () => {
+test('SHIPLI_CONCURRENT_BUILDS: leer oder unsinnig heisst höchstens zwei', () => {
   const before = process.env.SHIPLI_CONCURRENT_BUILDS;
-  for (const [value, want] of [['1', 1], ['2', 2], ['', Infinity], ['0', Infinity], ['-1', Infinity], ['abc', Infinity]] as const) {
+  for (const [value, want] of [['1', 1], ['3', 3], ['', 2], ['0', 2], ['-1', 2], ['abc', 2]] as const) {
     process.env.SHIPLI_CONCURRENT_BUILDS = value;
     assert.equal(concurrentBuilds(), want, value);
   }

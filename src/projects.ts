@@ -122,10 +122,11 @@ export const failStaleDeploys = () => sql`UPDATE deployments SET status = 'faile
   log = log || ${'\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n'}
   WHERE status = 'building' AND alive_at < now() - interval '2 minutes'`;
 
-/** SHIPLI_CONCURRENT_BUILDS: so viele Deploys laufen höchstens gleichzeitig, über alle User; leer = ohne Grenze. */
+/** SHIPLI_CONCURRENT_BUILDS: so viele Deploys laufen höchstens gleichzeitig, über alle User. Ohne Grenze legte ein User
+ * mit vielen Projekten alle Nodes lahm. */
 export const concurrentBuilds = () => {
   const n = Number(process.env.SHIPLI_CONCURRENT_BUILDS);
-  return n >= 1 ? Math.floor(n) : Infinity;
+  return n >= 1 ? Math.floor(n) : 2;
 };
 
 /** Laufende und wartende Deploys, die vor diesem an der Reihe sind. Über die DB, weil jede Replika eigene Deploys ausführt. */
@@ -137,7 +138,6 @@ export async function deploysAhead(id: number): Promise<number[]> {
 /** Wartet, bis weniger als SHIPLI_CONCURRENT_BUILDS ältere Deploys offen sind. */
 async function waitForTurn(id: number, out: Writable): Promise<void> {
   const max = concurrentBuilds();
-  if (max === Infinity) return;
   for (let told = false; ; told = true) {
     // Warten kann lange dauern, ein Umschalten der Datenbank soll den Deploy nicht abbrechen
     const ahead = await deploysAhead(id).catch(() => undefined);

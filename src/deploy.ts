@@ -655,14 +655,14 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   return { url, sha };
 }
 
-/** Stoppen (0) oder wieder starten (1 oder 2 Pods); Service, Route, Ordner und Image bleiben. */
-export async function scaleApp(user: string, project: string, replicas: number): Promise<void> {
+/** Stoppen (0) oder wieder starten (1 oder 2 Pods); Service, Route, Ordner und Image bleiben. false: noch nie deployt. */
+export async function scaleApp(user: string, project: string, replicas: number): Promise<boolean> {
   const kc = new KubeConfig();
   kc.loadFromDefault();
-  await kc.makeApiClient(AppsV1Api).patchNamespacedDeployment({
+  return kc.makeApiClient(AppsV1Api).patchNamespacedDeployment({
     name: project, namespace: namespaceOf(user), body: [{ op: 'replace', path: '/spec/replicas', value: replicas }],
-  }).catch((err) => {
-    if ((err as { code?: number }).code === 404) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
+  }).then(() => true, (err) => {
+    if ((err as { code?: number }).code === 404) return false;
     throw err;
   });
 }

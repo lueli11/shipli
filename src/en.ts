@@ -192,6 +192,19 @@ export const EN: Record<string, string> = {
   'Link 7 Tage gültig und nur einmal einlösbar. Schick ihn der Person selbst, Shipli verschickt keine Mails.': 'The link is valid for 7 days and works once. Send it to the person yourself, Shipli does not email it.',
   '{0} schon jetzt über der neuen Grenze. Laufende Apps bleiben, der nächste Deploy scheitert.': '{0} already above the new limit. Running apps stay up, the next deploy will fail.',
   'Ordner und Datenbanken': 'Folders and databases',
+  'gesperrt seit {0}': 'suspended since {0}',
+  'Konto sperren oder löschen': 'Suspend or delete account',
+  'Sperren': 'Suspend',
+  'Entsperren': 'Unsuspend',
+  'Kein Login, keine Tokens und keine Deploys mehr, alle Apps stoppen. Daten und Einstellungen bleiben.':
+    'No more login, tokens or deploys, and all apps stop. Data and settings stay.',
+  'Login und Tokens gehen wieder, und die Apps, die vorher liefen, starten.': 'Login and tokens work again, and the apps that were running start.',
+  'Löscht alle Projekte mit Apps, Domains, Variablen, Ordnern und Datenbanken, dazu das Konto. Lässt sich nicht rückgängig machen.':
+    'Deletes all projects with their apps, domains, variables, folders and databases, and the account itself. This cannot be undone.',
+  'Dein eigenes Passwort': 'Your own password',
+  'Konto gelöscht.': 'Account deleted.',
+  'Konto gesperrt, alle Apps sind gestoppt.': 'Account suspended, all apps are stopped.',
+  'Konto entsperrt, die Apps starten wieder.': 'Account unsuspended, the apps are starting again.',
 
   // GitHub
   'Weiter zu GitHub …': 'On to GitHub …',
@@ -400,6 +413,14 @@ export const EN: Record<string, string> = {
   'Du hast schon {0} Tokens. Widerrufe zuerst einen alten.': 'You already have {0} tokens. Revoke an old one first.',
   'Zu viele falsche Tokens von dieser Adresse, warte 15 Minuten': 'Too many wrong tokens from this address, wait 15 minutes',
   'User nicht gefunden': 'User not found',
+  'Dein Konto ist gesperrt, frag den Admin': 'Your account is suspended, ask the admin',
+  'Das Konto ist gesperrt': 'The account is suspended',
+  'Das darf nur ein Admin': 'Only an admin may do this',
+  'Dein eigenes Konto verwaltest du unter „Konto“': 'You manage your own account under “Account”',
+  'Das Konto ist gesperrt, aber diese Apps liessen sich nicht stoppen: {0}. Entsperre und sperre es nochmals.':
+    'The account is suspended, but these apps could not be stopped: {0}. Unsuspend and suspend it again.',
+  'Das Konto ist entsperrt, aber diese Apps liessen sich nicht starten: {0}. Sperre und entsperre es nochmals.':
+    'The account is active again, but these apps could not be started: {0}. Suspend and unsuspend it again.',
   '{0} muss zwischen {1} und {2} liegen': '{0} must be between {1} and {2}',
 
   // Meldungen: Projekte und Deploy

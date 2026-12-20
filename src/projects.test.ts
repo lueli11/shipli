@@ -6,8 +6,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { acceptInvite, createInvite, userBySession } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, getDeployment, getProject, listEnvKeys, setEnv, startDeploy } from './projects.ts';
+import { acceptInvite, createApiToken, createInvite, createSession, login, userByApiToken, userBySession, type User } from './auth.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listEnvKeys, setEnv, setStopped, setSuspended, startDeploy, startDeploysForPush } from './projects.ts';
 import { sql } from './db.ts';
 
 // Deploy von Anfang bis Ende gegen eine nachgebaute Kubernetes-API auf localhost, ohne Cluster und ohne GitHub
@@ -22,12 +22,19 @@ const kinds: Record<string, string> = {
 };
 let buildLog: (res: ServerResponse) => void | Promise<void> = (res) => void res.end('gebaut\n');
 let onDelete: (() => Promise<void>) | undefined;
+// Projekt → Pods, wie es Shipli zuletzt verlangt hat
+const pods = new Map<string, number>();
 
 async function cluster(req: IncomingMessage, res: ServerResponse) {
   const { pathname } = new URL(req.url!, 'http://x');
   let body = '';
   for await (const chunk of req) body += chunk;
   if (req.method === 'DELETE') await onDelete?.();
+  if (req.method === 'PATCH' && pathname.includes('/deployments/')) {
+    const patch = JSON.parse(body);
+    const replicas = Array.isArray(patch) ? patch.find((p) => p.path === '/spec/replicas')?.value : patch.spec.replicas;
+    if (replicas !== undefined) pods.set(pathname.split('/').at(-1)!, replicas);
+  }
   const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
   const last = pathname.split('/').at(-1)!;
   if (pathname.startsWith('/v2/')) return json({ layers: [{ size: 1000 }] }); // zot
@@ -154,4 +161,67 @@ test('Löschen bricht ab, wenn inzwischen ein Deploy begonnen hat', db, async ()
   await deleteAccount(u, 'langes-passwort', u.name);
   assert.equal((await sql`SELECT 1 FROM users WHERE id = ${u.id}`).length, 0);
   await sql`DELETE FROM deleted_names WHERE name = ${u.name}`;
+});
+
+async function newAdmin(tag: string): Promise<User> {
+  const u = await newUser(tag);
+  await sql`UPDATE users SET is_admin = true WHERE id = ${u.id}`;
+  return { ...u, is_admin: true };
+}
+
+test('Admin sperrt ein Konto: kein Zugang, kein Deploy, Apps stehen; entsperrt läuft wieder, was vorher lief', db, async () => {
+  const [admin, u] = [await newAdmin('chef'), await newUser('gast')];
+  const repo = `lueli11/${u.name}`;
+  const [a, b] = [await createProject(u, 'laeuft', `https://github.com/${repo}`), await createProject(u, 'steht', `https://github.com/${repo}`)];
+  for (const id of [a, b]) await (await startDeploy(u, id, sha)).run();
+  await setStopped(u, b, true);
+  const session = await createSession(u.id);
+  const token = `Bearer ${await createApiToken(u.id, 'agent')}`;
+  assert.ok(await userByApiToken(token));
+
+  await setSuspended(admin, u.id, true);
+  assert.deepEqual([pods.get('laeuft'), pods.get('steht')], [0, 0]);
+  assert.equal(await userBySession(session), undefined);
+  assert.equal(await userByApiToken(token), undefined);
+  await assert.rejects(login(u.email, 'langes-passwort'), /gesperrt/);
+  // ohne das richtige Passwort keine Auskunft über das Konto
+  assert.equal(await login(u.email, 'falsches-passwort'), undefined);
+  await assert.rejects(startDeploy(u, a, sha), /gesperrt/);
+  assert.deepEqual(await startDeploysForPush(u.id, repo, sha), []);
+
+  await setSuspended(admin, u.id, false);
+  assert.deepEqual([pods.get('laeuft'), pods.get('steht')], [1, 0]);
+  assert.ok(await login(u.email, 'langes-passwort'));
+  assert.ok(await userByApiToken(token));
+});
+
+test('Während eines Builds gesperrt: die App bleibt danach nicht laufen', db, async () => {
+  const [admin, u] = [await newAdmin('chef2'), await newUser('mitten')];
+  const id = await createProject(u, 'mitten', 'https://github.com/lueli11/webseite');
+  const d = await startDeploy(u, id, sha);
+  buildLog = async (res) => {
+    await setSuspended(admin, u.id, true);
+    res.end('gebaut\n');
+  };
+  await d.run();
+  buildLog = (res) => void res.end('gebaut\n');
+  assert.equal(pods.get('mitten'), 0);
+});
+
+test('Konten verwalten nur Admins, nie das eigene, und es bleibt immer einer übrig', db, async () => {
+  const [one, two, u] = [await newAdmin('admin1'), await newAdmin('admin2'), await newUser('normal2')];
+  await assert.rejects(setSuspended(u, one.id, true), /nur ein Admin/);
+  await assert.rejects(deleteUser(u, one.id, 'langes-passwort', one.name), /nur ein Admin/);
+  await assert.rejects(setSuspended(one, one.id, true), /eigenes Konto/);
+  // beide gleichzeitig: nur einer kommt durch
+  const results = await Promise.allSettled([setSuspended(one, two.id, true), setSuspended(two, one.id, true)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  const admin = results[0].status === 'fulfilled' ? one : two;
+
+  await assert.rejects(deleteUser(admin, u.id, 'langes-passwort', 'jemand-anders'), /eintippen/);
+  await assert.rejects(deleteUser(admin, u.id, 'falsches-passwort', u.name), /Passwort ist falsch/);
+  assert.ok((await sql`SELECT 1 FROM users WHERE id = ${u.id}`).length);
+  await deleteUser(admin, u.id, 'langes-passwort', u.name);
+  assert.equal((await sql`SELECT 1 FROM users WHERE id = ${u.id}`).length, 0);
+  assert.equal((await sql`DELETE FROM deleted_names WHERE name = ${u.name} RETURNING name`).length, 1);
 });

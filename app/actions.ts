@@ -7,7 +7,7 @@ import { getT } from './i18n.ts';
 import { acceptInvite, changePassword, clientIp, createApiToken, createInvite, deleteSession, login, register, revokeApiToken, setRegistration } from '../src/auth.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
-import { createProject, deleteAccount, deleteProject, removeVolume, setBuild, setEnv, setStopped, setVolume, startDeploy, unsetEnv } from '../src/projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, setBuild, setEnv, setStopped, setSuspended, setVolume, startDeploy, unsetEnv } from '../src/projects.ts';
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
 import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
@@ -324,6 +324,32 @@ export async function setLimitsAction(form: FormData) {
   }
   const q = new URLSearchParams({ saved: String(userId), ...(warn && { warn }) });
   redirect(`/admin?${q}#u${userId}`);
+}
+
+/** suspend=1 sperrt, sonst entsperren */
+export async function suspendUserAction(form: FormData) {
+  const admin = await requireUser();
+  if (!admin.is_admin) notFound();
+  const userId = Number(field(form, 'userId'));
+  const suspend = field(form, 'suspend') === '1';
+  try {
+    await setSuspended(admin, userId, suspend);
+  } catch (err) {
+    return withError('/admin', err, `u${userId}`);
+  }
+  redirect(`/admin?saved=${suspend ? 'gesperrt' : 'entsperrt'}&user=${userId}#u${userId}`);
+}
+
+export async function deleteUserAction(form: FormData) {
+  const admin = await requireUser();
+  if (!admin.is_admin) notFound();
+  const userId = Number(field(form, 'userId'));
+  try {
+    await deleteUser(admin, userId, field(form, 'password'), field(form, 'confirm'));
+  } catch (err) {
+    return withError('/admin', err, `u${userId}`);
+  }
+  redirect('/admin?saved=geloescht');
 }
 
 export type TokenState = { token?: string; error?: string };

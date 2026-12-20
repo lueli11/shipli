@@ -34,7 +34,7 @@ export async function createSession(userId: number): Promise<string> {
 export async function userBySession(token: string): Promise<User | undefined> {
   const [user] = await sql<User[]>`
     SELECT u.id, u.email, u.name, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ${sha256(token)} AND s.expires_at > now()`;
+    WHERE s.token_hash = ${sha256(token)} AND s.expires_at > now() AND u.suspended_at IS NULL`;
   return user;
 }
 
@@ -111,9 +111,12 @@ export async function login(email: string, password: string, ip?: string, now = 
 const NO_ACCOUNT = `scrypt$${Buffer.alloc(16).toString('base64')}$${Buffer.alloc(64).toString('base64')}`;
 
 async function checkLogin(email: string, password: string): Promise<string | undefined> {
-  const [user] = await sql<{ id: number; password_hash: string }[]>`SELECT id, password_hash FROM users WHERE email = ${email}`;
+  const [user] = await sql<{ id: number; password_hash: string; suspended_at: Date | null }[]>`
+    SELECT id, password_hash, suspended_at FROM users WHERE email = ${email}`;
   const ok = await verifyPassword(password, user?.password_hash ?? NO_ACCOUNT);
   if (!user || !ok) return undefined;
+  // erst nach dem richtigen Passwort, sonst verriete die Meldung, welche E-Mails ein Konto haben
+  if (user.suspended_at) throw new Error('Dein Konto ist gesperrt, frag den Admin');
   return createSession(user.id);
 }
 
@@ -289,17 +292,17 @@ export async function userByApiToken(header: string | null, ip?: string, now = D
     ? await sql<TokenUser[]>`
       WITH t AS (UPDATE api_tokens SET last_used_at = now()
         WHERE token_hash = ${sha256(token)} AND revoked_at IS NULL AND expires_at > now() RETURNING id, user_id)
-      SELECT u.id, u.email, u.name, t.id AS token_id FROM t JOIN users u ON u.id = t.user_id`
+      SELECT u.id, u.email, u.name, t.id AS token_id FROM t JOIN users u ON u.id = t.user_id WHERE u.suspended_at IS NULL`
     : [];
   if (!user && key) await sql`INSERT INTO login_failures (key, at) VALUES (${key}, ${new Date(now)})`;
   return user;
 }
 
-export type UserOverview ={ id: number; name: string; email: string; is_admin: boolean; created_at: Date; projects: number };
+export type UserOverview = { id: number; name: string; email: string; is_admin: boolean; created_at: Date; suspended_at: Date | null; projects: number };
 
 export async function listUsers(): Promise<UserOverview[]> {
   return sql<UserOverview[]>`
-    SELECT u.id, u.name, u.email, u.is_admin, u.created_at, count(p.id)::int AS projects
+    SELECT u.id, u.name, u.email, u.is_admin, u.created_at, u.suspended_at, count(p.id)::int AS projects
     FROM users u LEFT JOIN projects p ON p.user_id = u.id
     GROUP BY u.id ORDER BY u.created_at`;
 }

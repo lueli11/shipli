@@ -203,3 +203,6 @@ CREATE TABLE IF NOT EXISTS project_databases (
   env_name text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- gesperrt vom Admin: kein Login, keine Tokens, keine Deploys, die Apps stehen; Daten und Einstellungen bleiben
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at timestamptz;

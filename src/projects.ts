@@ -85,12 +85,60 @@ export async function deleteProject(user: User, projectId: number, confirm: stri
 export async function deleteAccount(user: User, password: string, confirm: string): Promise<void> {
   if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
   await checkPassword(user, password);
+  await removeAccount(user);
+}
+
+/** Ein Admin löscht das Konto eines anderen, mit seinem eigenen Passwort. */
+export async function deleteUser(admin: User, userId: number, password: string, confirm: string): Promise<void> {
+  const user = await sql.begin((tx) => otherUser(tx, admin, userId));
+  if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
+  await checkPassword(admin, password);
+  await removeAccount(user, (tx) => otherUser(tx, admin, userId));
+  console.log(`Konto ${user.name} gelöscht von ${admin.name}`);
+}
+
+/**
+ * Konto, über das der Admin bestimmt, nie sein eigenes. FOR UPDATE auf alle Admins: zwei, die sich gleichzeitig
+ * sperren, kommen nacheinander dran, und der zweite ist dann keiner mehr. So bleibt immer ein Admin übrig.
+ */
+async function otherUser(tx: TransactionSql, admin: User, userId: number): Promise<User> {
+  const admins = await tx<{ id: number; suspended_at: Date | null }[]>`SELECT id, suspended_at FROM users WHERE is_admin ORDER BY id FOR UPDATE`;
+  if (!admins.some((a) => a.id === admin.id && !a.suspended_at)) throw new Error('Das darf nur ein Admin');
+  if (userId === admin.id) throw new Error('Dein eigenes Konto verwaltest du unter „Konto“');
+  const [user] = isId(userId) ? await tx<User[]>`SELECT id, email, name FROM users WHERE id = ${userId}` : [];
+  if (!user) throw new Error('User nicht gefunden');
+  return user;
+}
+
+const isSuspended = async (userId: number) => (await sql`SELECT 1 FROM users WHERE id = ${userId} AND suspended_at IS NOT NULL`).length > 0;
+
+/** Sperren: kein Login, keine Tokens, keine Deploys, alle Apps stehen. Entsperren startet, was vorher lief. */
+export async function setSuspended(admin: User, userId: number, suspended: boolean): Promise<void> {
+  const user = await sql.begin(async (tx) => {
+    const u = await otherUser(tx, admin, userId);
+    await tx`UPDATE users SET suspended_at = ${suspended ? new Date() : null} WHERE id = ${u.id}`;
+    if (suspended) await tx`DELETE FROM sessions WHERE user_id = ${u.id}`;
+    return u;
+  });
+  console.log(`Konto ${user.name} ${suspended ? 'gesperrt' : 'entsperrt'} von ${admin.name}`);
+  // erst die Sperre, dann die Apps: ein Deploy, der noch läuft, sieht sie am Ende und stoppt seine App selbst (runDeploy)
+  const projects = await sql<{ name: string; replicas: number }[]>`SELECT name, replicas FROM projects WHERE user_id = ${user.id} AND NOT stopped`;
+  const results = await Promise.allSettled(projects.map((p) => scaleApp(user.name, p.name, suspended ? 0 : p.replicas)));
+  const failed = projects.filter((_, i) => results[i].status === 'rejected').map((p) => p.name);
+  if (failed.length) throw new Error(suspended
+    ? `Das Konto ist gesperrt, aber diese Apps liessen sich nicht stoppen: ${failed.join(', ')}. Entsperre und sperre es nochmals.`
+    : `Das Konto ist entsperrt, aber diese Apps liessen sich nicht starten: ${failed.join(', ')}. Sperre und entsperre es nochmals.`);
+}
+
+/** Alles, was zum Konto gehört: Namespace im Cluster, dann die Zeilen in der Datenbank. check: nochmals vor dem Löschen. */
+async function removeAccount(user: User, check?: (tx: TransactionSql) => Promise<unknown>): Promise<void> {
   await refuseBuilding(sql, user.id);
   // zuerst im Cluster: schlägt das fehl, bleibt das Konto und Löschen lässt sich wiederholen
   await removeNamespace(user.name);
   // Projekte, Variablen, Verlauf, Domains, Sessions und GitHub-Verbindung hängen per ON DELETE CASCADE am User.
   // Name sperren: wer ihn neu bekäme, erbte die Images in zot
   await sql.begin(async (tx) => {
+    await check?.(tx);
     // wie in deleteProject; die Sperre am User hält neue Projekte auf
     await tx`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
     await tx`SELECT id FROM projects WHERE user_id = ${user.id} FOR UPDATE`;
@@ -152,6 +200,7 @@ async function waitForTurn(id: number, out: Writable): Promise<void> {
 export async function startDeploy(user: User, projectId: number, sha?: string): Promise<{ id: number; run: () => Promise<void> }> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
+  if (await isSuspended(user.id)) throw new Error('Das Konto ist gesperrt');
   await checkStorage(user.id);
   await failStaleDeploys();
   let id: number;
@@ -183,7 +232,7 @@ export async function setStopped(user: User, projectId: number, stopped: boolean
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   // zuerst im Cluster: schlägt das fehl, stimmt die Anzeige weiter
-  await scaleApp(user.name, project.name, stopped ? 0 : project.replicas);
+  if (!(await scaleApp(user.name, project.name, stopped ? 0 : project.replicas))) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
   await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
 }
 
@@ -191,7 +240,7 @@ export async function setStopped(user: User, projectId: number, stopped: boolean
 export async function startDeploysForPush(userId: number, repoFullName: string, sha: string) {
   const rows = await sql<(User & { project_id: number })[]>`
     SELECT u.id, u.email, u.name, p.id AS project_id FROM projects p JOIN users u ON u.id = p.user_id
-    WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repoFullName}) AND NOT p.stopped`;
+    WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repoFullName}) AND NOT p.stopped AND u.suspended_at IS NULL`;
   const started = [];
   for (const { project_id, ...user } of rows) {
     try {
@@ -291,6 +340,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   try {
     // vor den Variablen und dem Git-Token (1 h gültig), damit beide beim Start aktuell sind
     await waitForTurn(id, out);
+    if (await isSuspended(userId)) throw new Error('Das Konto ist gesperrt');
     const env = await sql<{ key: string; value: string }[]>`SELECT e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     const app = await githubApp(userId);
@@ -315,6 +365,8 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   // ältere als die Liste zeigt (listDeployments): sonst wächst die Datenbank mit jedem Deploy weiter
   await sql`UPDATE deployments SET log = '' WHERE log <> '' AND project_id = (SELECT project_id FROM deployments WHERE id = ${id})
     AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY id DESC LIMIT 20) neu)`;
+  // während des Builds gesperrt: die App ist trotzdem ausgerollt, auch wenn der Deploy scheiterte
+  if (await isSuspended(userId)) await scaleApp(input.user, input.project, 0).catch((err) => console.error(`App von gesperrtem Konto ${input.user}/${input.project} läuft noch: ${(err as Error).message}`));
   // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder
   if (result.status === 'done') await sql`UPDATE projects SET stopped = false WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
   if (result.sha) {

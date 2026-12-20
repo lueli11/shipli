@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { toName, validate, validateBuild, validateEnvKey, validateVolumePath, hostOf, appManifests, buildJob, digestOf } from './deploy.ts';
+import { parseQuantity } from './metrics.ts';
 
 const ok = { user: 'nino', project: 'blog', repo: 'https://github.com/lueli11/webseite', limits: { cpu_limit: 1000, memory_limit: 2048, storage_limit: 5120, max_projects: 3, volume_limit: 1024 } };
 
@@ -87,12 +88,16 @@ test('Digest aus den Build-Metadaten, sonst nichts', () => {
   for (const bad of [undefined, '', 'kaputt', '{}', '{"containerimage.digest":"sha256:xyz"}']) assert.equal(digestOf(bad), undefined, bad);
 });
 
-test('Build hat Limits und den zot-Zugang nur im build-Container', () => {
+test('Build hat Limits und den zot-Zugang nur im Wächter', () => {
   const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
   assert.ok(pod.containers[0].resources.limits.memory && pod.initContainers[0].resources.limits.memory);
   assert.ok(pod.volumes.every((v: { emptyDir?: { sizeLimit?: string } }) => !v.emptyDir || v.emptyDir.sizeLimit));
-  assert.ok(pod.containers[0].volumeMounts.some((m: { name: string }) => m.name === 'zot'));
-  assert.ok(!JSON.stringify(pod.initContainers[0]).includes('zot'));
+  // im build-Container läuft fremder Code: er schiebt über den Wächter, der Repo, Tags und Menge prüft
+  const push = pod.initContainers.find((c) => c.name === 'push')!;
+  for (const c of [...pod.initContainers, ...pod.containers]) assert.equal(c.volumeMounts?.some((m: { name: string }) => m.name === 'zot') ?? false, c === push, c.name);
+  assert.ok(!('envFrom' in push));
+  const env = Object.fromEntries(push.env!.map((e: { name: string; value?: string }) => [e.name, e.value]));
+  assert.deepEqual([env.REPO, env.SHA, env.LIMIT], ['nino/blog', 'f'.repeat(40), String(5120 * 2 ** 20)]);
   // eigenes zot-Konto pro User, sonst überschreibt ein Build Images und Cache anderer
   assert.equal(pod.volumes.find((v: { name: string }) => v.name === 'zot')?.secret?.secretName, 'zot-push-nino');
   // seccomp Unconfined geht nur mit eigenem User-Namespace
@@ -102,7 +107,7 @@ test('Build hat Limits und den zot-Zugang nur im build-Container', () => {
 
 test('Build: Platte auch ausserhalb der Volumes begrenzt, sonst schreibt ein Build die Node voll', () => {
   const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
-  const gi = (v?: string) => Number(v?.match(/^(\d+)Gi$/)?.[1]);
+  const gi = (v?: string) => parseQuantity(v ?? '') / 2 ** 30;
   const build = pod.containers[0].resources;
   for (const r of [...pod.initContainers.map((c) => c.resources), build]) {
     assert.ok(gi(r.limits['ephemeral-storage']) > 0);
@@ -153,7 +158,7 @@ test('Dockerfile-Build: Pfad, Kontext, Stage und Variablen als Build-Argumente',
   const railpack = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
   assert.equal(railpack.containers[0].env.find((e: { name: string }) => e.name === 'SHIPLI_BUILD_ARGS')!.value, '');
   // das Repo holen beide Build-Arten, Railpack plant nur ohne Dockerfile (Fehler bis 01.12.2026: Dockerfile-Builds ohne Code)
-  assert.deepEqual(pod.initContainers.map((c) => c.name), ['clone']);
+  assert.deepEqual(pod.initContainers.map((c) => c.name), ['clone', 'push']);
   assert.ok(pod.initContainers[0].command[2].includes('git fetch'));
 });
 
@@ -166,10 +171,11 @@ test('Build schiebt dasselbe Image an jede erreichbare Registry-Instanz', () => 
   const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }, ['zot-0:5000', 'zot-1:5000']).spec.template.spec;
   const output = pod.containers[0].args[pod.containers[0].args.indexOf('--output') + 1];
   // Anführungszeichen: BuildKit liest --output als CSV, sonst wäre der zweite Name ein eigenes Feld
-  assert.match(output, /^type=image,"name=zot-0:5000\/[^,]+:f{40},zot-1:5000\/[^,]+:f{40}",push=true/);
+  assert.match(output, /^type=image,"name=127\.0\.0\.1:5000\/[^,]+:f{40},127\.0\.0\.1:5001\/[^,]+:f{40}",push=true/);
+  assert.equal(pod.initContainers.find((c) => c.name === 'push')!.env!.find((e: { name: string }) => e.name === 'TARGETS')!.value, 'zot-0:5000 zot-1:5000');
   // Cache immer an dieselbe Instanz, sonst findet der nächste Build ihn nur zufällig
   for (const flag of ['--export-cache', '--import-cache']) {
-    assert.match(pod.containers[0].args[pod.containers[0].args.indexOf(flag) + 1], /ref=zot-0:5000\/[^,]+:buildcache,/);
+    assert.match(pod.containers[0].args[pod.containers[0].args.indexOf(flag) + 1], /ref=127\.0\.0\.1:5000\/[^,]+:buildcache,/);
   }
   // sonst gilt ein fertig hochgeladenes Image als fehlgeschlagener Build (11.12.2026)
   assert.match(pod.containers[0].args[pod.containers[0].args.indexOf('--export-cache') + 1], /,ignore-error=true$/);

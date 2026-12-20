@@ -435,6 +435,7 @@ export const EN: Record<string, string> = {
   'Es läuft noch ein Build, bitte warten bis er fertig ist': 'A build is still running, please wait until it has finished',
   'Es läuft schon ein Build': 'A build is already running',
   'Das Projekt läuft noch nicht, zuerst deployen': 'The project is not running yet, deploy it first',
+  'Dein Platz für Images ist voll ({0} von {1} GiB, samt alten Versionen und Build-Cache). Lösche ein Projekt, seine Images sind nach etwa einem Tag weg, oder frag den Admin nach mehr.': 'Your space for images is full ({0} of {1} GiB, including old versions and build cache). Delete a project, its images are gone after about a day, or ask the admin for more.',
   'Dein Speicher ({0} GiB) ist voll. Lösche ein Projekt oder frag den Admin nach mehr.': 'Your storage ({0} GiB) is full. Delete a project or ask the admin for more.',
   'App startet nicht: {0}': 'The app does not start: {0}',
   'Deine Grenze ist erreicht, die App bekommt keinen Platz (verlangt: {0}). Unter „Nutzung“ siehst du, was belegt ist; der Admin kann die Grenze erhöhen.':
@@ -447,6 +448,7 @@ export const EN: Record<string, string> = {
   'Ungültiger Digest im Index von {0}/{1}:{2}': 'Invalid digest in the index of {0}/{1}:{2}',
   'Zeitüberschreitung: {0}': 'Timeout: {0}',
   'Build fehlgeschlagen, Details im Log oben': 'Build failed, see the log above',
+  'Das Image braucht mehr Platz, als du noch frei hast ({0} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.': 'The image needs more space than you have left ({0} GiB). Make it smaller, delete a project or ask the admin for more.',
   'Build ohne Digest': 'Build without digest',
   'Keine Registry-Instanz erreichbar, Build abgebrochen. In ein paar Minuten nochmals versuchen.': 'No registry instance reachable, build cancelled. Try again in a few minutes.',
   'Ungültiger Commit {0}': 'Invalid commit {0}',

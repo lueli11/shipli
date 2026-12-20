@@ -40,15 +40,32 @@ export async function buildAccounts(users: string[], known: Map<string, string>,
 // der Abgleich hier holt alle 2 min nach, was eine Instanz verpasst hat (Ausfall, Release-Images über den NodePort).
 // Kein onDemand: damit fragt jede Instanz bei jedem Abruf die andere nach Neuerem, die fragt zurück, und beide warten
 // bis zum Timeout (gemessen 01.12.2026; abschaltbar erst nach zot v2.1.23). buildcache nicht, sonst überschrieben sich
-// die Instanzen gegenseitig mit ihrem älteren Cache; User-Images haben den Commit als Tag.
+// die Instanzen gegenseitig mit ihrem älteren Cache; User-Images haben den Commit als Tag. Nur die neuesten Images
+// jedes Projekts: ein Abgleich aller Tags holte von der anderen Instanz zurück, was das Aufräumen hier gerade gelöscht
+// hat, und umgekehrt, so dass alte Images nie verschwanden (bis Dezember 2026).
 export const zotInstance = (i: number) => `zot-${i}.zot.svc.cluster.local:5000`;
 
+/** deployed: neueste erfolgreich gestartete Images pro Repo, die beide Instanzen behalten sollen; orphans: Repos ohne Projekt, deren Images weg sollen. */
+export type Repos = { deployed: { repo: string; shas: string[] }[]; orphans: string[] };
+const REPO = /^[a-z0-9]+(-[a-z0-9]+)*\/[a-z0-9]+([._-]+[a-z0-9]+)*$/;
+
+/** Repos in zot, zu denen es kein Projekt mehr gibt. Ohne ein einziges Projekt keine: dann ist eher die DB leer als alles gelöscht. */
+export const orphansOf = (catalog: string[], projects: string[]): string[] =>
+  projects.length ? [...new Set(catalog)].filter((r) => REPO.test(r) && !r.startsWith('shipli/') && !projects.includes(r)).sort() : [];
+
 /** Konfiguration einer Instanz (0 oder 1) samt Sync von der anderen; Datei für zot ist config-<i>.json. */
-export function instanceConfig(config: string, i: number): string {
+export function instanceConfig(config: string, i: number, { deployed, orphans }: Repos = { deployed: [], orphans: [] }): string {
   const c = JSON.parse(config);
-  c.extensions = { sync: { enable: true, credentialsFile: '/etc/zot/sync-auth.json', registries: [{
+  const images = deployed.map(({ repo, shas }) => ({ repo, shas: shas.filter((s) => /^[0-9a-f]{40}$/.test(s)) })).filter(({ repo, shas }) => REPO.test(repo) && shas.length);
+  // was abgeglichen wird, darf das Aufräumen nie löschen: darunter ist das Image der laufenden App, auch wenn danach
+  // fünf Deploys beim Start scheiterten
+  const shas = [...new Set(images.flatMap((r) => r.shas))];
+  if (shas.length) c.storage.retention.policies[0].keepTags.unshift({ patterns: [`^(${shas.join('|')})$`] });
+  // die erste passende Regel gilt; kein Tag passt auf das Muster, und ohne keepUntagged bleibt auch sonst nichts
+  if (orphans.length) c.storage.retention.policies.unshift({ repositories: orphans, deleteReferrers: true, deleteUntagged: true, keepTags: [{ patterns: ['^$'] }] });
+  c.extensions = { ...c.extensions, sync: { enable: true, credentialsFile: '/etc/zot/sync-auth.json', registries: [{
     urls: [`http://${zotInstance(1 - i)}`], tlsVerify: false, onDemand: false, pollInterval: '2m', maxRetries: 3, retryDelay: '5s',
-    content: [{ prefix: 'shipli/**' }, { prefix: '**', tags: { regex: '^[0-9a-f]{40}$' } }],
+    content: [{ prefix: 'shipli/**' }, ...images.map(({ repo, shas }) => ({ prefix: repo, tags: { regex: `^(${shas.join('|')})$` } }))],
   }] } };
   return JSON.stringify(c, null, 2);
 }

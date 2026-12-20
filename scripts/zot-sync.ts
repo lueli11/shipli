@@ -2,7 +2,7 @@
 // Im Cluster: Deployment zot-sync in deploy/shipli.yaml.
 import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
 import { sql } from '../src/db.ts';
-import { buildAccounts, dockerConfig, instanceConfig, passwordFromDockerConfig, pushSecret, syncAuth, zotInstance } from '../src/zot-sync.ts';
+import { buildAccounts, dockerConfig, instanceConfig, orphansOf, passwordFromDockerConfig, pushSecret, syncAuth, zotInstance } from '../src/zot-sync.ts';
 
 const kc = new KubeConfig();
 kc.loadFromDefault();
@@ -13,7 +13,24 @@ if (!system.release || !system.puller) throw new Error('ZOT_RELEASE_PASSWORD und
 const decode = (v?: string) => (v ? Buffer.from(v, 'base64').toString() : '');
 const is404 = (err: unknown) => (err as { code?: number }).code === 404;
 
+const headers = { Authorization: `Basic ${Buffer.from(`puller:${system.puller}`).toString('base64')}` };
+async function catalog(i: number): Promise<string[]> {
+  const res = await fetch(`http://${zotInstance(i)}/v2/_catalog`, { headers, signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`zot-${i} antwortet ${res.status}`);
+  return ((await res.json()) as { repositories?: string[] }).repositories ?? [];
+}
+
+// bleibt stehen, wenn eine Instanz nicht antwortet: sonst wechselte die Konfiguration bei jedem Aussetzer hin und her
+let orphans: string[] = [];
+
 async function sync() {
+  // Katalog vor der DB: ein Repo darin hatte sein Projekt schon, als die Abfrage kam
+  const repos = await Promise.all([0, 1].map(catalog)).then((r) => r.flat(), () => undefined);
+  const deployed = [...await sql<{ repo: string; shas: string[] }[]>`
+    SELECT u.name || '/' || p.name AS repo, ARRAY(
+      SELECT sha FROM deployments WHERE project_id = p.id AND status = 'done' AND sha IS NOT NULL GROUP BY sha ORDER BY max(id) DESC LIMIT 3) AS shas
+    FROM projects p JOIN users u ON u.id = p.user_id ORDER BY 1`];
+  if (repos) orphans = orphansOf(repos, deployed.map((d) => d.repo));
   const users = (await sql<{ name: string }[]>`
     SELECT name FROM users UNION SELECT name FROM invites WHERE used_at IS NULL AND expires_at > now() ORDER BY 1`).map((r) => r.name);
   const secrets = (await core.listNamespacedSecret({ namespace: 'shipli-builds', labelSelector: 'shipli/zot-push=true' })).items;
@@ -27,15 +44,15 @@ async function sync() {
 
   const files: Record<string, string> = {
     htpasswd: acc.htpasswd,
-    'config-0.json': instanceConfig(acc.config, 0),
-    'config-1.json': instanceConfig(acc.config, 1),
+    'config-0.json': instanceConfig(acc.config, 0, { deployed, orphans }),
+    'config-1.json': instanceConfig(acc.config, 1, { deployed, orphans }),
     'sync-auth.json': syncAuth(system.puller),
   };
   if (Object.entries(files).some(([k, v]) => decode(current?.data?.[k]) !== v) || current?.data?.['config.json'] === undefined) {
     // config.json: für das zot vor Dezember 2026 (eine Instanz, Helm-Chart), bis infra/manifests/zot.yaml es ablöst
     const body = { metadata: { name: 'zot-zugang', namespace: 'zot' }, stringData: { ...files, 'config.json': acc.config } };
     await (current ? core.replaceNamespacedSecret({ name: 'zot-zugang', namespace: 'zot', body }) : core.createNamespacedSecret({ namespace: 'zot', body }));
-    console.log(`zot-Konten: release, puller, ${users.map((u) => `u-${u}`).join(', ')}`);
+    console.log(`zot-Konten: release, puller, ${users.map((u) => `u-${u}`).join(', ')}${orphans.length ? `; Images ohne Projekt, werden gelöscht: ${orphans.join(', ')}` : ''}`);
   }
   // zot kennt ein neues Konto erst, wenn das Kubelet zot-zugang nachgeladen hat (bis etwa 1 min)
   const pushJson = new Map(secrets.map((s) => [s.metadata!.name!, decode(s.data?.['.dockerconfigjson'])]));
@@ -58,12 +75,6 @@ async function sync() {
 // Namen gelöschter Konten von vor deleted_names (04.12.2026) nachtragen: Repos in zot ohne User dazu. Katalog vor der
 // DB-Abfrage: jedes Repo darin hat dann einen User oder steht schon in deleted_names
 async function lockOrphans() {
-  const headers = { Authorization: `Basic ${Buffer.from(`puller:${system.puller}`).toString('base64')}` };
-  const catalog = async (i: number) => {
-    const res = await fetch(`http://${zotInstance(i)}/v2/_catalog`, { headers, signal: AbortSignal.timeout(10_000) });
-    if (!res.ok) throw new Error(`zot-${i} antwortet ${res.status}`);
-    return ((await res.json()) as { repositories?: string[] }).repositories ?? [];
-  };
   const repos = await Promise.all([0, 1].map((i) => catalog(i).catch((err) => (console.error(`Katalog: ${(err as Error).message}`), []))));
   const names = [...new Set(repos.flat().map((r) => r.split('/')[0]))].filter((n) => n !== 'shipli');
   if (!names.length) return;

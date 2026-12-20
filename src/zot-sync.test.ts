@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
-import { buildAccounts, dockerConfig, instanceConfig, passwordFromDockerConfig, syncAuth } from './zot-sync.ts';
+import { buildAccounts, dockerConfig, instanceConfig, orphansOf, passwordFromDockerConfig, syncAuth } from './zot-sync.ts';
 
 const system = { release: 'r'.repeat(10), puller: 'p'.repeat(10) };
 
@@ -40,10 +40,39 @@ test('zot doppelt: jede Instanz holt von der anderen, nie von sich selbst', asyn
     // onDemand blockiert zwei Instanzen gegenseitig (siehe zot-sync.ts)
     assert.equal(reg.onDemand, false);
     // buildcache nicht periodisch, Rechte unverändert
-    assert.ok(!new RegExp(reg.content[1].tags.regex).test('buildcache'));
+    assert.deepEqual(reg.content, [{ prefix: 'shipli/**' }]);
+    // ohne Metriken kennt Shipli den belegten Platz nicht (registryRoom in limits.ts)
+    assert.ok(c.extensions.metrics.enable);
     assert.deepEqual(c.http.accessControl, JSON.parse(config).http.accessControl);
   }
   assert.equal(JSON.parse(syncAuth('pw'))['zot-1.zot.svc.cluster.local:5000'].username, 'puller');
+});
+
+test('zot gleicht nur die neuesten Images ab, sonst holte es zurück, was es gerade gelöscht hat', async () => {
+  const { config } = await buildAccounts(['nino'], new Map(), system);
+  const [a, b] = ['a'.repeat(40), 'b'.repeat(40)];
+  const c = JSON.parse(instanceConfig(config, 0, { deployed: [{ repo: 'nino/blog', shas: [a, b] }, { repo: 'nino/neu', shas: [] }, { repo: 'nino/krumm', shas: ['.*'] }], orphans: [] }));
+  const { content } = c.extensions.sync.registries[0];
+  assert.deepEqual(content.map((x: { prefix: string }) => x.prefix), ['shipli/**', 'nino/blog']);
+  const regex = new RegExp(content[1].tags.regex);
+  assert.deepEqual([a, b, 'c'.repeat(40), 'buildcache'].map((t) => regex.test(t)), [true, true, false, false]);
+  // dieselben behält auch das Aufräumen, sonst begänne das Hin und Her bei ihnen von vorn
+  const [policy] = c.storage.retention.policies;
+  assert.deepEqual(policy.keepTags[0].patterns, [`^(${a}|${b})$`]);
+  assert.deepEqual(policy.keepTags.slice(1), JSON.parse(config).storage.retention.policies[0].keepTags);
+});
+
+test('Images gelöschter Projekte: eigene Regel, die nichts behält; nie Shipli selbst, nie alles auf einmal', async () => {
+  const projects = ['nino/blog'];
+  assert.deepEqual(orphansOf(['nino/weg', 'nino/blog', 'nino/weg', 'anna/app', 'shipli/app', 'shipli/proxy/caddy', '**'], projects), ['anna/app', 'nino/weg']);
+  assert.deepEqual(orphansOf(['nino/blog'], []), []);
+  const { config } = await buildAccounts(['nino'], new Map(), system);
+  const before = JSON.parse(config).storage.retention.policies;
+  const { policies } = JSON.parse(instanceConfig(config, 0, { deployed: [], orphans: ['nino/weg'] })).storage.retention;
+  // die erste passende Regel gilt
+  assert.deepEqual(policies.slice(1), before);
+  assert.deepEqual([policies[0].repositories, policies[0].deleteUntagged, policies[0].keepUntagged], [['nino/weg'], true, undefined]);
+  assert.ok(!new RegExp(policies[0].keepTags[0].patterns[0]).test('buildcache'));
 });
 
 test('Push-Login gilt für den Service und beide Instanzen', () => {

@@ -5,7 +5,7 @@ import { deploy, FAIL, STEP, imageBytes, removeApp, removeNamespace, scaleApp, h
 import { githubApp, installationToken } from './github.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, type User } from './auth.ts';
-import { checkStorage, getLimits } from './limits.ts';
+import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
 import { allocatedMib, getDatabase, refreshDbPolicy } from './databases.ts';
 
 // Jede Abfrage filtert nach user_id: das ist die Grenze zwischen den Usern (bei Kubero fehlte genau das)
@@ -337,6 +337,8 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   const timer = setInterval(flush, 1000);
   const beat = setInterval(() => void sql`UPDATE deployments SET alive_at = now() WHERE id = ${id}`.catch(() => {}), 20_000);
   let result: { status: 'done' | 'failed'; sha?: string; url?: string };
+  let room: Awaited<ReturnType<typeof registryRoom>> | undefined;
+  let uploaded = 0;
   try {
     // vor den Variablen und dem Git-Token (1 h gültig), damit beide beim Start aktuell sind
     await waitForTurn(id, out);
@@ -344,6 +346,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
     const env = await sql<{ key: string; value: string }[]>`SELECT e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     const app = await githubApp(userId);
+    room = await registryRoom(userId, input.user);
     result = {
       status: 'done',
       ...(await deploy({
@@ -351,12 +354,15 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
         env: Object.fromEntries(env.map((e) => [e.key, e.value])),
         gitToken: app?.installation_id ? await installationToken(app) : undefined,
         limits: await getLimits(userId),
+        uploadLimit: room.left,
+        onUpload: (bytes) => { uploaded = bytes; },
       }, out)),
     };
   } catch (err) {
     pending += `\n${FAIL}${(err as Error).message}\n`;
     result = { status: 'failed' };
   }
+  if (room) await countLostUploads(userId, input.user, room.stored, uploaded).catch((err) => console.error(`Upload von ${input.user} nicht gezählt: ${(err as Error).message}`));
   clearInterval(timer);
   clearInterval(beat);
   flush();

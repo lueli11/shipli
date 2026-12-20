@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { acceptInvite, createApiToken, createInvite, createSession, login, userByApiToken, userBySession, type User } from './auth.ts';
 import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listEnvKeys, setEnv, setStopped, setSuspended, startDeploy, startDeploysForPush } from './projects.ts';
+import { countLostUploads, registryRoom } from './limits.ts';
 import { sql } from './db.ts';
 
 // Deploy von Anfang bis Ende gegen eine nachgebaute Kubernetes-API auf localhost, ohne Cluster und ohne GitHub
@@ -22,6 +23,9 @@ const kinds: Record<string, string> = {
 };
 let buildLog: (res: ServerResponse) => void | Promise<void> = (res) => void res.end('gebaut\n');
 let onDelete: (() => Promise<void>) | undefined;
+let gateLog = '';
+let buildStatus: { succeeded?: number; failed?: number } = { succeeded: 1 };
+let zotMetrics = '';
 // Projekt → Pods, wie es Shipli zuletzt verlangt hat
 const pods = new Map<string, number>();
 
@@ -37,10 +41,13 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
   const last = pathname.split('/').at(-1)!;
+  if (pathname === '/metrics') return void res.end(zotMetrics);
+  if (pathname === '/v2/') return json({}, 401); // zot ohne Anmeldung: lebt
   if (pathname.startsWith('/v2/')) return json({ layers: [{ size: 1000 }] }); // zot
   if (/^\/apis?\/([^/]+\/)?v1(alpha1)?$/.test(pathname)) {
     return json({ resources: Object.entries(kinds).map(([kind, name]) => ({ kind, name, namespaced: kind !== 'Namespace' })) });
   }
+  if (pathname.endsWith('/log') && req.url!.includes('container=push')) return void res.writeHead(200, { 'Content-Type': 'text/plain' }).end(gateLog);
   if (pathname.endsWith('/log')) return req.url!.includes('container=build') ? buildLog(res) : void res.end('geholt\n');
   if (req.method === 'POST') return json({ ...JSON.parse(body), metadata: { name: 'b1', uid: 'u1' } });
   if (last === 'pods') return json({ items: pathname.includes('shipli-builds') ? [{ metadata: { name: 'b1-pod' } }] : [] });
@@ -48,7 +55,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
     const done = { terminated: { exitCode: 0, message: JSON.stringify({ 'containerimage.digest': `sha256:${'a'.repeat(64)}` }) } };
     return json({ metadata: { name: last }, status: { initContainerStatuses: ['clone', 'prepare'].map((name) => ({ name, state: done })), containerStatuses: [{ name: 'build', state: done }] } });
   }
-  if (pathname.endsWith('/jobs/b1')) return json({ status: { succeeded: 1 } });
+  if (pathname.endsWith('/jobs/b1')) return json({ status: buildStatus });
   if (req.method === 'GET' && pathname.includes('/deployments/')) {
     return json({ metadata: { generation: 1 }, status: { observedGeneration: 1, updatedReplicas: 1, availableReplicas: 1 } });
   }
@@ -137,6 +144,39 @@ test('Variablen eines Projekts: zusammen höchstens 1 MiB, auch bei gleichzeitig
   await setEnv(u.id, id, 'KLEIN', 'wert');
   assert.equal((await listEnvKeys(u.id, id)).length, 16);
   await assert.rejects(createProject(u, 'lang', `https://github.com/lueli11/${'x'.repeat(1000)}`), /Repo/);
+});
+
+test('Platz in zot: die Grenze gilt für den Build, abgebrochene Uploads zählen mit, voll heisst kein Build', db, async () => {
+  const u = await newUser('platz');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const mib = 2 ** 20;
+  await sql`UPDATE users SET storage_limit = 1000 WHERE id = ${u.id}`;
+  const metrics = (n: number) => `# TYPE zot_repo_storage_bytes gauge\nzot_repo_storage_bytes{repo="${u.name}/app"} ${n * mib}\nzot_repo_storage_bytes{repo="${u.name}-2/app"} 9e+12\nzot_repo_storage_bytes{repo="shipli/app"} 5\n`;
+  process.env.SHIPLI_REGISTRY_INSTANCES = new URL(url).host;
+  try {
+    zotMetrics = metrics(300);
+    assert.deepEqual(await registryRoom(u.id, u.name), { stored: 300 * mib, left: 700 * mib });
+    // der Build lädt 600 MiB hoch und scheitert, zot misst davon noch nichts
+    gateLog = `gesendet ${600 * mib}\nvoll\n`;
+    buildStatus = { failed: 1 };
+    const d = await startDeploy(u, id, sha);
+    await d.run();
+    const failed = (await getDeployment(u.id, d.id))!;
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.log, /mehr Platz, als du noch frei hast \(0\.7 GiB\)/);
+    assert.equal((await registryRoom(u.id, u.name)).left, 100 * mib);
+    // was als Image ankam, misst zot selbst und zählt nicht doppelt
+    await sql`DELETE FROM registry_uploads WHERE user_id = ${u.id}`;
+    await countLostUploads(u.id, u.name, 0, 300 * mib);
+    assert.equal((await registryRoom(u.id, u.name)).left, 700 * mib);
+    zotMetrics = metrics(1000);
+    const full = await startDeploy(u, id, sha);
+    await full.run();
+    assert.match((await getDeployment(u.id, full.id))!.log, /Platz für Images ist voll \(1\.0 von 1\.0 GiB/);
+  } finally {
+    delete process.env.SHIPLI_REGISTRY_INSTANCES;
+    [gateLog, buildStatus, zotMetrics] = ['', { succeeded: 1 }, ''];
+  }
 });
 
 // das Löschen im Cluster dauert; ein Deploy, der in dieser Zeit beginnt (Push, zweiter Tab, MCP), legte die App sonst nach

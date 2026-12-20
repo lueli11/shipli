@@ -15,6 +15,7 @@ import {
 } from '@kubernetes/client-node';
 import { quotaManifests, type Limits } from './limits.ts';
 import { parseQuantity } from './metrics.ts';
+import { GATE_PORT, PUSH_GATE, readGateLog } from './push-gate.ts';
 
 const registryPush = process.env.SHIPLI_REGISTRY_PUSH ?? process.env.SHIPLI_REGISTRY ?? 'k3d-shipli-registry:5000';
 const config = {
@@ -30,6 +31,8 @@ const config = {
   railpackFrontend: 'ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc',
   buildkitImage: 'moby/buildkit:v0.35.0-rootless@sha256:5987568f92dafbfb679879de59c1cd8d26597f5f6635c314e166164e2615870c',
   alpineImage: 'alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f',
+  // dasselbe wie im Dockerfile, die Nodes haben es meist schon
+  nodeImage: 'node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5',
 };
 
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/; // kein "--", damit "<projekt>--<user>" eindeutig bleibt
@@ -53,6 +56,8 @@ export type DeployInput = {
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
   replicas?: number; // 1 = einzeln (Standard), 2 = Cluster: zwei Pods auf verschiedenen Nodes
   build?: Build; // ohne: Railpack
+  uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
+  onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
   database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
@@ -175,6 +180,8 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
       '--local', 'dockerfile=/work/plan',
     ];
   const envFrom = [{ secretRef: { name: secrets.env } }];
+  // BuildKit spricht mit dem Wächter im selben Pod statt mit zot (src/push-gate.ts)
+  const gates = registries.map((_, i) => `127.0.0.1:${GATE_PORT + i}`);
   const prepareResources = { requests: { cpu: '100m', memory: '128Mi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '1', memory: '512Mi', 'ephemeral-storage': '2Gi' } };
   return {
     apiVersion: 'batch/v1',
@@ -196,8 +203,7 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             // das rootless-Image vergibt IDs ab 100000, im User-Namespace des Pods gibt es nur 0–65535 (deploy/shipli.yaml)
             { name: 'ids', configMap: { name: 'buildkit-ids' } },
             { name: 'buildkit', emptyDir: { sizeLimit: '10Gi' } },
-            // zot-Konto des Users (scripts/zot-sync.ts), darf nur <user>/** schreiben: ein präparierter Build kann
-            // es lesen, kommt damit aber nicht an Images und Build-Cache anderer User
+            // zot-Konto des Users (scripts/zot-sync.ts), darf nur <user>/** schreiben; nur für den Wächter
             { name: 'zot', secret: { secretName: `zot-push-${user}`, items: [{ key: '.dockerconfigjson', path: 'config.json' }] } },
           ],
           // Werte nur als Env, nie ins Skript eingesetzt: keine Shell-Injection über Repo-URL oder Variablen
@@ -228,6 +234,26 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               ],
               volumeMounts: [{ name: 'work', mountPath: '/work' }],
             }]),
+            {
+              name: 'push',
+              // läuft neben dem Build weiter und endet mit ihm
+              restartPolicy: 'Always',
+              image: config.nodeImage,
+              command: ['node', '-e', PUSH_GATE],
+              env: [
+                { name: 'TARGETS', value: registries.join(' ') },
+                { name: 'REPO', value: `${user}/${project}` },
+                { name: 'SHA', value: sha },
+                { name: 'LIMIT', value: String(input.uploadLimit ?? input.limits.storage_limit * 2 ** 20) },
+              ],
+              startupProbe: {
+                exec: { command: ['node', '-e', `require('node:net').connect(${GATE_PORT}, '127.0.0.1', () => process.exit(0)).on('error', () => process.exit(1))`] },
+                periodSeconds: 1, timeoutSeconds: 5, failureThreshold: 60,
+              },
+              resources: { requests: { cpu: '50m', memory: '64Mi', 'ephemeral-storage': '16Mi' }, limits: { cpu: '1', memory: '256Mi', 'ephemeral-storage': '64Mi' } },
+              securityContext: { runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] }, seccompProfile: { type: 'RuntimeDefault' } },
+              volumeMounts: [{ name: 'zot', mountPath: '/zot', readOnly: true }],
+            },
           ],
           containers: [{
             name: 'build',
@@ -245,13 +271,13 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               ...(keys.length && !docker ? ['--opt', `build-arg:secrets-hash=${envHash(env)}`] : []),
               // shortcut: registry.insecure erlaubt HTTP, nötig für zot ohne TLS; mit TLS-zot entfernen
               // mehrere Namen in Anführungszeichen (CSV), dasselbe Image an jede Registry-Instanz
-              '--output', `type=image,"name=${registries.map((r) => imageOf(r, user, project, sha)).join(',')}",push=true,registry.insecure=true`,
+              '--output', `type=image,"name=${gates.map((r) => imageOf(r, user, project, sha)).join(',')}",push=true,registry.insecure=true`,
               // BuildKit-State ist ein emptyDir, also Cache pro Projekt in zot; mode=max behält auch die Zwischenschritte (yarn install)
               // Cache nur an die erste erreichbare Instanz: der Abgleich nimmt buildcache aus (src/zot-sync.ts), über den
               // Service zot landete er zufällig mal hier, mal dort, und jeder zweite Build fand ihn nicht
               // ignore-error: bricht nur der Cache-Upload ab, ist das Image trotzdem da und der Deploy gültig
-              '--export-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},mode=max,registry.insecure=true,ignore-error=true`,
-              '--import-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},registry.insecure=true`,
+              '--export-cache', `type=registry,ref=${cacheOf(gates[0], user, project)},mode=max,registry.insecure=true,ignore-error=true`,
+              '--import-cache', `type=registry,ref=${cacheOf(gates[0], user, project)},registry.insecure=true`,
             ],
             // Platte: beide Volumes (12Gi) zählen mit, dazu 2Gi für den Container selbst; ohne Limit schriebe ein Build
             // neben den Volumes die Node voll, samt den Daten der anderen
@@ -269,7 +295,6 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             volumeMounts: [
               { name: 'work', mountPath: '/work', readOnly: true },
               { name: 'buildkit', mountPath: '/home/user/.local/share/buildkit' },
-              { name: 'zot', mountPath: '/home/user/.docker', readOnly: true },
               { name: 'ids', mountPath: '/etc/subuid', subPath: 'subuid', readOnly: true },
               { name: 'ids', mountPath: '/etc/subgid', subPath: 'subgid', readOnly: true },
             ],
@@ -436,6 +461,23 @@ export function crashMessage(t: { reason?: string; exitCode?: number } | undefin
   return `Die App stürzt beim Start ab${t?.exitCode !== undefined ? ` (Exit-Code ${t.exitCode})` : ''}. Im Log der App steht, warum.`;
 }
 
+/**
+ * Belegter Platz eines Users in zot, von der volleren Instanz. Gemessen auf der Platte, zählt also auch alte Images,
+ * Build-Cache und abgebrochene Uploads. undefined: keine Instanz liefert die Zahl (zot ohne Metriken, z. B. k3d).
+ */
+export async function registryBytes(user: string): Promise<number | undefined> {
+  const auth = process.env.SHIPLI_REGISTRY_READ_AUTH;
+  const hosts = (process.env.SHIPLI_REGISTRY_INSTANCES ?? '').split(/\s+/).filter(Boolean);
+  const sizes = await Promise.all(hosts.map(async (host) => {
+    const res = await fetch(`http://${host}/metrics`, { headers: auth ? { Authorization: `Basic ${Buffer.from(auth).toString('base64')}` } : {}, signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return void console.warn(`Platz in zot: ${host} antwortet ${res.status}`);
+    const lines = [...(await res.text()).matchAll(/^zot_repo_storage_bytes\{repo="([^"/]+)\/[^"]*"\} (\S+)$/gm)];
+    return lines.length ? lines.reduce((n, [, owner, bytes]) => n + (owner === user ? Number(bytes) : 0), 0) : undefined;
+  }).map((p) => p.catch((err) => void console.warn(`Platz in zot: ${(err as Error).message}`))));
+  const known = sizes.filter((n) => n !== undefined);
+  return known.length ? Math.max(...known) : undefined;
+}
+
 /** Grösse eines Images in zot (komprimiert): Layer plus Config, bei einem Index die Summe aller Manifeste. Gemeinsame Basis-Layer zählen pro Projekt. */
 export async function imageBytes(user: string, project: string, sha: string): Promise<number> {
   const base = process.env.SHIPLI_REGISTRY_API ?? `http://${config.registryPush}`;
@@ -561,7 +603,12 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     const s = (await batch.readNamespacedJob({ name: jobName, namespace: ns })).status;
     return s?.succeeded ? 'ok' : s?.failed ? 'failed' : undefined;
   });
-  if (status !== 'ok') throw new Error('Build fehlgeschlagen, Details im Log oben');
+  const gate = readGateLog(await core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 }).catch((err) => (console.warn(`Wächter von ${podName}: ${(err as Error).message}`), '')));
+  input.onUpload?.(gate.bytes);
+  if (status !== 'ok') {
+    if (gate.full) throw new Error(`Das Image braucht mehr Platz, als du noch frei hast (${((input.uploadLimit ?? 0) / 2 ** 30).toFixed(1)} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.`);
+    throw new Error('Build fehlgeschlagen, Details im Log oben');
+  }
   const digest = digestOf(containerState(await core.readNamespacedPod({ name: podName, namespace: ns }), 'build')?.terminated?.message);
   if (!digest) throw new Error('Build ohne Digest');
   return digest;

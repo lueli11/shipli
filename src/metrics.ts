@@ -2,6 +2,7 @@ import https from 'node:https';
 import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
 import type { ReservedSql } from 'postgres';
 import { sql } from './db.ts';
+import { watchBackups } from './backup.ts';
 import { imageBytesOf } from './limits.ts';
 
 // Messwerte kommen nur aus /stats/summary der Kubelets (wie Dokploys Sammler, aber ohne Docker-Socket).
@@ -184,6 +185,8 @@ export function startCollector(): void {
   let lastError = '';
   const run = () => leading().then(async (lead) => {
     if (!lead) return { nodes: 0, pods: 0, errors: [] };
+    // nicht abwarten: ein hängender Mailserver soll die Messung nicht anhalten
+    void watchBackups(kc);
     // dynamisch: projects.ts hängt über deploy.ts an dieser Datei
     await (await import('./projects.ts')).failStaleDeploys();
     return collect(kc);

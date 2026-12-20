@@ -432,6 +432,21 @@ export const EN: Record<string, string> = {
   'Im Cluster ist gerade kein Platz für deinen Ordner. Frag den Admin.': 'The cluster has no room for your folder right now. Ask the admin.',
   'Abgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.': 'Cancelled: the Shipli replica that ran the deploy no longer responds. Just deploy again.',
 
+  // Backup-Alarm (src/backup.ts)
+  'Dump der Shipli-Datenbank': 'Dump of the Shipli database',
+  'Stündliches Backup aller Volumes': 'Hourly backup of all volumes',
+  'Tägliches Backup aller Volumes': 'Daily backup of all volumes',
+  '{0}: fehlt im Cluster': '{0}: missing in the cluster',
+  '{0}: kein Erfolg seit {1}': '{0}: no success since {1}',
+  'Stand der Backups lässt sich nicht lesen seit {0}': 'The state of the backups cannot be read since {0}',
+  'Die Backups wurden noch nie geprüft': 'The backups have never been checked',
+  'Die Prüfung der Backups steht seit {0}': 'The check of the backups has not run since {0}',
+  'Shipli: Backup ausgeblieben': 'Shipli: backup missing',
+  'Shipli: Backups laufen wieder': 'Shipli: backups are working again',
+  'Alle Backups von Shipli waren wieder erfolgreich.': 'All Shipli backups succeeded again.',
+  'Bei den Backups von Shipli stimmt etwas nicht:\n\n{0}\n\nDiese Mail kommt einmal am Tag, bis es behoben ist.':
+    'Something is wrong with the Shipli backups:\n\n{0}\n\nThis mail comes once a day until it is fixed.',
+
   // Schritte im Build-Log
   'Registry-Instanz {0} nicht erreichbar, sie holt das Image später nach': 'Registry instance {0} not reachable, it will fetch the image later',
   'Commit {0} von {1}': 'Commit {0} of {1}',

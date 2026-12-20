@@ -119,11 +119,11 @@ export const checkDns = async (name: string) => dnsLight(await Promise.all(RESOL
 // Ohne ihn übernimmt ein User fremde Domains, die schon auf Shipli zeigen: www-CNAME oder Wildcard einer Domain eines
 // anderen Users, ein liegen gelassener Eintrag, Cloudflare-Proxy
 
-/** TXT _shipli.<name> oder auf einer übergeordneten Domain: wer b.ch hat, hat auch www.b.ch. */
-export function proofNames(name: string): string[] {
-  const labels = name.split('.');
-  return labels.slice(0, -1).map((_, i) => `_shipli.${labels.slice(i).join('.')}`);
-}
+/**
+ * TXT _shipli.<name>, für www.b.ch auch _shipli.b.ch. Nicht auf anderen übergeordneten Domains: bei geteilten
+ * (z. B. FreeDNS) übernähme sonst, wer dort _shipli.<geteilte Domain> anlegen darf, die Domains aller anderen.
+ */
+export const proofNames = (name: string): string[] => [`_shipli.${name}`, ...(/^www\..+\./.test(name) ? [`_shipli.${name.slice(4)}`] : [])];
 
 async function hasProof(name: string, token: string): Promise<boolean> {
   const found = await Promise.all(proofNames(name).flatMap((n) => RESOLVERS.map((r) => doh(r, n, 'TXT').catch(() => []))));

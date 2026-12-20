@@ -29,6 +29,17 @@ test('fertige Meldungen mit Werten', () => {
   assert.equal(translator('de')('{0} von {1} Nodes bereit', 1, 3), '1 von 3 Nodes bereit');
 });
 
+// t() läuft ohne Login über fremden Text (/login?error=…). Als Regex mit mehreren Platzhaltern wuchs die Zeit kubisch:
+// 14 000 Zeichen hielten den ganzen Server 12 s an
+test('präparierter Text hält den Server nicht an', () => {
+  const start = performance.now();
+  for (const text of [' ·  von '.repeat(1750), ' muss zwischen  und '.repeat(700), 'App startet nicht: '.repeat(50_000), `▸ ${' ·  von '.repeat(50_000)}`]) {
+    en(text);
+    translateLog(text, en);
+  }
+  assert.ok(performance.now() - start < 1000, `${Math.round(performance.now() - start)} ms`);
+});
+
 test('Build-Log: nur Zeilen von Shipli', () => {
   assert.equal(translateLog('▸ Image bauen\nImage bauen\n✖ Build ohne Digest\n▸ Läuft nach 1:05 min: http://a.b\n', en),
     '▸ Building the image\nImage bauen\n✖ Build without digest\n▸ Running after 1:05 min: http://a.b\n');

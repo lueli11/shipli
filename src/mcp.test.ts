@@ -178,11 +178,21 @@ test('Build-Log steht als fremder Inhalt im Block', db, async () => {
 });
 
 test('Rate-Limit greift beim 61. Aufruf in einer Minute', db, async () => {
-  const { token } = await newUser('rate');
+  const { user, token } = await newUser('rate');
   for (let i = 0; i < RATE; i++) assert.ok(!(await call(token, 'list_projects')).error);
   const r = await call(token, 'list_projects');
   assert.ok(r.error);
   assert.match(r.text, /Too many calls/);
+  // sonst schreibt ein gedrosselter Token weiter bei jedem Aufruf in die Datenbank
+  const [{ n }] = await sql`SELECT count(*)::int AS n FROM mcp_audit a JOIN api_tokens t ON t.id = a.token_id WHERE t.user_id = ${user.id}`;
+  assert.equal(n, RATE);
+});
+
+test('Audit-Log speichert keine beliebig langen Eingaben', db, async () => {
+  const { user, token } = await newUser('audit');
+  assert.ok((await call(token, 'create_project', { name: 'app', repo: 'x'.repeat(3_000_000) })).error);
+  const [a] = await sql<{ error: string }[]>`SELECT error FROM mcp_audit a JOIN api_tokens t ON t.id = a.token_id WHERE t.user_id = ${user.id}`;
+  assert.ok(a.error.startsWith('Repo "xxx') && a.error.length <= 500, `${a.error.length} Zeichen gespeichert`);
 });
 
 test('Antworten und Logs werden gekürzt', () => {

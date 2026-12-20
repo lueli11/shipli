@@ -191,6 +191,8 @@ CREATE TABLE IF NOT EXISTS login_failures (
   at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS login_failures_key_at ON login_failures (key, at);
+-- ein Versuch zählt schon, bevor er geprüft wird (gleichzeitige Anfragen); klappt er, wird genau diese Zeile gelöscht
+ALTER TABLE login_failures ADD COLUMN IF NOT EXISTS id bigserial;
 
 -- Lebenszeichen der Replika, die den Deploy ausführt; bleibt es aus (Node weg), gilt der Deploy nach 2 min als abgebrochen
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS alive_at timestamptz NOT NULL DEFAULT now();
@@ -209,3 +211,14 @@ CREATE TABLE IF NOT EXISTS project_databases (
   env_name text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- gesperrt vom Admin: kein Login, keine Tokens, keine Deploys, die Apps stehen; Daten und Einstellungen bleiben
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at timestamptz;
+
+-- was Builds nach zot geladen haben, ohne dass ein Image daraus wurde (src/limits.ts, registryRoom)
+CREATE TABLE IF NOT EXISTS registry_uploads (
+  user_id int NOT NULL REFERENCES users ON DELETE CASCADE,
+  at timestamptz NOT NULL DEFAULT now(),
+  bytes bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS registry_uploads_user ON registry_uploads (user_id, at);

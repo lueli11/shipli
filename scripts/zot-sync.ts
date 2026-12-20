@@ -2,7 +2,7 @@
 // Im Cluster: Deployment zot-sync in deploy/shipli.yaml.
 import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
 import { sql } from '../src/db.ts';
-import { buildAccounts, dockerConfig, instanceConfig, passwordFromDockerConfig, pushSecret, syncAuth, zotInstance } from '../src/zot-sync.ts';
+import { buildAccounts, dockerConfig, instanceConfig, orphansOf, passwordFromDockerConfig, pushSecret, syncAuth, zotInstance } from '../src/zot-sync.ts';
 
 const kc = new KubeConfig();
 kc.loadFromDefault();
@@ -13,12 +13,22 @@ if (!system.release || !system.puller) throw new Error('ZOT_RELEASE_PASSWORD und
 const decode = (v?: string) => (v ? Buffer.from(v, 'base64').toString() : '');
 const is404 = (err: unknown) => (err as { code?: number }).code === 404;
 
+// Repos gelöschter Projekte; bleibt stehen, wenn eine Instanz nicht antwortet: sonst wechselte die Konfiguration bei
+// jedem Aussetzer hin und her
+let orphans: string[] = [];
 // gelöschte User, deren Images noch in zot liegen; purgeImages() füllt die Liste, sync() gibt release dort das Löschrecht
 let purge: string[] = [];
 
 async function sync() {
+  // Katalog vor der DB: ein Repo darin hatte sein Projekt schon, als die Abfrage kam
+  const repos = await Promise.all([0, 1].map(catalog)).then((r) => r.flat(), () => undefined);
+  const deployed = [...await sql<{ repo: string; shas: string[] }[]>`
+    SELECT u.name || '/' || p.name AS repo, ARRAY(
+      SELECT sha FROM deployments WHERE project_id = p.id AND status = 'done' AND sha IS NOT NULL GROUP BY sha ORDER BY max(id) DESC LIMIT 3) AS shas
+    FROM projects p JOIN users u ON u.id = p.user_id ORDER BY 1`];
   const users = (await sql<{ name: string }[]>`
     SELECT name FROM users UNION SELECT name FROM invites WHERE used_at IS NULL AND expires_at > now() ORDER BY 1`).map((r) => r.name);
+  if (repos) orphans = orphansOf(repos, deployed.map((d) => d.repo), users);
   const secrets = (await core.listNamespacedSecret({ namespace: 'shipli-builds', labelSelector: 'shipli/zot-push=true' })).items;
   const known = new Map<string, string>();
   for (const s of secrets) {
@@ -30,15 +40,15 @@ async function sync() {
 
   const files: Record<string, string> = {
     htpasswd: acc.htpasswd,
-    'config-0.json': instanceConfig(acc.config, 0),
-    'config-1.json': instanceConfig(acc.config, 1),
+    'config-0.json': instanceConfig(acc.config, 0, { deployed, orphans }),
+    'config-1.json': instanceConfig(acc.config, 1, { deployed, orphans }),
     'sync-auth.json': syncAuth(system.puller),
   };
   if (Object.entries(files).some(([k, v]) => decode(current?.data?.[k]) !== v) || current?.data?.['config.json'] === undefined) {
     // config.json: für das zot vor Dezember 2026 (eine Instanz, Helm-Chart), bis infra/manifests/zot.yaml es ablöst
     const body = { metadata: { name: 'zot-zugang', namespace: 'zot' }, stringData: { ...files, 'config.json': acc.config } };
     await (current ? core.replaceNamespacedSecret({ name: 'zot-zugang', namespace: 'zot', body }) : core.createNamespacedSecret({ namespace: 'zot', body }));
-    console.log(`zot-Konten: release, puller, ${users.map((u) => `u-${u}`).join(', ')}`);
+    console.log(`zot-Konten: release, puller, ${users.map((u) => `u-${u}`).join(', ')}${orphans.length ? `; Images gelöschter Projekte, werden entfernt: ${orphans.join(', ')}` : ''}`);
   }
   // zot kennt ein neues Konto erst, wenn das Kubelet zot-zugang nachgeladen hat (bis etwa 1 min)
   const pushJson = new Map(secrets.map((s) => [s.metadata!.name!, decode(s.data?.['.dockerconfigjson'])]));

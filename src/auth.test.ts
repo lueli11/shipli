@@ -2,7 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { acceptInvite, changePassword, clientIp, createApiToken, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userByApiToken, userBySession, verifyPassword } from './auth.ts';
+import { acceptInvite, changePassword, checkPassword, clientIp, createApiToken, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userByApiToken, userBySession, verifyPassword } from './auth.ts';
 import { concurrentBuilds, createProject, deploysAhead, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush, startPending } from './projects.ts';
 import { sql } from './db.ts';
 
@@ -118,9 +118,9 @@ test('Warteschlange: ältere offene Deploys kommen zuerst, fertige und tote zäh
   assert.deepEqual(await ahead(deps[2]), []);
 });
 
-test('SHIPLI_CONCURRENT_BUILDS: leer oder unsinnig heisst ohne Grenze', () => {
+test('SHIPLI_CONCURRENT_BUILDS: leer oder unsinnig heisst höchstens zwei', () => {
   const before = process.env.SHIPLI_CONCURRENT_BUILDS;
-  for (const [value, want] of [['1', 1], ['2', 2], ['', Infinity], ['0', Infinity], ['-1', Infinity], ['abc', Infinity]] as const) {
+  for (const [value, want] of [['1', 1], ['3', 3], ['', 2], ['0', 2], ['-1', 2], ['abc', 2]] as const) {
     process.env.SHIPLI_CONCURRENT_BUILDS = value;
     assert.equal(concurrentBuilds(), want, value);
   }
@@ -193,6 +193,74 @@ test('Login-Sperre pro IP: viele E-Mails von derselben IP', db, async () => {
   await assert.rejects(login(`t${suffix}-spray-neu@example.com`, 'egal-egal', ip), /Zu viele/);
   // andere IP ist nicht betroffen
   assert.equal(await login(`t${suffix}-spray-neu@example.com`, 'egal-egal', '198.51.100.7'), undefined);
+});
+
+// ein einzelner Anschluss bekommt bei IPv6 ein ganzes /64, also beliebig viele Adressen
+test('Login-Sperre pro IP: IPv6 zählt pro /64', db, async () => {
+  const net = `2001:db8:${randomBytes(2).toString('hex')}:0`;
+  for (let i = 0; i < 30; i++) await login(`t${suffix}-v6-${i}@example.com`, 'falsch-falsch', `${net}:${i}::1`);
+  await assert.rejects(login(`t${suffix}-v6-x@example.com`, 'falsch-falsch', `${net.slice(0, -2)}::99`), /Zu viele/);
+  assert.equal(await login(`t${suffix}-v6-x@example.com`, 'falsch-falsch', `${net.slice(0, -1)}1::1`), undefined);
+  await sql`DELETE FROM login_failures WHERE key LIKE 'ip:2001:db8:%'`;
+});
+
+// zählte die Sperre erst nach der Prüfung, kämen gleichzeitige Anfragen alle an ihr vorbei
+test('Login-Sperre hält auch gleichzeitige Versuche auf, ein richtiger Login zählt nicht', db, async () => {
+  const name = `t${suffix}-parallel`;
+  const email = `${name}@example.com`;
+  const user = (await userBySession(await acceptInvite(await createInvite(email, name), 'langes-passwort')))!;
+  for (let i = 0; i < 12; i++) assert.ok(await login(email, 'langes-passwort'));
+  const tried = await Promise.allSettled(Array.from({ length: 40 }, () => login(email, 'falsches-passwort')));
+  assert.ok(tried.filter((r) => r.status === 'fulfilled').length <= 10, `${tried.filter((r) => r.status === 'fulfilled').length} Versuche geprüft`);
+  await sql`DELETE FROM login_failures WHERE key = ${email}`;
+  const checked = await Promise.allSettled(Array.from({ length: 40 }, () => checkPassword(user, 'falsches-passwort')));
+  assert.ok(checked.filter((r) => r.status === 'rejected' && /falsch/.test(r.reason.message)).length <= 10);
+});
+
+// schnellster von fünf Läufen, damit ein ausgelasteter Rechner den Vergleich nicht verfälscht
+async function fastest(run: () => Promise<unknown>): Promise<number> {
+  let best = Infinity;
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    await run().catch(() => {});
+    best = Math.min(best, performance.now() - start);
+  }
+  return best;
+}
+
+test('Antwortzeit beim Login verrät nicht, ob es die E-Mail gibt', db, async () => {
+  const name = `t${suffix}-zeit`;
+  await acceptInvite(await createInvite(`${name}@example.com`, name), 'langes-passwort');
+  const known = await fastest(() => login(`${name}@example.com`, 'falsches-passwort'));
+  const unknown = await fastest(() => login(`${name}-gibt-es-nicht@example.com`, 'falsches-passwort'));
+  assert.ok(unknown > known / 2, `unbekannt ${unknown.toFixed(1)} ms, bekannt ${known.toFixed(1)} ms`);
+});
+
+test('Erfundene Einladungen kosten keine Rechenzeit', db, async () => {
+  const hash = await fastest(() => hashPassword('langes-passwort'));
+  const invite = await fastest(() => acceptInvite('erfunden', 'langes-passwort'));
+  assert.ok(invite < hash / 2, `Einladung ${invite.toFixed(1)} ms, Hash ${hash.toFixed(1)} ms`);
+});
+
+test('Überlange E-Mail wird sofort abgelehnt', db, async () => {
+  const long = 'a@' + '.'.repeat(60_000) + '@';
+  const start = performance.now();
+  await assert.rejects(createInvite(long, `t${suffix}-lang`), /ungültig/);
+  assert.equal(await login(`${randomBytes(4000).toString('hex')}@example.com`, 'falsches-passwort'), undefined);
+  assert.ok(performance.now() - start < 500, `${Math.round(performance.now() - start)} ms`);
+});
+
+test('Registrierung: gleichzeitige Versuche kommen nicht an der Drossel vorbei', db, async () => {
+  await sql`DELETE FROM login_failures WHERE key = 'reg:192.0.2.9'`;
+  const before = await getRegistration();
+  try {
+    await setRegistration('email', true);
+    const sent = await Promise.allSettled(Array.from({ length: 20 }, (_, i) =>
+      register({ email: `t${suffix}-viele${i}@example.com`, name: `t${suffix}-viele${i}`, password: '' }, '192.0.2.9')));
+    assert.ok(sent.filter((r) => r.status === 'fulfilled').length <= 5, `${sent.filter((r) => r.status === 'fulfilled').length} Mails`);
+  } finally {
+    await setRegistration(before, true);
+  }
 });
 
 test('Registrierung folgt der Einstellung im Admin', db, async () => {

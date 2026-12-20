@@ -30,9 +30,13 @@ test('www-Variante kommt dazu, in beide Richtungen', () => {
   assert.deepEqual(withWww('www.example.ch'), ['www.example.ch', 'example.ch']);
 });
 
-test('TXT-Nachweis gilt auf der Domain selbst und jeder übergeordneten, nie auf der TLD allein', () => {
+test('TXT-Nachweis gilt nur auf der Domain selbst, für www auch auf der ohne', () => {
   assert.deepEqual(proofNames('example.ch'), ['_shipli.example.ch']);
-  assert.deepEqual(proofNames('www.shop.example.co.uk'), ['_shipli.www.shop.example.co.uk', '_shipli.shop.example.co.uk', '_shipli.example.co.uk', '_shipli.co.uk']);
+  assert.deepEqual(proofNames('www.example.ch'), ['_shipli.www.example.ch', '_shipli.example.ch']);
+  assert.deepEqual(proofNames('www.ch'), ['_shipli.www.ch'], 'nie auf der TLD allein');
+  // geteilte Domain: wer _shipli.geteilt.org hat, bekommt die Namen der anderen darunter nicht
+  assert.deepEqual(proofNames('anna.geteilt.org'), ['_shipli.anna.geteilt.org']);
+  assert.deepEqual(proofNames('www.shop.example.co.uk'), ['_shipli.www.shop.example.co.uk', '_shipli.shop.example.co.uk']);
 });
 
 test('Cloudflare-IPs werden erkannt', () => {
@@ -176,6 +180,8 @@ test('Fremde Domain: nur mit TXT-Nachweis übernehmbar', db, async (t) => {
   });
 
   await assert.rejects(addDomains(b.id, pb, [squat]), (err: Error) => err.message.includes(`TXT _shipli.${squat} → ${token}`));
+  txt = ['_shipli.example.ch'];
+  await assert.rejects(addDomains(b.id, pb, [squat]), /schon verwendet/, 'Nachweis auf der übergeordneten Domain reicht nicht');
   txt = [`_shipli.${squat}`];
   await assert.rejects(addDomains(b.id, pb, [verified]), /schon verwendet/, 'Nachweis gilt nur für die eigene Domain');
   await addDomains(b.id, pb, [squat]);

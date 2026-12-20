@@ -23,7 +23,8 @@ targets=("$ZOT")
 if k -n zot get deploy zot-0 zot-1 >/dev/null 2>&1; then
   targets=()
   for i in 0 1; do
-    k -n zot port-forward "deploy/zot-$i" "1550$i:5000" >/dev/null 2>&1 &
+    # direkt statt über k(): das liefe in einer Subshell, und der trap unten liesse kubectl selbst weiterlaufen
+    kubectl -n zot port-forward "deploy/zot-$i" "1550$i:5000" >/dev/null 2>&1 &
     trap 'rm -rf "$tmp"; kill $(jobs -p) 2>/dev/null || true' EXIT
     # bis 15 s auf den Port-Forward warten
     up=0; for _ in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://127.0.0.1:1550$i/v2/" || true)" = 401 ] && { up=1; break; }; sleep 0.5; done
@@ -32,9 +33,9 @@ if k -n zot get deploy zot-0 zot-1 >/dev/null 2>&1; then
   done
   [ ${#targets[@]} -gt 0 ] || { echo "Keine zot-Instanz erreichbar" >&2; exit 1; }
 fi
-(umask 077; for t in "${targets[@]}"; do printf '"%s":{"auth":"%s"}\n' "$t" "$(printf %s "$ZOT_AUTH" | base64 -w0)"; done | paste -sd, | sed 's/.*/{"auths":{&}}/' > "$tmp/auth.json")
+(umask 077; for t in "${targets[@]}"; do printf '"%s":{"auth":"%s"}\n' "$t" "$(printf %s "$ZOT_AUTH" | base64 -w0)"; done | paste -sd, - | sed 's/.*/{"auths":{&}}/' > "$tmp/auth.json")
 for t in "${targets[@]}"; do
-  docker run --rm --network host -v "$tmp:/work:ro" quay.io/skopeo/stable:v1.20.0 \
+  docker run --rm --network host -v "$tmp:/work:ro" quay.io/skopeo/stable:v1.20.0@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4 \
     copy --dest-tls-verify=false --authfile /work/auth.json docker-archive:/work/image.tar "docker://$t/shipli/app:$tag" >/dev/null
 done
 digest=$(zot_curl -fsSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \

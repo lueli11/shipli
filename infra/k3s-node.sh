@@ -13,8 +13,17 @@ run() { ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "ubuntu@$ip" "$
 # Token nur per stdin, nie in argv oder Logs
 secret k3s-token | run 'sudo install -d -m 700 /etc/rancher/k3s && sudo tee /etc/rancher/k3s/token >/dev/null && sudo chmod 600 /etc/rancher/k3s/token'
 
+# Secrets in etcd und seinen Snapshots verschlüsseln. Alle Server müssen dieselbe Einstellung haben, sonst startet k3s
+# nicht: ein Cluster von vor Dezember 2026 bleibt, wie er ist, bis man es dort einschaltet (README, „Encrypt secrets“)
+from=$ip; [ "$mode" = init ] || from=$first
+encrypt=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "ubuntu@$from" \
+  'sudo test -d /var/lib/rancher/k3s/server/cred && ! sudo test -s /var/lib/rancher/k3s/server/cred/encryption-config.json && echo false || echo true')
+
 {
   echo "node-ip: $ip"
+  echo "secrets-encryption: $encrypt"
+  # eine App mit endlos vielen Prozessen nimmt sonst der ganzen Node die PIDs weg
+  echo "kubelet-arg: [pod-max-pids=4096]"
   echo "tls-san: [$SHIPLI_API_VIP]"
   # Pods eines toten Nodes nach 30 s statt 5 min woanders neu starten (alles läuft nur einmal)
   echo "kube-apiserver-arg: [default-not-ready-toleration-seconds=30, default-unreachable-toleration-seconds=30]"

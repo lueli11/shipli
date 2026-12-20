@@ -1,6 +1,6 @@
 import { CoreV1Api, KubeConfig, KubernetesObjectApi, type KubernetesObject } from '@kubernetes/client-node';
 import { sql } from './db.ts';
-import { apply, labels, namespaceOf } from './deploy.ts';
+import { apply, labels, namespaceOf, registryBytes } from './deploy.ts';
 
 /** Grenzen eines Users: CPU in Millicores (garantiert, kurz bis 4×), RAM und Speicher in MiB. */
 export type Limits = { cpu_limit: number; memory_limit: number; storage_limit: number; max_projects: number; volume_limit: number };
@@ -105,4 +105,29 @@ export async function checkStorage(userId: number): Promise<void> {
   if ((await imageBytesOf(userId)) >= storage_limit * 2 ** 20) {
     throw new Error(`Dein Speicher (${(storage_limit / 1024).toFixed(1)} GiB) ist voll. Lösche ein Projekt oder frag den Admin nach mehr.`);
   }
+}
+
+/**
+ * Platz eines Users in zot: belegt (gemessen) und frei, beides in Bytes. Uploads, aus denen kein Image wurde, misst zot
+ * erst beim nächsten Aufräumen (stündlich, src/zot-config.json); bis dahin zählt registry_uploads.
+ * shortcut: baut ein User zwei Projekte gleichzeitig, gilt der freie Platz für jeden der beiden.
+ */
+export async function registryRoom(userId: number, user: string): Promise<{ stored: number; left: number }> {
+  const { storage_limit } = await getLimits(userId);
+  const [{ lost }] = await sql<{ lost: string }[]>`
+    SELECT coalesce(sum(bytes), 0) AS lost FROM registry_uploads WHERE user_id = ${userId} AND at > now() - interval '3 hours'`;
+  const stored = (await registryBytes(user)) ?? 0;
+  const used = stored + Number(lost);
+  const left = storage_limit * 2 ** 20 - used;
+  if (left <= 0) {
+    throw new Error(`Dein Platz für Images ist voll (${(used / 2 ** 30).toFixed(1)} von ${(storage_limit / 1024).toFixed(1)} GiB, samt alten Versionen und Build-Cache). Lösche ein Projekt, seine Images sind nach etwa einem Tag weg, oder frag den Admin nach mehr.`);
+  }
+  return { stored, left };
+}
+
+/** Nach einem Build: was er hochgeladen hat und zot noch nicht misst. Sonst füllten abgebrochene Uploads die Platte. */
+export async function countLostUploads(userId: number, user: string, storedBefore: number, uploaded: number): Promise<void> {
+  const lost = Math.round(storedBefore + uploaded - ((await registryBytes(user)) ?? 0));
+  await sql`DELETE FROM registry_uploads WHERE at < now() - interval '3 hours'`;
+  if (uploaded > 0 && lost > 0) await sql`INSERT INTO registry_uploads (user_id, bytes) VALUES (${userId}, ${Math.min(lost, uploaded)})`;
 }

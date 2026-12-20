@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { Transform } from 'node:stream';
 import {
   BatchV1Api,
   CoreV1Api,
@@ -15,6 +15,7 @@ import {
 } from '@kubernetes/client-node';
 import { quotaManifests, type Limits } from './limits.ts';
 import { parseQuantity } from './metrics.ts';
+import { GATE_PORT, PUSH_GATE, readGateLog } from './push-gate.ts';
 
 const registryPush = process.env.SHIPLI_REGISTRY_PUSH ?? process.env.SHIPLI_REGISTRY ?? 'k3d-shipli-registry:5000';
 const config = {
@@ -24,7 +25,14 @@ const config = {
   domain: process.env.SHIPLI_DOMAIN ?? '127.0.0.1.sslip.io',
   buildNamespace: 'shipli-builds',
   railpackVersion: 'v0.43.0',
-  buildkitImage: 'moby/buildkit:v0.35.0-rootless',
+  // alles, was Builds von aussen holen, per Prüfsumme: ein Tag kann jemand nachträglich austauschen. Beim Aktualisieren
+  // Version und Prüfsumme zusammen ändern (die vom Index: docker buildx imagetools inspect <image>)
+  railpackSha256: '248a8f60f36854aabed6124113631078a802de3461660855fc4de9c26065c1fb',
+  railpackFrontend: 'ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc',
+  buildkitImage: 'moby/buildkit:v0.35.0-rootless@sha256:5987568f92dafbfb679879de59c1cd8d26597f5f6635c314e166164e2615870c',
+  alpineImage: 'alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f',
+  // dasselbe wie im Dockerfile, die Nodes haben es meist schon
+  nodeImage: 'node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5',
 };
 
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/; // kein "--", damit "<projekt>--<user>" eindeutig bleibt
@@ -48,6 +56,8 @@ export type DeployInput = {
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
   replicas?: number; // 1 = einzeln (Standard), 2 = Cluster: zwei Pods auf verschiedenen Nodes
   build?: Build; // ohne: Railpack
+  uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
+  onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
   database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
@@ -95,7 +105,7 @@ export function validate({ user, project, repo, env = {}, build, replicas = 1, v
   if (replicas !== 1 && replicas !== 2) throw new Error('Betriebsart: einzeln oder Cluster');
   if (replicas > 1 && volume) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht');
   validateName('Projekt', project);
-  if (!REPO.test(repo)) throw new Error(`Repo "${repo}": nur https://github.com/<owner>/<repo>`);
+  if (repo.length > 200 || !REPO.test(repo)) throw new Error(`Repo "${repo}": nur https://github.com/<owner>/<repo>`);
   Object.keys(env).forEach(validateEnvKey);
   if (build) validateBuild(build);
 }
@@ -124,8 +134,9 @@ export const labels = (user: string, project?: string) => ({
   ...(project && { 'shipli/project': project }),
 });
 
-const PREPARE = `
-apk add --no-cache git curl >/dev/null
+// Nur hier gibt es den Git-Token, und hier läuft nichts aus dem Repo
+const CLONE = `
+apk add --no-cache git >/dev/null
 git init -q /work/src && cd /work/src
 if [ -n "\${SHIPLI_GIT_TOKEN:-}" ]; then
   git config http.extraHeader "Authorization: Basic $(printf 'x-access-token:%s' "$SHIPLI_GIT_TOKEN" | base64 | tr -d '\\n')"
@@ -133,16 +144,21 @@ fi
 git fetch -q --depth 1 "$REPO" "$SHA" && git checkout -q FETCH_HEAD
 # .git enthält Zeitstempel (und den Token) und würde sonst bei jedem Build den Cache für "copy /app" brechen
 rm -rf .git
-if [ -z "$SHIPLI_DOCKERFILE" ]; then
+if [ -n "$SHIPLI_DOCKERFILE" ] && [ ! -f "$SHIPLI_DOCKERFILE" ]; then
+  echo "✖ $SHIPLI_DOCKERFILE gibt es im Repo nicht"; exit 1
+fi
+`;
+
+const PREPARE = `
+apk add --no-cache curl >/dev/null
 # shortcut: nur x86_64, für arm64-Nodes die Architektur aus uname ableiten
-curl -fsSL "https://github.com/railwayapp/railpack/releases/download/$RAILPACK_VERSION/railpack-$RAILPACK_VERSION-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /usr/local/bin railpack
+curl -fsSL -o /tmp/railpack.tar.gz "https://github.com/railwayapp/railpack/releases/download/$RAILPACK_VERSION/railpack-$RAILPACK_VERSION-x86_64-unknown-linux-musl.tar.gz"
+echo "$RAILPACK_SHA256  /tmp/railpack.tar.gz" | sha256sum -c -s
+tar -xzf /tmp/railpack.tar.gz -C /usr/local/bin railpack
 mkdir -p /work/plan
 set --
 for k in $SHIPLI_ENV_KEYS; do set -- "$@" --env "$k=$(printenv "$k")"; done
 railpack prepare /work/src --plan-out /work/plan/railpack-plan.json "$@"
-elif [ ! -f "/work/src/$SHIPLI_DOCKERFILE" ]; then
-  echo "✖ $SHIPLI_DOCKERFILE gibt es im Repo nicht"; exit 1
-fi
 `;
 
 export function buildJob(input: DeployInput, sha: string, secrets: { env: string; git?: string }, registries = [config.registryPush]) {
@@ -159,11 +175,14 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
     ]
     : [
       '--frontend=gateway.v0',
-      '--opt', `source=ghcr.io/railwayapp/railpack-frontend:${config.railpackVersion}`,
+      '--opt', `source=${config.railpackFrontend}`,
       '--local', 'context=/work/src',
       '--local', 'dockerfile=/work/plan',
     ];
   const envFrom = [{ secretRef: { name: secrets.env } }];
+  // BuildKit spricht mit dem Wächter im selben Pod statt mit zot (src/push-gate.ts)
+  const gates = registries.map((_, i) => `127.0.0.1:${GATE_PORT + i}`);
+  const prepareResources = { requests: { cpu: '100m', memory: '128Mi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '1', memory: '512Mi', 'ephemeral-storage': '2Gi' } };
   return {
     apiVersion: 'batch/v1',
     kind: 'Job',
@@ -184,27 +203,58 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             // das rootless-Image vergibt IDs ab 100000, im User-Namespace des Pods gibt es nur 0–65535 (deploy/shipli.yaml)
             { name: 'ids', configMap: { name: 'buildkit-ids' } },
             { name: 'buildkit', emptyDir: { sizeLimit: '10Gi' } },
-            // zot-Konto des Users (scripts/zot-sync.ts), darf nur <user>/** schreiben: ein präparierter Build kann
-            // es lesen, kommt damit aber nicht an Images und Build-Cache anderer User
+            // zot-Konto des Users (scripts/zot-sync.ts), darf nur <user>/** schreiben; nur für den Wächter
             { name: 'zot', secret: { secretName: `zot-push-${user}`, items: [{ key: '.dockerconfigjson', path: 'config.json' }] } },
           ],
-          initContainers: [{
-            name: 'prepare',
-            image: 'alpine:3.22',
-            command: ['sh', '-euc', PREPARE],
-            resources: { requests: { cpu: '100m', memory: '128Mi' }, limits: { cpu: '1', memory: '512Mi' } },
-            envFrom,
-            // Werte nur als Env, nie ins Skript eingesetzt: keine Shell-Injection über Repo-URL oder Variablen
-            env: [
-              { name: 'REPO', value: repo },
-              { name: 'SHA', value: sha },
-              { name: 'RAILPACK_VERSION', value: config.railpackVersion },
-              { name: 'SHIPLI_ENV_KEYS', value: keys.join(' ') },
-              { name: 'SHIPLI_DOCKERFILE', value: docker?.file ?? '' },
-              ...(secrets.git ? [{ name: 'SHIPLI_GIT_TOKEN', valueFrom: { secretKeyRef: { name: secrets.git, key: 'token' } } }] : []),
-            ],
-            volumeMounts: [{ name: 'work', mountPath: '/work' }],
-          }],
+          // Werte nur als Env, nie ins Skript eingesetzt: keine Shell-Injection über Repo-URL oder Variablen
+          initContainers: [
+            {
+              name: 'clone',
+              image: config.alpineImage,
+              command: ['sh', '-euc', CLONE],
+              resources: prepareResources,
+              env: [
+                { name: 'REPO', value: repo },
+                { name: 'SHA', value: sha },
+                { name: 'SHIPLI_DOCKERFILE', value: docker?.file ?? '' },
+                ...(secrets.git ? [{ name: 'SHIPLI_GIT_TOKEN', valueFrom: { secretKeyRef: { name: secrets.git, key: 'token' } } }] : []),
+              ],
+              volumeMounts: [{ name: 'work', mountPath: '/work' }],
+            },
+            ...(docker ? [] : [{
+              name: 'prepare',
+              image: config.alpineImage,
+              command: ['sh', '-euc', PREPARE],
+              resources: prepareResources,
+              envFrom,
+              env: [
+                { name: 'RAILPACK_VERSION', value: config.railpackVersion },
+                { name: 'RAILPACK_SHA256', value: config.railpackSha256 },
+                { name: 'SHIPLI_ENV_KEYS', value: keys.join(' ') },
+              ],
+              volumeMounts: [{ name: 'work', mountPath: '/work' }],
+            }]),
+            {
+              name: 'push',
+              // läuft neben dem Build weiter und endet mit ihm
+              restartPolicy: 'Always',
+              image: config.nodeImage,
+              command: ['node', '-e', PUSH_GATE],
+              env: [
+                { name: 'TARGETS', value: registries.join(' ') },
+                { name: 'REPO', value: `${user}/${project}` },
+                { name: 'SHA', value: sha },
+                { name: 'LIMIT', value: String(input.uploadLimit ?? input.limits.storage_limit * 2 ** 20) },
+              ],
+              startupProbe: {
+                exec: { command: ['node', '-e', `require('node:net').connect(${GATE_PORT}, '127.0.0.1', () => process.exit(0)).on('error', () => process.exit(1))`] },
+                periodSeconds: 1, timeoutSeconds: 5, failureThreshold: 60,
+              },
+              resources: { requests: { cpu: '50m', memory: '64Mi', 'ephemeral-storage': '16Mi' }, limits: { cpu: '1', memory: '256Mi', 'ephemeral-storage': '64Mi' } },
+              securityContext: { runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ['ALL'] }, seccompProfile: { type: 'RuntimeDefault' } },
+              volumeMounts: [{ name: 'zot', mountPath: '/zot', readOnly: true }],
+            },
+          ],
           containers: [{
             name: 'build',
             image: config.buildkitImage,
@@ -221,15 +271,17 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
               ...(keys.length && !docker ? ['--opt', `build-arg:secrets-hash=${envHash(env)}`] : []),
               // shortcut: registry.insecure erlaubt HTTP, nötig für zot ohne TLS; mit TLS-zot entfernen
               // mehrere Namen in Anführungszeichen (CSV), dasselbe Image an jede Registry-Instanz
-              '--output', `type=image,"name=${registries.map((r) => imageOf(r, user, project, sha)).join(',')}",push=true,registry.insecure=true`,
+              '--output', `type=image,"name=${gates.map((r) => imageOf(r, user, project, sha)).join(',')}",push=true,registry.insecure=true`,
               // BuildKit-State ist ein emptyDir, also Cache pro Projekt in zot; mode=max behält auch die Zwischenschritte (yarn install)
               // Cache nur an die erste erreichbare Instanz: der Abgleich nimmt buildcache aus (src/zot-sync.ts), über den
               // Service zot landete er zufällig mal hier, mal dort, und jeder zweite Build fand ihn nicht
               // ignore-error: bricht nur der Cache-Upload ab, ist das Image trotzdem da und der Deploy gültig
-              '--export-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},mode=max,registry.insecure=true,ignore-error=true`,
-              '--import-cache', `type=registry,ref=${cacheOf(registries[0], user, project)},registry.insecure=true`,
+              '--export-cache', `type=registry,ref=${cacheOf(gates[0], user, project)},mode=max,registry.insecure=true,ignore-error=true`,
+              '--import-cache', `type=registry,ref=${cacheOf(gates[0], user, project)},registry.insecure=true`,
             ],
-            resources: { requests: { cpu: '500m', memory: '1Gi' }, limits: { cpu: '2', memory: '3Gi' } },
+            // Platte: beide Volumes (12Gi) zählen mit, dazu 2Gi für den Container selbst; ohne Limit schriebe ein Build
+            // neben den Volumes die Node voll, samt den Daten der anderen
+            resources: { requests: { cpu: '500m', memory: '1Gi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '2', memory: '3Gi', 'ephemeral-storage': '14Gi' } },
             // der Git-Token bleibt draussen: ohne Prozess-Sandbox könnten Build-Schritte die Umgebung von buildkitd lesen
             envFrom,
             env: [{ name: 'BUILDKITD_FLAGS', value: '--oci-worker-no-process-sandbox' }, { name: 'SHIPLI_BUILD_ARGS', value: docker ? keys.join(' ') : '' }],
@@ -243,7 +295,6 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             volumeMounts: [
               { name: 'work', mountPath: '/work', readOnly: true },
               { name: 'buildkit', mountPath: '/home/user/.local/share/buildkit' },
-              { name: 'zot', mountPath: '/home/user/.docker', readOnly: true },
               { name: 'ids', mountPath: '/etc/subuid', subPath: 'subuid', readOnly: true },
               { name: 'ids', mountPath: '/etc/subgid', subPath: 'subgid', readOnly: true },
             ],
@@ -410,6 +461,23 @@ export function crashMessage(t: { reason?: string; exitCode?: number } | undefin
   return `Die App stürzt beim Start ab${t?.exitCode !== undefined ? ` (Exit-Code ${t.exitCode})` : ''}. Im Log der App steht, warum.`;
 }
 
+/**
+ * Belegter Platz eines Users in zot, von der volleren Instanz. Gemessen auf der Platte, zählt also auch alte Images,
+ * Build-Cache und abgebrochene Uploads. undefined: keine Instanz liefert die Zahl (zot ohne Metriken, z. B. k3d).
+ */
+export async function registryBytes(user: string): Promise<number | undefined> {
+  const auth = process.env.SHIPLI_REGISTRY_READ_AUTH;
+  const hosts = (process.env.SHIPLI_REGISTRY_INSTANCES ?? '').split(/\s+/).filter(Boolean);
+  const sizes = await Promise.all(hosts.map(async (host) => {
+    const res = await fetch(`http://${host}/metrics`, { headers: auth ? { Authorization: `Basic ${Buffer.from(auth).toString('base64')}` } : {}, signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return void console.warn(`Platz in zot: ${host} antwortet ${res.status}`);
+    const lines = [...(await res.text()).matchAll(/^zot_repo_storage_bytes\{repo="([^"/]+)\/[^"]*"\} (\S+)$/gm)];
+    return lines.length ? lines.reduce((n, [, owner, bytes]) => n + (owner === user ? Number(bytes) : 0), 0) : undefined;
+  }).map((p) => p.catch((err) => void console.warn(`Platz in zot: ${(err as Error).message}`))));
+  const known = sizes.filter((n) => n !== undefined);
+  return known.length ? Math.max(...known) : undefined;
+}
+
 /** Grösse eines Images in zot (komprimiert): Layer plus Config, bei einem Index die Summe aller Manifeste. Gemeinsame Basis-Layer zählen pro Projekt. */
 export async function imageBytes(user: string, project: string, sha: string): Promise<number> {
   const base = process.env.SHIPLI_REGISTRY_API ?? `http://${config.registryPush}`;
@@ -456,6 +524,36 @@ const containerState = (pod: V1Pod, name: string) =>
 export const apply = (objects: KubernetesObjectApi, obj: KubernetesObject) =>
   objects.patch(obj, undefined, undefined, 'shipli', true, PatchStrategy.ServerSideApply);
 
+const LOG_HEAD = 2 ** 20;
+const LOG_TAIL = 2 ** 18;
+
+/**
+ * Log eines Build-Containers: der Anfang (1 MiB) sofort, vom Rest nur das Ende (256 KiB), dort steht die Ursache eines
+ * Fehlers. Das Log schreibt der Code im Repo, ohne Grenze füllte er den Speicher und die Datenbank von Shipli.
+ */
+function clipLog(): Transform {
+  let room = LOG_HEAD;
+  let dropped = 0;
+  let tail = Buffer.alloc(0);
+  return new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      const head = chunk.subarray(0, room);
+      room -= head.length;
+      if (head.length < chunk.length) tail = Buffer.concat([tail, chunk.subarray(head.length)]);
+      // erst ab dem Doppelten kürzen, sonst kopiert jedes Stück das ganze Ende
+      if (tail.length > 2 * LOG_TAIL) {
+        dropped += tail.length - LOG_TAIL;
+        tail = tail.subarray(-LOG_TAIL);
+      }
+      cb(null, head);
+    },
+    flush(cb) {
+      if (dropped) this.push(`\n${STEP}Log gekürzt, ${Math.ceil(dropped / 2 ** 20)} MB ausgelassen\n`);
+      cb(null, tail);
+    },
+  });
+}
+
 /** Meldet Longhorn das Volume als ausgefallen (alle Kopien weg)? Ohne Longhorn (k3d) oder ohne Leserecht: nein. */
 async function volumeFaulted(objects: KubernetesObjectApi, name?: string): Promise<boolean> {
   if (!name) return false;
@@ -493,25 +591,31 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   const podName = await waitFor('Build-Pod', 60_000, async () =>
     (await core.listNamespacedPod({ namespace: ns, labelSelector: `job-name=${jobName}` })).items[0]?.metadata?.name);
 
-  for (const container of ['prepare', 'build']) {
-    out.write(container === 'prepare' ? `${STEP}Code holen und Build planen\n` : `\n${STEP}Image bauen\n`);
+  const steps: Record<string, string> = { clone: `${STEP}Code holen\n`, prepare: `${STEP}Build planen\n`, build: `\n${STEP}Image bauen\n` };
+  for (const container of ['clone', ...(input.build?.type === 'dockerfile' ? [] : ['prepare']), 'build']) {
+    out.write(steps[container]);
     const state = await waitFor(`Container ${container}`, 300_000, async () => {
       const s = containerState(await core.readNamespacedPod({ name: podName, namespace: ns }), container);
       return s?.running || s?.terminated ? s : undefined;
     });
-    const stream = new PassThrough();
+    const stream = clipLog();
     stream.pipe(out, { end: false });
     const done = new Promise((r) => stream.on('end', r));
     await new Log(kc).log(ns, podName, container, stream, { follow: true });
     await done;
-    if (container === 'prepare' && state.terminated && state.terminated.exitCode !== 0) break;
+    if (container !== 'build' && state.terminated && state.terminated.exitCode !== 0) break;
   }
 
   const status = await waitFor('Build-Ende', 900_000, async () => {
     const s = (await batch.readNamespacedJob({ name: jobName, namespace: ns })).status;
     return s?.succeeded ? 'ok' : s?.failed ? 'failed' : undefined;
   });
-  if (status !== 'ok') throw new Error('Build fehlgeschlagen, Details im Log oben');
+  const gate = readGateLog(await core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 }).catch((err) => (console.warn(`Wächter von ${podName}: ${(err as Error).message}`), '')));
+  input.onUpload?.(gate.bytes);
+  if (status !== 'ok') {
+    if (gate.full) throw new Error(`Das Image braucht mehr Platz, als du noch frei hast (${((input.uploadLimit ?? 0) / 2 ** 30).toFixed(1)} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.`);
+    throw new Error('Build fehlgeschlagen, Details im Log oben');
+  }
   const digest = digestOf(containerState(await core.readNamespacedPod({ name: podName, namespace: ns }), 'build')?.terminated?.message);
   if (!digest) throw new Error('Build ohne Digest');
   return digest;
@@ -606,14 +710,14 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   return { url, sha };
 }
 
-/** Stoppen (0) oder wieder starten (1 oder 2 Pods); Service, Route, Ordner und Image bleiben. */
-export async function scaleApp(user: string, project: string, replicas: number): Promise<void> {
+/** Stoppen (0) oder wieder starten (1 oder 2 Pods); Service, Route, Ordner und Image bleiben. false: noch nie deployt. */
+export async function scaleApp(user: string, project: string, replicas: number): Promise<boolean> {
   const kc = new KubeConfig();
   kc.loadFromDefault();
-  await kc.makeApiClient(AppsV1Api).patchNamespacedDeployment({
+  return kc.makeApiClient(AppsV1Api).patchNamespacedDeployment({
     name: project, namespace: namespaceOf(user), body: [{ op: 'replace', path: '/spec/replicas', value: replicas }],
-  }).catch((err) => {
-    if ((err as { code?: number }).code === 404) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
+  }).then(() => true, (err) => {
+    if ((err as { code?: number }).code === 404) return false;
     throw err;
   });
 }

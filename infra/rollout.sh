@@ -88,4 +88,9 @@ for _ in $(seq 1 12); do
 done
 zot=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "http://$first:30500/v2/" || true)
 [ "$ui" = 200 ] && [ "$zot" = 401 ] || { echo "After the rollout: interface $ui (expected 200), zot without login $zot (expected 401)" >&2; exit 1; }
+# Variablen und GitHub-Schlüssel verschlüsseln, die noch im Klartext in der Datenbank stehen (vor Dezember 2026): erst
+# wenn der alte Pod ganz weg ist (zwei Replikas), er könnte sie nicht mehr lesen. Ältere Images kennen das Skript nicht
+pods() { k -n shipli-system get pod -l app=shipli --sort-by=.metadata.creationTimestamp -o name; }
+for _ in $(seq 1 12); do [ "$(pods | wc -l)" -le 2 ] && break; sleep 5; done
+k -n shipli-system exec "$(pods | tail -1)" -- sh -c '[ ! -f scripts/seal.ts ] || node scripts/seal.ts'
 echo "Shipli is running with $image"

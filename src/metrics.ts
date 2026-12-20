@@ -2,6 +2,7 @@ import https from 'node:https';
 import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
 import type { ReservedSql } from 'postgres';
 import { sql } from './db.ts';
+import { watchBackups } from './backup.ts';
 import { volumeOf } from './deploy.ts';
 import { imageBytesOf } from './limits.ts';
 
@@ -196,6 +197,8 @@ export function startCollector(): void {
   let lastError = '';
   const run = () => leading().then(async (lead) => {
     if (!lead) return { nodes: 0, pods: 0, errors: [] };
+    // nicht abwarten: ein hängender Mailserver soll die Messung nicht anhalten
+    void watchBackups(kc);
     // dynamisch: projects.ts hängt über deploy.ts an dieser Datei
     const { failStaleDeploys, resumePending } = await import('./projects.ts');
     await failStaleDeploys();

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, createVerify, generateKeyPairSync } from 'node:crypto';
-import { appJwt, manifest, verifySignature } from './github.ts';
+import { appJwt, manifest, signedBody, verifySignature } from './github.ts';
 
 test('Webhook-Signatur: richtig, falsch, fehlt', () => {
   const body = '{"ref":"refs/heads/main"}';
@@ -11,6 +11,25 @@ test('Webhook-Signatur: richtig, falsch, fehlt', () => {
   assert.equal(verifySignature('geheim', body + ' ', good), false);
   assert.equal(verifySignature('geheim', body, null), false);
   assert.equal(verifySignature('geheim', body, 'sha256=abc'), false);
+});
+
+// die Route ist von aussen ohne Konto erreichbar: 400 MB an eine erfundene App füllten vorher den Speicher des Pods
+test('Webhook liest ohne bekannte App nichts und sonst höchstens so viel, wie GitHub schickt', async () => {
+  let read = 0;
+  const hook = (signature?: string, body?: string) => new Request('https://shipli.example.com/api/github/webhook', {
+    method: 'POST',
+    headers: signature ? { 'x-hub-signature-256': signature } : {},
+    body: body ?? new ReadableStream({ pull(c) { read += 1024; c.enqueue(new Uint8Array(1024)); } }),
+    duplex: 'half',
+  } as RequestInit);
+  assert.equal(await signedBody(hook('sha256=x'), undefined), undefined);
+  assert.ok(read <= 1024, `${read} Bytes gelesen`);
+  assert.equal(await signedBody(hook('sha256=x'), 'geheim', 10_000), undefined);
+  assert.ok(read < 20_000, `${read} Bytes gelesen`);
+  const body = '{"name":"Zürich"}';
+  const good = `sha256=${createHmac('sha256', 'geheim').update(body).digest('hex')}`;
+  assert.equal(await signedBody(hook(good, body), 'geheim'), body);
+  assert.equal(await signedBody(hook(good, `${body} `), 'geheim'), undefined);
 });
 
 test('App-JWT ist mit dem privaten Schlüssel signiert und kurz gültig', () => {

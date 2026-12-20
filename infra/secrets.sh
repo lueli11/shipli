@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Legt die Secrets an, die deploy/shipli.yaml braucht. Wiederholbar: shipli-db und shipli-admin nur, wenn sie fehlen
-# (Postgres behält sein erstes Passwort), zot-konten und zot-read immer aus dem Konfig-Ordner (infra/env.sh).
+# Legt die Secrets an, die deploy/shipli.yaml braucht. Wiederholbar: shipli-db, shipli-admin und shipli-daten nur, wenn sie
+# fehlen (Postgres behält sein erstes Passwort), zot-konten und zot-read immer aus dem Konfig-Ordner (infra/env.sh).
 # Werte nur per stdin an kubectl, nie in argv.
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
@@ -24,4 +24,8 @@ for ns in shipli-system shipli-builds; do k get ns "$ns" >/dev/null 2>&1 || k cr
   # Shipli liest damit die Imagegrösse für „Nutzung“
   sec zot-read shipli-system "auth=puller:$(secret zot-puller)"
 } | k apply -f - >/dev/null
+# Schlüssel für die Werte in der Datenbank (src/crypt.ts): nur anlegen, nie ersetzen. Mit einem neuen wäre alles unlesbar,
+# was der alte verschlüsselt hat. Fehlt er im Konfig-Ordner, kommt er aus dem Cluster dorthin zurück
+if missing shipli-daten shipli-system; then sec shipli-daten shipli-system "key=$(secret data-key)" | k create -f - >/dev/null
+elif [ ! -s "$state/data-key" ]; then (umask 077; k -n shipli-system get secret shipli-daten -o jsonpath='{.data.key}' | base64 -d > "$state/data-key"); fi
 echo "Secrets in shipli-system are up to date"

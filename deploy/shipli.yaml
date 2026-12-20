@@ -101,6 +101,39 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: shipli-api-adressen }
 subjects: [{ kind: ServiceAccount, name: shipli, namespace: shipli-system }]
 ---
+# Backup-Alarm (src/backup.ts): letzter Erfolg des Dumps und der Backups von Longhorn, nur lesen und nur diese Objekte
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shipli-backup-stand
+  namespace: shipli-system
+rules:
+  - { apiGroups: [batch], resources: [cronjobs], resourceNames: [shipli-db-dump], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shipli-backup-stand
+  namespace: shipli-system
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: shipli-backup-stand }
+subjects: [{ kind: ServiceAccount, name: shipli, namespace: shipli-system }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shipli-backup-stand
+  namespace: longhorn-system
+rules:
+  - { apiGroups: [batch], resources: [cronjobs], resourceNames: [stuendlich, taeglich], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shipli-backup-stand
+  namespace: longhorn-system
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: shipli-backup-stand }
+subjects: [{ kind: ServiceAccount, name: shipli, namespace: shipli-system }]
+---
 # Zustand der Volumes lesen: ein Deploy meldet damit einen ausgefallenen Ordner, der Backup-Wächter fehlende Backups
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -203,6 +236,9 @@ spec:
             - { name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: shipli-db, key: password } } }
             # shipli-db-rw zeigt immer auf den aktuellen Primary (CloudNativePG, deploy/db.yaml)
             - { name: DATABASE_URL, value: "postgres://shipli:$(DB_PASSWORD)@shipli-db-rw:5432/shipli" }
+            # Schlüssel für Variablen und GitHub-Schlüssel in der Datenbank (src/crypt.ts)
+            - name: SHIPLI_DATA_KEY
+              valueFrom: { secretKeyRef: { name: shipli-daten, key: key, optional: true } }
             - { name: SHIPLI_APP_URL, value: "https://${SHIPLI_HOST}" }
             - { name: SHIPLI_DOMAIN, value: "${SHIPLI_DOMAIN}" }
             - { name: SHIPLI_DOMAIN_SCHEME, value: "${SHIPLI_DOMAIN_SCHEME}" }
@@ -220,7 +256,10 @@ spec:
             # Leserecht in zot für die Imagegrösse unter „Nutzung“; ohne Secret fehlt nur diese Zahl
             - name: SHIPLI_REGISTRY_READ_AUTH
               valueFrom: { secretKeyRef: { name: zot-read, key: auth, optional: true } }
-            # Mailversand für Registrierung mit Bestätigung; ohne Secret bleibt nur Einladung oder offene Registrierung
+            # mit Ziel prüft Shipli alle zehn Minuten, ob die Backups klappen (src/backup.ts)
+            - { name: SHIPLI_BACKUP_TARGET, value: "${SHIPLI_BACKUP_TARGET}" }
+            # Mailversand für Backup-Alarm und Registrierung mit Bestätigung; ohne Secret steht der Alarm nur in der
+            # Oberfläche, und es bleibt nur Einladung oder offene Registrierung
             - name: SHIPLI_SMTP_URL
               valueFrom: { secretKeyRef: { name: shipli-smtp, key: url, optional: true } }
             - name: SHIPLI_MAIL_FROM

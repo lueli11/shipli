@@ -4,7 +4,7 @@
     "rootDirectory": "/var/lib/registry",
     "gc": true,
     "gcDelay": "1h",
-    "gcInterval": "24h",
+    "gcInterval": "1h",
     "retention": {
       "dryRun": false,
       "delay": "24h",
@@ -42,6 +42,11 @@
       "failDelay": 1
     },
     "accessControl": {
+      "metrics": {
+        "users": [
+          "puller"
+        ]
+      },
       "repositories": {
         "**": {
           "policies": [
@@ -78,6 +83,14 @@
             }
           ]
         }
+      }
+    }
+  },
+  "extensions": {
+    "metrics": {
+      "enable": true,
+      "prometheus": {
+        "path": "/metrics"
       }
     }
   },

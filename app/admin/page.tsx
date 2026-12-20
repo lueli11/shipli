@@ -2,7 +2,7 @@ import { notFound } from 'next/navigation';
 import { getRegistration, listUsers } from '../../src/auth.ts';
 import { mailReady } from '../../src/mail.ts';
 import { folders, usage } from '../../src/metrics.ts';
-import { setLimitsAction, setRegistrationAction } from '../actions.ts';
+import { deleteUserAction, setLimitsAction, setRegistrationAction, suspendUserAction } from '../actions.ts';
 import { requireUser } from '../session.ts';
 import { PageHead } from '../page-head.tsx';
 import { Submit } from '../submit.tsx';
@@ -10,7 +10,7 @@ import { UsageBar, cores, gb } from '../usage-bar.tsx';
 import { InviteForm } from './invite-form.tsx';
 import { getT } from '../i18n.ts';
 
-export default async function Admin({ searchParams }: { searchParams: Promise<{ error?: string; in?: string; saved?: string; warn?: string }> }) {
+export default async function Admin({ searchParams }: { searchParams: Promise<{ error?: string; in?: string; saved?: string; warn?: string; user?: string }> }) {
   const t = await getT();
   const user = await requireUser();
   // 404 statt 403: Nicht-Admins sollen nicht erfahren, dass es die Seite gibt
@@ -22,6 +22,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
   return (
     <main>
       <PageHead icon="account" color="var(--t-project)" title={t('User')} question={t('{0} User, {1} Projekte', users.length, total)} />
+      {q.saved === 'geloescht' && <p className="notice-ok mb-3" role="status">{t('Konto gelöscht.')}</p>}
       <div className="mb-3"><InviteForm /></div>
       <section id="registrierung" className="card mb-3 grid gap-3 p-4">
         <h2 className="font-display text-lg font-extrabold">{t('Registrierung')}</h2>
@@ -48,6 +49,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <span className="font-display text-lg font-extrabold">{u.name}</span>
                 {u.is_admin && <span className="chip">Admin</span>}
+                {u.suspended_at && <span className="chip">{t('gesperrt seit {0}', u.suspended_at.toLocaleDateString(t.locale))}</span>}
                 <span className="min-w-0 flex-1 truncate text-sm text-muted">{u.email}</span>
                 <span className="text-sm text-muted">{t('seit')} {u.created_at.toLocaleDateString(t.locale)}</span>
               </div>
@@ -64,6 +66,8 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
               {q.saved === String(u.id) && (q.warn
                 ? <p className="notice-warn" role="status">{t('Gespeichert.')} {t(q.warn)}</p>
                 : <p className="notice-ok" role="status">{t('Gespeichert und im Cluster angewendet.')}</p>)}
+              {q.user === String(u.id) && q.saved === 'gesperrt' && <p className="notice-ok" role="status">{t('Konto gesperrt, alle Apps sind gestoppt.')}</p>}
+              {q.user === String(u.id) && q.saved === 'entsperrt' && <p className="notice-ok" role="status">{t('Konto entsperrt, die Apps starten wieder.')}</p>}
               <form action={setLimitsAction} className="grid grid-cols-2 gap-3 sm:grid-cols-6 sm:items-end">
                 <input type="hidden" name="userId" value={u.id} />
                 <label className="field"><span>{t('CPU (Kerne)')}</span><input name="cpu" type="number" step="any" min="0.1" max="16" defaultValue={use.cpu_limit / 1000} required /></label>
@@ -73,6 +77,28 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                 <label className="field"><span>{t('Projekte')}</span><input name="projects" type="number" step="1" min="0" max="100" defaultValue={use.max_projects} required /></label>
                 <Submit className="btn" busy={t('Speichert …')}>{t('Grenzen speichern')}</Submit>
               </form>
+              {u.id !== user.id && (
+                <details className="border-t-2 border-line pt-3">
+                  <summary className="label cursor-pointer">{t('Konto sperren oder löschen')}</summary>
+                  <form action={suspendUserAction} className="mt-3 flex flex-wrap items-center gap-3">
+                    <input type="hidden" name="userId" value={u.id} />
+                    <input type="hidden" name="suspend" value={u.suspended_at ? '0' : '1'} />
+                    <Submit className="btn" busy={t('Speichert …')}>{u.suspended_at ? t('Entsperren') : t('Sperren')}</Submit>
+                    <span className="min-w-52 flex-1 text-sm text-muted">{u.suspended_at
+                      ? t('Login und Tokens gehen wieder, und die Apps, die vorher liefen, starten.')
+                      : t('Kein Login, keine Tokens und keine Deploys mehr, alle Apps stoppen. Daten und Einstellungen bleiben.')}</span>
+                  </form>
+                  <form action={deleteUserAction} className="mt-4 flex flex-wrap items-end gap-3 border-t-2 border-line pt-4">
+                    <input type="hidden" name="userId" value={u.id} />
+                    <p className="w-full text-sm text-muted">{t('Löscht alle Projekte mit Apps, Domains, Variablen, Ordnern und Datenbanken, dazu das Konto. Lässt sich nicht rückgängig machen.')}</p>
+                    <label className="field min-w-44 flex-1"><span>{t('Zum Bestätigen')} <strong className="text-ink">{u.name}</strong> {t('eintippen')}</span>
+                      <input name="confirm" required autoComplete="off" spellCheck={false} />
+                    </label>
+                    <label className="field min-w-44 flex-1"><span>{t('Dein eigenes Passwort')}</span><input name="password" type="password" autoComplete="current-password" required /></label>
+                    <Submit className="btn-primary danger" busy={t('Wird gelöscht …')}>{t('Konto löschen')}</Submit>
+                  </form>
+                </details>
+              )}
             </li>
           );
         })}

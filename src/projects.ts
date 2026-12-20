@@ -1,10 +1,12 @@
 import { Writable } from 'node:stream';
+import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
 import { deploy, FAIL, STEP, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { githubApp, installationToken } from './github.ts';
+import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, type User } from './auth.ts';
-import { checkStorage, getLimits } from './limits.ts';
+import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
 import { allocatedMib, getDatabase, refreshDbPolicy } from './databases.ts';
 
 // Jede Abfrage filtert nach user_id: das ist die Grenze zwischen den Usern (bei Kubero fehlte genau das)
@@ -58,31 +60,90 @@ export async function createProject(user: User, name: string, repo: string, repl
   }
 }
 
+/** Ein laufender Build würde die App nach dem Löschen wieder anlegen. */
+async function refuseBuilding(db: typeof sql | TransactionSql, userId: number, projectId: number | null = null): Promise<void> {
+  const [building] = await db`SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id
+    WHERE p.user_id = ${userId} AND p.id = coalesce(${projectId}::int, p.id) AND d.status = 'building' AND d.alive_at > now() - interval '2 minutes'`;
+  if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
+}
+
 export async function deleteProject(user: User, projectId: number, confirm: string): Promise<void> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   if (confirm.trim() !== project.name) throw new Error(`Zum Löschen genau "${project.name}" eintippen`);
-  // ein laufender Build würde die App nach dem Löschen wieder anlegen
-  const [building] = await sql`SELECT 1 FROM deployments WHERE project_id = ${projectId} AND status = 'building'
-    AND alive_at > now() - interval '2 minutes'`;
-  if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
+  await refuseBuilding(sql, user.id, projectId);
   // zuerst im Cluster: schlägt das fehl, bleibt das Projekt in der Liste und Löschen lässt sich wiederholen
   for (const d of await listDomains(user.id, projectId)) await deleteDomainObjects(user.name, project.name, d);
   await removeApp(user.name, project.name);
-  await sql`DELETE FROM projects WHERE id = ${projectId} AND user_id = ${user.id}`;
+  await sql.begin(async (tx) => {
+    // nochmals prüfen, inzwischen kann ein Deploy begonnen haben; FOR UPDATE: ab hier beginnt keiner mehr
+    await tx`SELECT id FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+    await refuseBuilding(tx, user.id, projectId);
+    await tx`DELETE FROM projects WHERE id = ${projectId} AND user_id = ${user.id}`;
+  });
 }
 
 export async function deleteAccount(user: User, password: string, confirm: string): Promise<void> {
   if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
   await checkPassword(user, password);
-  const [building] = await sql`SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id
-    WHERE p.user_id = ${user.id} AND d.status = 'building' AND d.alive_at > now() - interval '2 minutes'`;
-  if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
+  await removeAccount(user);
+}
+
+/** Ein Admin löscht das Konto eines anderen, mit seinem eigenen Passwort. */
+export async function deleteUser(admin: User, userId: number, password: string, confirm: string): Promise<void> {
+  const user = await sql.begin((tx) => otherUser(tx, admin, userId));
+  if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
+  await checkPassword(admin, password);
+  await removeAccount(user, (tx) => otherUser(tx, admin, userId));
+  console.log(`Konto ${user.name} gelöscht von ${admin.name}`);
+}
+
+/**
+ * Konto, über das der Admin bestimmt, nie sein eigenes. FOR UPDATE auf alle Admins: zwei, die sich gleichzeitig
+ * sperren, kommen nacheinander dran, und der zweite ist dann keiner mehr. So bleibt immer ein Admin übrig.
+ */
+async function otherUser(tx: TransactionSql, admin: User, userId: number): Promise<User> {
+  const admins = await tx<{ id: number; suspended_at: Date | null }[]>`SELECT id, suspended_at FROM users WHERE is_admin ORDER BY id FOR UPDATE`;
+  if (!admins.some((a) => a.id === admin.id && !a.suspended_at)) throw new Error('Das darf nur ein Admin');
+  if (userId === admin.id) throw new Error('Dein eigenes Konto verwaltest du unter „Konto“');
+  const [user] = isId(userId) ? await tx<User[]>`SELECT id, email, name FROM users WHERE id = ${userId}` : [];
+  if (!user) throw new Error('User nicht gefunden');
+  return user;
+}
+
+const isSuspended = async (userId: number) => (await sql`SELECT 1 FROM users WHERE id = ${userId} AND suspended_at IS NOT NULL`).length > 0;
+
+/** Sperren: kein Login, keine Tokens, keine Deploys, alle Apps stehen. Entsperren startet, was vorher lief. */
+export async function setSuspended(admin: User, userId: number, suspended: boolean): Promise<void> {
+  const user = await sql.begin(async (tx) => {
+    const u = await otherUser(tx, admin, userId);
+    await tx`UPDATE users SET suspended_at = ${suspended ? new Date() : null} WHERE id = ${u.id}`;
+    if (suspended) await tx`DELETE FROM sessions WHERE user_id = ${u.id}`;
+    return u;
+  });
+  console.log(`Konto ${user.name} ${suspended ? 'gesperrt' : 'entsperrt'} von ${admin.name}`);
+  // erst die Sperre, dann die Apps: ein Deploy, der noch läuft, sieht sie am Ende und stoppt seine App selbst (runDeploy)
+  const projects = await sql<{ name: string; replicas: number }[]>`SELECT name, replicas FROM projects WHERE user_id = ${user.id} AND NOT stopped`;
+  const results = await Promise.allSettled(projects.map((p) => scaleApp(user.name, p.name, suspended ? 0 : p.replicas)));
+  const failed = projects.filter((_, i) => results[i].status === 'rejected').map((p) => p.name);
+  if (failed.length) throw new Error(suspended
+    ? `Das Konto ist gesperrt, aber diese Apps liessen sich nicht stoppen: ${failed.join(', ')}. Entsperre und sperre es nochmals.`
+    : `Das Konto ist entsperrt, aber diese Apps liessen sich nicht starten: ${failed.join(', ')}. Sperre und entsperre es nochmals.`);
+}
+
+/** Alles, was zum Konto gehört: Namespace im Cluster, dann die Zeilen in der Datenbank. check: nochmals vor dem Löschen. */
+async function removeAccount(user: User, check?: (tx: TransactionSql) => Promise<unknown>): Promise<void> {
+  await refuseBuilding(sql, user.id);
   // zuerst im Cluster: schlägt das fehl, bleibt das Konto und Löschen lässt sich wiederholen
   await removeNamespace(user.name);
   // Projekte, Variablen, Verlauf, Domains, Sessions und GitHub-Verbindung hängen per ON DELETE CASCADE am User.
   // Name sperren: wer ihn neu bekäme, erbte die Images in zot
   await sql.begin(async (tx) => {
+    await check?.(tx);
+    // wie in deleteProject; die Sperre am User hält neue Projekte auf
+    await tx`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+    await tx`SELECT id FROM projects WHERE user_id = ${user.id} FOR UPDATE`;
+    await refuseBuilding(tx, user.id);
     await tx`INSERT INTO deleted_names (name) VALUES (${user.name}) ON CONFLICT DO NOTHING`;
     await tx`DELETE FROM users WHERE id = ${user.id}`;
   });
@@ -110,10 +171,11 @@ export const failStaleDeploys = () => sql`UPDATE deployments SET status = 'faile
   log = log || ${'\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n'}
   WHERE status = 'building' AND alive_at < now() - interval '2 minutes'`;
 
-/** SHIPLI_CONCURRENT_BUILDS: so viele Deploys laufen höchstens gleichzeitig, über alle User; leer = ohne Grenze. */
+/** SHIPLI_CONCURRENT_BUILDS: so viele Deploys laufen höchstens gleichzeitig, über alle User. Ohne Grenze legte ein User
+ * mit vielen Projekten alle Nodes lahm. */
 export const concurrentBuilds = () => {
   const n = Number(process.env.SHIPLI_CONCURRENT_BUILDS);
-  return n >= 1 ? Math.floor(n) : Infinity;
+  return n >= 1 ? Math.floor(n) : 2;
 };
 
 /** Laufende und wartende Deploys, die vor diesem an der Reihe sind. Über die DB, weil jede Replika eigene Deploys ausführt. */
@@ -125,7 +187,6 @@ export async function deploysAhead(id: number): Promise<number[]> {
 /** Wartet, bis weniger als SHIPLI_CONCURRENT_BUILDS ältere Deploys offen sind. */
 async function waitForTurn(id: number, out: Writable): Promise<void> {
   const max = concurrentBuilds();
-  if (max === Infinity) return;
   for (let told = false; ; told = true) {
     // Warten kann lange dauern, ein Umschalten der Datenbank soll den Deploy nicht abbrechen
     const ahead = await deploysAhead(id).catch(() => undefined);
@@ -140,6 +201,7 @@ async function waitForTurn(id: number, out: Writable): Promise<void> {
 export async function startDeploy(user: User, projectId: number, sha?: string): Promise<{ id: number; run: () => Promise<void> }> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
+  if (await isSuspended(user.id)) throw new Error('Das Konto ist gesperrt');
   await checkStorage(user.id);
   await failStaleDeploys();
   let id: number;
@@ -175,7 +237,7 @@ export async function setStopped(user: User, projectId: number, stopped: boolean
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   // zuerst im Cluster: schlägt das fehl, stimmt die Anzeige weiter
-  await scaleApp(user.name, project.name, stopped ? 0 : project.replicas);
+  if (!(await scaleApp(user.name, project.name, stopped ? 0 : project.replicas))) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
   await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
 }
 
@@ -222,7 +284,7 @@ export async function resumePending(): Promise<void> {
 export async function startDeploysForPush(userId: number, repoFullName: string, sha: string) {
   const rows = await sql<(User & { project_id: number })[]>`
     SELECT u.id, u.email, u.name, p.id AS project_id FROM projects p JOIN users u ON u.id = p.user_id
-    WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repoFullName}) AND NOT p.stopped`;
+    WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repoFullName}) AND NOT p.stopped AND u.suspended_at IS NULL`;
   const started = [];
   for (const { project_id, ...user } of rows) {
     try {
@@ -283,12 +345,23 @@ export async function listEnvKeys(userId: number, projectId: number): Promise<st
   return rows.map((r) => r.key);
 }
 
+const MAX_ENV_BYTES = 2 ** 20;
+
 export async function setEnv(userId: number, projectId: number, key: string, value: string): Promise<void> {
   validateEnvKey(key);
   if (value.length > 32_768) throw new Error('Wert ist zu lang (höchstens 32 KB)');
-  if (!(await getProject(userId, projectId))) throw new Error('Projekt nicht gefunden');
-  await sql`INSERT INTO project_env (project_id, key, value) VALUES (${projectId}, ${key}, ${value})
-    ON CONFLICT (project_id, key) DO UPDATE SET value = EXCLUDED.value`;
+  if (!isId(projectId)) throw new Error('Projekt nicht gefunden');
+  await sql.begin(async (tx) => {
+    // FOR UPDATE: gleichzeitige Anfragen können die Grenze nicht gemeinsam überschreiten
+    const [p] = await tx`SELECT id FROM projects WHERE id = ${projectId} AND user_id = ${userId} FOR UPDATE`;
+    if (!p) throw new Error('Projekt nicht gefunden');
+    const others = await tx<{ key: string; value: string }[]>`SELECT key, value FROM project_env WHERE project_id = ${projectId} AND key <> ${key}`;
+    const bytes = others.reduce((n, e) => n + Buffer.byteLength(e.key + unseal(e.value, envAt(projectId, e.key))), 0);
+    // mehr fasst das Secret in Kubernetes ohnehin nicht, der Deploy bräche erst dort ab
+    if (bytes + Buffer.byteLength(key + value) > MAX_ENV_BYTES) throw new Error('Die Variablen eines Projekts dürfen zusammen höchstens 1 MB haben');
+    await tx`INSERT INTO project_env (project_id, key, value) VALUES (${projectId}, ${key}, ${seal(value, envAt(projectId, key))})
+      ON CONFLICT (project_id, key) DO UPDATE SET value = EXCLUDED.value`;
+  });
 }
 
 export async function unsetEnv(userId: number, projectId: number, key: string): Promise<void> {
@@ -300,7 +373,8 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   let pending = '';
   let chain = Promise.resolve();
   const flush = () => {
-    const text = pending;
+    // Nullzeichen nimmt Postgres nicht an, der Deploy bliebe ohne Ende stehen
+    const text = pending.replaceAll('\0', '');
     pending = '';
     // nacheinander anhängen, sonst kann der Log durcheinander geraten
     if (text) chain = chain.then(async () => { await sql`UPDATE deployments SET log = log || ${text} WHERE id = ${id}`; });
@@ -309,30 +383,42 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   const timer = setInterval(flush, 1000);
   const beat = setInterval(() => void sql`UPDATE deployments SET alive_at = now() WHERE id = ${id}`.catch(() => {}), 20_000);
   let result: { status: 'done' | 'failed'; sha?: string; url?: string };
+  let room: Awaited<ReturnType<typeof registryRoom>> | undefined;
+  let uploaded = 0;
   try {
     // vor den Variablen und dem Git-Token (1 h gültig), damit beide beim Start aktuell sind
     await waitForTurn(id, out);
-    const env = await sql<{ key: string; value: string }[]>`SELECT e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
+    if (await isSuspended(userId)) throw new Error('Das Konto ist gesperrt');
+    const env = await sql<{ project_id: number; key: string; value: string }[]>`SELECT e.project_id, e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     const app = await githubApp(userId);
+    room = await registryRoom(userId, input.user);
     result = {
       status: 'done',
       ...(await deploy({
         ...input,
-        env: Object.fromEntries(env.map((e) => [e.key, e.value])),
+        env: Object.fromEntries(env.map((e) => [e.key, unseal(e.value, envAt(e.project_id, e.key))])),
         gitToken: app?.installation_id ? await installationToken(app) : undefined,
         limits: await getLimits(userId),
+        uploadLimit: room.left,
+        onUpload: (bytes) => { uploaded = bytes; },
       }, out)),
     };
   } catch (err) {
     pending += `\n${FAIL}${(err as Error).message}\n`;
     result = { status: 'failed' };
   }
+  if (room) await countLostUploads(userId, input.user, room.stored, uploaded).catch((err) => console.error(`Upload von ${input.user} nicht gezählt: ${(err as Error).message}`));
   clearInterval(timer);
   clearInterval(beat);
   flush();
   await chain;
   await sql`UPDATE deployments SET status = ${result.status}, sha = ${result.sha ?? null}, url = ${result.url ?? null}, finished_at = now() WHERE id = ${id}`;
+  // ältere als die Liste zeigt (listDeployments): sonst wächst die Datenbank mit jedem Deploy weiter
+  await sql`UPDATE deployments SET log = '' WHERE log <> '' AND project_id = (SELECT project_id FROM deployments WHERE id = ${id})
+    AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY id DESC LIMIT 20) neu)`;
+  // während des Builds gesperrt: die App ist trotzdem ausgerollt, auch wenn der Deploy scheiterte
+  if (await isSuspended(userId)) await scaleApp(input.user, input.project, 0).catch((err) => console.error(`App von gesperrtem Konto ${input.user}/${input.project} läuft noch: ${(err as Error).message}`));
   // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder
   if (result.status === 'done') await sql`UPDATE projects SET stopped = false WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
   if (result.sha) {

@@ -82,17 +82,21 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
 
   const tool = <S extends z.ZodRawShape>(name: string, description: string, shape: S, run: (args: z.infer<z.ZodObject<S>>) => Promise<unknown>, readOnly = false) =>
     server.registerTool(name, { description, inputSchema: z.object(shape), annotations: { readOnlyHint: readOnly } }, async (args: z.infer<z.ZodObject<S>>) => {
+      // vor dem Audit-Log: gedrosselte Aufrufe sollen auch nichts mehr schreiben
+      if (rateLimited(user.token_id)) {
+        return { isError: true, content: [{ type: 'text' as const, text: `Too many calls (more than ${RATE} per minute), wait a minute` }] };
+      }
       const project = (args as { project_id?: number }).project_id ?? null;
       let error: string | null = null;
       try {
-        if (rateLimited(user.token_id)) throw new Error(`Too many calls (more than ${RATE} per minute), wait a minute`);
         const out = await run(args);
         return { content: [{ type: 'text' as const, text: cut(typeof out === 'string' ? out : JSON.stringify(out, null, 2)) }] };
       } catch (err) {
         error = (err as Error).message;
         return { isError: true, content: [{ type: 'text' as const, text: t(error) }] };
       } finally {
-        await sql`INSERT INTO mcp_audit (token_id, tool, project_id, ok, error) VALUES (${user.token_id}, ${name}, ${project}, ${error === null}, ${error})`;
+        // Fehler zitieren die Eingabe, und die darf bis 4 MB lang sein
+        await sql`INSERT INTO mcp_audit (token_id, tool, project_id, ok, error) VALUES (${user.token_id}, ${name}, ${project}, ${error === null}, ${error && error.slice(0, 500)})`;
       }
     });
 

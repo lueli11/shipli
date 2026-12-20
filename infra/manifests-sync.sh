@@ -31,10 +31,12 @@ if [ $apply = 1 ]; then
   exit 0
 fi
 
+# Schlüssel des Backups nie ausgeben; der kurze Hash zeigt trotzdem, ob sie sich unterscheiden
+mask() { perl -MDigest::SHA=sha256_hex -pe 's/^(\s*AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY):\s*)(.+)$/"$1<sha256 " . substr(sha256_hex($2), 0, 8) . ">"/e'; }
 same=0
 for f in "$tmp"/*.yaml; do
   n=$(basename "$f")
-  ssh -o BatchMode=yes "$host" "sudo cat $dir/$n" 2>/dev/null | diff -u --label "$host:$n" --label "repo:$n" - "$f" || same=1
+  ssh -o BatchMode=yes "$host" "sudo cat $dir/$n" 2>/dev/null | mask | diff -u --label "$host:$n" --label "repo:$n" - <(mask < "$f") || same=1
 done
 [ $same = 0 ] && echo "$host matches infra/manifests"
 exit $same

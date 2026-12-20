@@ -193,6 +193,19 @@ export const EN: Record<string, string> = {
   'Link 7 Tage gültig und nur einmal einlösbar. Schick ihn der Person selbst, Shipli verschickt keine Mails.': 'The link is valid for 7 days and works once. Send it to the person yourself, Shipli does not email it.',
   '{0} schon jetzt über der neuen Grenze. Laufende Apps bleiben, der nächste Deploy scheitert.': '{0} already above the new limit. Running apps stay up, the next deploy will fail.',
   'Ordner und Datenbanken': 'Folders and databases',
+  'gesperrt seit {0}': 'suspended since {0}',
+  'Konto sperren oder löschen': 'Suspend or delete account',
+  'Sperren': 'Suspend',
+  'Entsperren': 'Unsuspend',
+  'Kein Login, keine Tokens und keine Deploys mehr, alle Apps stoppen. Daten und Einstellungen bleiben.':
+    'No more login, tokens or deploys, and all apps stop. Data and settings stay.',
+  'Login und Tokens gehen wieder, und die Apps, die vorher liefen, starten.': 'Login and tokens work again, and the apps that were running start.',
+  'Löscht alle Projekte mit Apps, Domains, Variablen, Ordnern und Datenbanken, dazu das Konto. Lässt sich nicht rückgängig machen.':
+    'Deletes all projects with their apps, domains, variables, folders and databases, and the account itself. This cannot be undone.',
+  'Dein eigenes Passwort': 'Your own password',
+  'Konto gelöscht.': 'Account deleted.',
+  'Konto gesperrt, alle Apps sind gestoppt.': 'Account suspended, all apps are stopped.',
+  'Konto entsperrt, die Apps starten wieder.': 'Account unsuspended, the apps are starting again.',
 
   // GitHub
   'Weiter zu GitHub …': 'On to GitHub …',
@@ -313,6 +326,7 @@ export const EN: Record<string, string> = {
   'Variable "{0}": nur Buchstaben, Ziffern und _, nicht mit einer Ziffer am Anfang': 'Variable "{0}": only letters, digits and _, not starting with a digit',
   'Variable "{0}" setzt Shipli selbst': 'Shipli sets the variable "{0}" itself',
   'Wert ist zu lang (höchstens 32 KB)': 'The value is too long (at most 32 KB)',
+  'Die Variablen eines Projekts dürfen zusammen höchstens 1 MB haben': 'The variables of a project can have at most 1 MB in total',
   '{0} "{1}": Pfad im Repo, z. B. Dockerfile oder apps/web': '{0} "{1}": path in the repo, e.g. Dockerfile or apps/web',
   'Stage "{0}": nur Buchstaben, Ziffern, . _ -': 'Stage "{0}": only letters, digits, . _ -',
 
@@ -400,6 +414,14 @@ export const EN: Record<string, string> = {
   'Du hast schon {0} Tokens. Widerrufe zuerst einen alten.': 'You already have {0} tokens. Revoke an old one first.',
   'Zu viele falsche Tokens von dieser Adresse, warte 15 Minuten': 'Too many wrong tokens from this address, wait 15 minutes',
   'User nicht gefunden': 'User not found',
+  'Dein Konto ist gesperrt, frag den Admin': 'Your account is suspended, ask the admin',
+  'Das Konto ist gesperrt': 'The account is suspended',
+  'Das darf nur ein Admin': 'Only an admin may do this',
+  'Dein eigenes Konto verwaltest du unter „Konto“': 'You manage your own account under “Account”',
+  'Das Konto ist gesperrt, aber diese Apps liessen sich nicht stoppen: {0}. Entsperre und sperre es nochmals.':
+    'The account is suspended, but these apps could not be stopped: {0}. Unsuspend and suspend it again.',
+  'Das Konto ist entsperrt, aber diese Apps liessen sich nicht starten: {0}. Sperre und entsperre es nochmals.':
+    'The account is active again, but these apps could not be started: {0}. Suspend and unsuspend it again.',
   '{0} muss zwischen {1} und {2} liegen': '{0} must be between {1} and {2}',
 
   // Meldungen: Projekte und Deploy
@@ -414,6 +436,8 @@ export const EN: Record<string, string> = {
   'Es läuft noch ein Build, bitte warten bis er fertig ist': 'A build is still running, please wait until it has finished',
   'Es läuft schon ein Build': 'A build is already running',
   'Das Projekt läuft noch nicht, zuerst deployen': 'The project is not running yet, deploy it first',
+  'Dein Platz für Images ist voll ({0} von {1} GiB, samt alten Versionen und Build-Cache). Lösche ein Projekt, seine Images sind nach etwa einem Tag weg, oder frag den Admin nach mehr.': 'Your space for images is full ({0} of {1} GiB, including old versions and build cache). Delete a project, its images are gone after about a day, or ask the admin for more.',
+  'Gespeicherter Wert lässt sich nicht entschlüsseln. Der Admin muss SHIPLI_DATA_KEY prüfen.': 'A stored value cannot be decrypted. The admin has to check SHIPLI_DATA_KEY.',
   'Dein Speicher ({0} GiB) ist voll. Lösche ein Projekt oder frag den Admin nach mehr.': 'Your storage ({0} GiB) is full. Delete a project or ask the admin for more.',
   'App startet nicht: {0}': 'The app does not start: {0}',
   'Deine Grenze ist erreicht, die App bekommt keinen Platz (verlangt: {0}). Unter „Nutzung“ siehst du, was belegt ist; der Admin kann die Grenze erhöhen.':
@@ -426,6 +450,7 @@ export const EN: Record<string, string> = {
   'Ungültiger Digest im Index von {0}/{1}:{2}': 'Invalid digest in the index of {0}/{1}:{2}',
   'Zeitüberschreitung: {0}': 'Timeout: {0}',
   'Build fehlgeschlagen, Details im Log oben': 'Build failed, see the log above',
+  'Das Image braucht mehr Platz, als du noch frei hast ({0} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.': 'The image needs more space than you have left ({0} GiB). Make it smaller, delete a project or ask the admin for more.',
   'Build ohne Digest': 'Build without digest',
   'Keine Registry-Instanz erreichbar, Build abgebrochen. In ein paar Minuten nochmals versuchen.': 'No registry instance reachable, build cancelled. Try again in a few minutes.',
   'Ungültiger Commit {0}': 'Invalid commit {0}',
@@ -433,11 +458,31 @@ export const EN: Record<string, string> = {
   'Dein Ordner ist ausgefallen, keine seiner Kopien ist lesbar. Frag den Admin, er kann ihn aus dem Backup zurückholen.': 'Your folder has failed, none of its copies is readable. Ask the admin, they can restore it from the backup.',
   'Abgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.': 'Cancelled: the Shipli replica that ran the deploy no longer responds. Just deploy again.',
 
+  // Backup-Alarm (src/backup.ts)
+  'Dump der Shipli-Datenbank': 'Dump of the Shipli database',
+  'Stündliches Backup aller Volumes': 'Hourly backup of all volumes',
+  'Tägliches Backup aller Volumes': 'Daily backup of all volumes',
+  '{0}: fehlt im Cluster': '{0}: missing in the cluster',
+  '{0}: kein Erfolg seit {1}': '{0}: no success since {1}',
+  'Stand der Backups lässt sich nicht lesen seit {0}': 'The state of the backups cannot be read since {0}',
+  'Bei den Backups stimmt etwas nicht': 'Something is wrong with the backups',
+  'Die Backups wurden noch nie geprüft': 'The backups have never been checked',
+  'Die Prüfung der Backups steht seit {0}': 'The check of the backups has not run since {0}',
+  'Shipli: Backup ausgeblieben': 'Shipli: backup missing',
+  'Shipli: Backups laufen wieder': 'Shipli: backups are working again',
+  'Alle Backups von Shipli waren wieder erfolgreich.': 'All Shipli backups succeeded again.',
+  'Bei den Backups von Shipli stimmt etwas nicht:\n\n{0}\n\nDiese Mail kommt einmal am Tag, bis es behoben ist.':
+    'Something is wrong with the Shipli backups:\n\n{0}\n\nThis mail comes once a day until it is fixed.',
+
   // Schritte im Build-Log
   'Registry-Instanz {0} nicht erreichbar, sie holt das Image später nach': 'Registry instance {0} not reachable, it will fetch the image later',
   'Commit {0} von {1}': 'Commit {0} of {1}',
+  // bis Dezember 2026, steht noch in alten Logs
   'Code holen und Build planen': 'Fetching the code and planning the build',
+  'Code holen': 'Fetching the code',
+  'Build planen': 'Planning the build',
   'Image bauen': 'Building the image',
+  'Log gekürzt, {0} MB ausgelassen': 'Log shortened, {0} MB left out',
   'Image gebaut, App starten': 'Image built, starting the app',
   'Mit dauerhaftem Ordner {0}: die alte Version stoppt zuerst': 'With persistent folder {0}: the old version stops first',
   'Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst': 'No room for a second pod, the old version stops first',

@@ -101,6 +101,77 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: shipli-api-adressen }
 subjects: [{ kind: ServiceAccount, name: shipli, namespace: shipli-system }]
 ---
+# Zustand der Volumes lesen: ein Deploy meldet damit einen ausgefallenen Ordner, der Backup-Wächter fehlende Backups
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: shipli-volumes-lesen
+  namespace: longhorn-system
+rules:
+  - { apiGroups: [longhorn.io], resources: [volumes], verbs: [get, list] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: shipli-volumes-lesen
+  namespace: longhorn-system
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: shipli-volumes-lesen }
+subjects:
+  - { kind: ServiceAccount, name: shipli, namespace: shipli-system }
+  - { kind: ServiceAccount, name: backup-waechter, namespace: shipli-system }
+---
+# Backup-Wächter (scripts/backup-check.ts): stündlich nach dem Longhorn-Backup, meldet an SHIPLI_ALERT_URL. Ohne
+# SHIPLI_BACKUP_TARGET tut er nichts
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backup-waechter
+  namespace: shipli-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: backup-waechter
+  namespace: shipli-system
+rules:
+  - { apiGroups: [batch], resources: [cronjobs], resourceNames: [shipli-db-dump], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: backup-waechter
+  namespace: shipli-system
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: backup-waechter }
+subjects: [{ kind: ServiceAccount, name: backup-waechter, namespace: shipli-system }]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-waechter
+  namespace: shipli-system
+spec:
+  schedule: "20 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      # kein zweiter Versuch: der Job endet mit Fehler, wenn ein Backup fehlt, und hat es dann schon gemeldet
+      backoffLimit: 0
+      activeDeadlineSeconds: 300
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: backup-waechter
+          containers:
+            - name: backup-waechter
+              image: ${SHIPLI_IMAGE}
+              command: [node, scripts/backup-check.ts]
+              env:
+                - { name: SHIPLI_BACKUP_TARGET, value: "${SHIPLI_BACKUP_TARGET}" }
+                - { name: SHIPLI_ALERT_URL, value: "${SHIPLI_ALERT_URL}" }
+              resources: { requests: { cpu: 10m, memory: 64Mi }, limits: { memory: 256Mi } }
+              securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

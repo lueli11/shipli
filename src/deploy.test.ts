@@ -107,7 +107,7 @@ test('Ordner: PVC, Mount und Recreate, ohne Ordner nichts davon', () => {
 
 test('Ordner-Pfad: nur eigene Ordner, nichts vom System oder der Code', () => {
   for (const good of ['/app/data', '/data', '/app/storage/db', '/var/lib/app', '/home/node/.cache']) validateVolumePath(good);
-  for (const bad of ['/', 'app/data', '/app', '/app/', '/etc', '/etc/x', '/proc/1', '/usr/local', '/run', '/app/../etc', '/app/./data', '/a b', '/a;rm', '//x', `/${'a'.repeat(200)}`]) {
+  for (const bad of ['/', 'app/data', '/app', '/app/', '/etc', '/etc/x', '/proc/1', '/usr/local', '/run', '/app/../etc', '/tmp', '/tmp/cache', '/app/./data', '/a b', '/a;rm', '//x', `/${'a'.repeat(200)}`]) {
     assert.throws(() => validateVolumePath(bad), bad);
   }
 });

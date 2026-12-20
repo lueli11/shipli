@@ -13,6 +13,9 @@ if (!system.release || !system.puller) throw new Error('ZOT_RELEASE_PASSWORD und
 const decode = (v?: string) => (v ? Buffer.from(v, 'base64').toString() : '');
 const is404 = (err: unknown) => (err as { code?: number }).code === 404;
 
+// gelöschte User, deren Images noch in zot liegen; purgeImages() füllt die Liste, sync() gibt release dort das Löschrecht
+let purge: string[] = [];
+
 async function sync() {
   const users = (await sql<{ name: string }[]>`
     SELECT name FROM users UNION SELECT name FROM invites WHERE used_at IS NULL AND expires_at > now() ORDER BY 1`).map((r) => r.name);
@@ -23,7 +26,7 @@ async function sync() {
     if (pw) known.set(s.metadata!.name!.slice('zot-push-'.length), pw);
   }
   const current = await core.readNamespacedSecret({ name: 'zot-zugang', namespace: 'zot' }).catch((err) => (is404(err) ? undefined : Promise.reject(err)));
-  const acc = await buildAccounts(users, known, system, decode(current?.data?.htpasswd));
+  const acc = await buildAccounts(users, known, system, decode(current?.data?.htpasswd), purge.filter((n) => !users.includes(n)));
 
   const files: Record<string, string> = {
     htpasswd: acc.htpasswd,
@@ -55,15 +58,17 @@ async function sync() {
   }
 }
 
+const zot = async (i: number, path: string, account: 'puller' | 'release' = 'puller', init: RequestInit = {}) => {
+  const res = await fetch(`http://${zotInstance(i)}/v2/${path}`, { ...init, signal: AbortSignal.timeout(10_000),
+    headers: { ...init.headers, Authorization: `Basic ${Buffer.from(`${account}:${system[account]}`).toString('base64')}` } });
+  if (!res.ok) throw new Error(`zot-${i} antwortet ${res.status} auf ${init.method ?? 'GET'} ${path}`);
+  return res;
+};
+const catalog = async (i: number) => ((await (await zot(i, '_catalog')).json()) as { repositories?: string[] }).repositories ?? [];
+
 // Namen gelöschter Konten von vor deleted_names (04.12.2026) nachtragen: Repos in zot ohne User dazu. Katalog vor der
 // DB-Abfrage: jedes Repo darin hat dann einen User oder steht schon in deleted_names
 async function lockOrphans() {
-  const headers = { Authorization: `Basic ${Buffer.from(`puller:${system.puller}`).toString('base64')}` };
-  const catalog = async (i: number) => {
-    const res = await fetch(`http://${zotInstance(i)}/v2/_catalog`, { headers, signal: AbortSignal.timeout(10_000) });
-    if (!res.ok) throw new Error(`zot-${i} antwortet ${res.status}`);
-    return ((await res.json()) as { repositories?: string[] }).repositories ?? [];
-  };
   const repos = await Promise.all([0, 1].map((i) => catalog(i).catch((err) => (console.error(`Katalog: ${(err as Error).message}`), []))));
   const names = [...new Set(repos.flat().map((r) => r.split('/')[0]))].filter((n) => n !== 'shipli');
   if (!names.length) return;
@@ -72,8 +77,44 @@ async function lockOrphans() {
   if (added.length) console.log(`gesperrt, Repos in zot ohne User: ${added.map((r) => r.name).join(', ')}`);
 }
 
+const PURGE_MS = 10 * 60_000;
+let lastPurge = 0;
+
+/**
+ * Images gelöschter User: 7 Tage nach dem Löschen alle Tags aus beiden Instanzen nehmen, den Platz gibt zots GC frei.
+ * Der erste Durchlauf findet sie nur, erst mit dem Löschrecht aus sync() (zot lädt es nach etwa 1 min) klappt der nächste.
+ * Die Frist schützt auch vor einer leeren oder alten DB: lockOrphans() hielte dann lebende User für gelöscht.
+ */
+async function purgeImages() {
+  if (Date.now() - lastPurge < PURGE_MS) return;
+  lastPurge = Date.now();
+  const gone = new Set((await sql<{ name: string }[]>`SELECT name FROM deleted_names WHERE deleted_at < now() - interval '7 days'
+    AND name NOT IN (SELECT name FROM users) AND name NOT IN (SELECT name FROM invites WHERE used_at IS NULL AND expires_at > now())`).map((r) => r.name));
+  const left = new Set<string>();
+  const allowed = new Set(purge);
+  for (const i of [0, 1]) {
+    for (const repo of (await catalog(i)).filter((r) => gone.has(r.split('/')[0]))) {
+      const owner = repo.split('/')[0];
+      const tags = ((await (await zot(i, `${repo}/tags/list`)).json()) as { tags?: string[] | null }).tags ?? [];
+      if (!tags.length) continue;
+      left.add(owner);
+      if (!allowed.has(owner)) continue;
+      for (const tag of tags) {
+        const head = await zot(i, `${repo}/manifests/${tag}`, 'release', { method: 'HEAD', headers: { Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' } });
+        const digest = head.headers.get('docker-content-digest');
+        if (!digest) throw new Error(`zot-${i} nennt keinen Digest für ${repo}:${tag}`);
+        // mehrere Tags auf dasselbe Image: der erste nimmt sie alle mit
+        await zot(i, `${repo}/manifests/${digest}`, 'release', { method: 'DELETE' }).catch((err) => { if (!/antwortet 404/.test((err as Error).message)) throw err; });
+      }
+      console.log(`zot-${i}: ${repo} gelöscht (${tags.length} Tags)`);
+    }
+  }
+  purge = [...left].sort();
+}
+
 for (;;) {
   await sync().catch((err) => console.error(`zot-sync: ${(err as Error).message}`));
   await lockOrphans().catch((err) => console.error(`zot-sync: ${(err as Error).message}`));
+  await purgeImages().catch((err) => console.error(`zot-sync: ${(err as Error).message}`));
   await new Promise((r) => setTimeout(r, 15_000));
 }

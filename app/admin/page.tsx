@@ -1,7 +1,7 @@
 import { notFound } from 'next/navigation';
 import { getRegistration, listUsers } from '../../src/auth.ts';
 import { mailReady } from '../../src/mail.ts';
-import { usage } from '../../src/metrics.ts';
+import { folders, usage } from '../../src/metrics.ts';
 import { setLimitsAction, setRegistrationAction } from '../actions.ts';
 import { requireUser } from '../session.ts';
 import { PageHead } from '../page-head.tsx';
@@ -16,7 +16,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
   // 404 statt 403: Nicht-Admins sollen nicht erfahren, dass es die Seite gibt
   if (!user.is_admin) notFound();
   const q = await searchParams;
-  const [users, all, registration] = await Promise.all([listUsers(), usage(), getRegistration()]);
+  const [users, all, registration, volumes] = await Promise.all([listUsers(), usage(), getRegistration(), folders()]);
   const byId = new Map(all.map((u) => [u.user_id, u]));
   const total = users.reduce((n, u) => n + u.projects, 0);
   return (
@@ -57,6 +57,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                 <UsageBar label={t('Speicher')} used={use.storage} max={use.storage_limit} format={gb} />
                 <UsageBar label={t('Projekte')} used={use.projects} max={use.max_projects} format={String} />
                 <UsageBar label={t('Ordner und DBs (zugeteilt)')} used={use.volume} max={use.volume_limit} format={gb} />
+                {volumes.filter((v) => v.user_id === u.id).map((v) => <UsageBar key={v.project} label={t('Ordner von {0} (belegt)', v.project)} used={v.used} max={v.total} format={gb} />)}
                 <UsageBar label={t('Bandbreite diesen Monat')} used={use.rx_month + use.tx_month} format={gb} />
               </div>
               {q.in === id && q.error && <p className="notice-bad" role="alert">{t(q.error)}</p>}

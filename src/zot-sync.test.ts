@@ -23,6 +23,14 @@ test('zot-Konten: Rechte pro User, Passwörter bleiben, htpasswd stabil', async 
   assert.ok(!removed.htpasswd.includes('u-nino') && !JSON.parse(removed.config).http.accessControl.repositories['nino/**']);
 });
 
+test('Images gelöschter User: nur dort darf release löschen, nie bei einem lebenden User', async () => {
+  const { config } = await buildAccounts(['nino'], new Map(), system, '', ['weg']);
+  const repos = JSON.parse(config).http.accessControl.repositories;
+  assert.deepEqual(repos['weg/**'].policies[0], { users: ['release'], actions: ['read', 'delete'] });
+  assert.ok(!JSON.stringify(repos['nino/**']).includes('delete') && !JSON.stringify(repos['**']).includes('delete'));
+  for (const bad of ['nino', 'shipli', 'a/b']) await assert.rejects(buildAccounts(['nino'], new Map(), system, '', [bad]), bad);
+});
+
 test('zot-Konten: kaputte Namen aus der DB brechen ab', async () => {
   for (const bad of ['shipli', 'Nino', 'a/b', '../x', 'x"}']) await assert.rejects(buildAccounts([bad], new Map(), system), bad);
 });

@@ -13,9 +13,9 @@ export type Accounts = { htpasswd: string; config: string; passwords: Map<string
 /**
  * Baut htpasswd und config.json. Bestehende Passwörter (aus den Push-Secrets) bleiben, und eine Zeile aus dem alten
  * htpasswd wird übernommen, solange sie zum Passwort passt: bcrypt salzt jedes Mal neu, sonst änderte sich das Secret
- * bei jedem Durchlauf und zot lüde jedes Mal neu.
+ * bei jedem Durchlauf und zot lüde jedes Mal neu. purge: gelöschte User, deren Images weg sollen; nur dort darf release löschen.
  */
-export async function buildAccounts(users: string[], known: Map<string, string>, system: { release: string; puller: string }, oldHtpasswd = ''): Promise<Accounts> {
+export async function buildAccounts(users: string[], known: Map<string, string>, system: { release: string; puller: string }, oldHtpasswd = '', purge: string[] = []): Promise<Accounts> {
   for (const u of users) {
     // Namen landen in Secret-Namen und Policies; die DB prüft das Format nicht selbst
     if (!NAME.test(u) || u === 'shipli') throw new Error(`Ungültiger Username in der DB: '${u}'`);
@@ -32,6 +32,10 @@ export async function buildAccounts(users: string[], known: Map<string, string>,
   const repos = config.http.accessControl.repositories as Record<string, { policies: { users: string[]; actions: string[] }[] }>;
   for (const u of users) {
     repos[`${u}/**`] = { policies: [{ users: [`u-${u}`], actions: ['read', 'create', 'update'] }, { users: ['puller'], actions: ['read'] }] };
+  }
+  for (const u of purge) {
+    if (!NAME.test(u) || u === 'shipli' || users.includes(u)) throw new Error(`Images von '${u}' werden nicht gelöscht`);
+    repos[`${u}/**`] = { policies: [{ users: ['release'], actions: ['read', 'delete'] }, { users: ['puller'], actions: ['read'] }] };
   }
   return { htpasswd: lines.join('\n') + '\n', config: JSON.stringify(config, null, 2), passwords };
 }

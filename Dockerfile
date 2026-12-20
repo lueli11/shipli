@@ -18,6 +18,9 @@ COPY --from=build /app/src/db.ts ./src/db.ts
 # zot-sync läuft mit demselben Image als eigener Pod (deploy/shipli.yaml)
 COPY --from=build /app/scripts/zot-sync.ts ./scripts/zot-sync.ts
 COPY --from=build /app/src/zot-sync.ts /app/src/zot-config.json ./src/
+# Backup-Wächter, ebenso (CronJob backup-waechter)
+COPY --from=build /app/scripts/backup-check.ts ./scripts/backup-check.ts
+COPY --from=build /app/src/backup-check.ts ./src/backup-check.ts
 COPY --from=build /app/node_modules/bcryptjs ./node_modules/bcryptjs
 USER node
 EXPOSE 3000

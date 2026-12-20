@@ -1,4 +1,5 @@
 import { Writable } from 'node:stream';
+import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
 import { deploy, FAIL, STEP, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { githubApp, installationToken } from './github.ts';
@@ -58,31 +59,42 @@ export async function createProject(user: User, name: string, repo: string, repl
   }
 }
 
+/** Ein laufender Build würde die App nach dem Löschen wieder anlegen. */
+async function refuseBuilding(db: typeof sql | TransactionSql, userId: number, projectId: number | null = null): Promise<void> {
+  const [building] = await db`SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id
+    WHERE p.user_id = ${userId} AND p.id = coalesce(${projectId}::int, p.id) AND d.status = 'building' AND d.alive_at > now() - interval '2 minutes'`;
+  if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
+}
+
 export async function deleteProject(user: User, projectId: number, confirm: string): Promise<void> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   if (confirm.trim() !== project.name) throw new Error(`Zum Löschen genau "${project.name}" eintippen`);
-  // ein laufender Build würde die App nach dem Löschen wieder anlegen
-  const [building] = await sql`SELECT 1 FROM deployments WHERE project_id = ${projectId} AND status = 'building'
-    AND alive_at > now() - interval '2 minutes'`;
-  if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
+  await refuseBuilding(sql, user.id, projectId);
   // zuerst im Cluster: schlägt das fehl, bleibt das Projekt in der Liste und Löschen lässt sich wiederholen
   for (const d of await listDomains(user.id, projectId)) await deleteDomainObjects(user.name, project.name, d);
   await removeApp(user.name, project.name);
-  await sql`DELETE FROM projects WHERE id = ${projectId} AND user_id = ${user.id}`;
+  await sql.begin(async (tx) => {
+    // nochmals prüfen, inzwischen kann ein Deploy begonnen haben; FOR UPDATE: ab hier beginnt keiner mehr
+    await tx`SELECT id FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+    await refuseBuilding(tx, user.id, projectId);
+    await tx`DELETE FROM projects WHERE id = ${projectId} AND user_id = ${user.id}`;
+  });
 }
 
 export async function deleteAccount(user: User, password: string, confirm: string): Promise<void> {
   if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
   await checkPassword(user, password);
-  const [building] = await sql`SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id
-    WHERE p.user_id = ${user.id} AND d.status = 'building' AND d.alive_at > now() - interval '2 minutes'`;
-  if (building) throw new Error('Es läuft noch ein Build, bitte warten bis er fertig ist');
+  await refuseBuilding(sql, user.id);
   // zuerst im Cluster: schlägt das fehl, bleibt das Konto und Löschen lässt sich wiederholen
   await removeNamespace(user.name);
   // Projekte, Variablen, Verlauf, Domains, Sessions und GitHub-Verbindung hängen per ON DELETE CASCADE am User.
   // Name sperren: wer ihn neu bekäme, erbte die Images in zot
   await sql.begin(async (tx) => {
+    // wie in deleteProject; die Sperre am User hält neue Projekte auf
+    await tx`SELECT id FROM users WHERE id = ${user.id} FOR UPDATE`;
+    await tx`SELECT id FROM projects WHERE user_id = ${user.id} FOR UPDATE`;
+    await refuseBuilding(tx, user.id);
     await tx`INSERT INTO deleted_names (name) VALUES (${user.name}) ON CONFLICT DO NOTHING`;
     await tx`DELETE FROM users WHERE id = ${user.id}`;
   });

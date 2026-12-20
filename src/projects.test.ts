@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { acceptInvite, createInvite, userBySession } from './auth.ts';
-import { createProject, getDeployment, listEnvKeys, setEnv, startDeploy } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, getDeployment, getProject, listEnvKeys, setEnv, startDeploy } from './projects.ts';
 import { sql } from './db.ts';
 
 // Deploy von Anfang bis Ende gegen eine nachgebaute Kubernetes-API auf localhost, ohne Cluster und ohne GitHub
@@ -21,13 +21,13 @@ const kinds: Record<string, string> = {
   IngressRoute: 'ingressroutes', Cluster: 'clusters',
 };
 let buildLog: (res: ServerResponse) => void | Promise<void> = (res) => void res.end('gebaut\n');
-const calls: string[] = [];
+let onDelete: (() => Promise<void>) | undefined;
 
 async function cluster(req: IncomingMessage, res: ServerResponse) {
   const { pathname } = new URL(req.url!, 'http://x');
-  calls.push(`${req.method} ${pathname}`);
   let body = '';
   for await (const chunk of req) body += chunk;
+  if (req.method === 'DELETE') await onDelete?.();
   const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
   const last = pathname.split('/').at(-1)!;
   if (pathname.startsWith('/v2/')) return json({ layers: [{ size: 1000 }] }); // zot
@@ -128,4 +128,28 @@ test('Variablen eines Projekts: zusammen höchstens 1 MiB, auch bei gleichzeitig
   await setEnv(u.id, id, 'KLEIN', 'wert');
   assert.equal((await listEnvKeys(u.id, id)).length, 16);
   await assert.rejects(createProject(u, 'lang', `https://github.com/lueli11/${'x'.repeat(1000)}`), /Repo/);
+});
+
+// das Löschen im Cluster dauert; ein Deploy, der in dieser Zeit beginnt (Push, zweiter Tab, MCP), legte die App sonst nach
+// dem Löschen wieder an, und niemand sähe sie mehr
+test('Löschen bricht ab, wenn inzwischen ein Deploy begonnen hat', db, async () => {
+  const u = await newUser('geist');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  for (const remove of [() => deleteProject(u, id, 'app'), () => deleteAccount(u, 'langes-passwort', u.name)]) {
+    let deploy: Awaited<ReturnType<typeof startDeploy>> | undefined;
+    onDelete = async () => {
+      onDelete = undefined;
+      deploy = await startDeploy(u, id, sha);
+    };
+    await assert.rejects(remove(), /Es läuft noch ein Build/);
+    assert.ok(await getProject(u.id, id));
+    await deploy!.run();
+    assert.equal((await getDeployment(u.id, deploy!.id))!.status, 'done');
+  }
+  // ohne Deploy dazwischen klappt beides
+  await deleteProject(u, id, 'app');
+  assert.equal(await getProject(u.id, id), undefined);
+  await deleteAccount(u, 'langes-passwort', u.name);
+  assert.equal((await sql`SELECT 1 FROM users WHERE id = ${u.id}`).length, 0);
+  await sql`DELETE FROM deleted_names WHERE name = ${u.name}`;
 });

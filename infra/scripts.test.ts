@@ -51,3 +51,12 @@ test('release.sh: Passwort für zot nie in den Argumenten eines Programms', (t) 
   assert.ok(calls.includes(`docker-auth {"auths":{"10.0.80.11:30500":{"auth":"${auth}"}}}`), calls);
   assert.ok(calls.includes('curl-config user = "release:geheimes-passwort"'), calls);
 });
+
+// save() schreibt die Konfiguration nach jedem update neu, was in der Liste fehlt, ist danach weg
+test('Installer behält beim Speichern jede Einstellung aus der Vorlage', () => {
+  const script = readFileSync('install/proxmox.sh', 'utf8');
+  const saved = script.match(/\n {3}for v in ([\s\S]*?); do/)![1].split(/[\s\\]+/);
+  const known = [...example.matchAll(/^#?(SHIPLI_\w+)=/gm)].map((m) => m[1]);
+  assert.ok(known.length > 10);
+  assert.deepEqual(known.filter((v) => !saved.includes(v)), []);
+});

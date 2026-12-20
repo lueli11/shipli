@@ -439,6 +439,7 @@ export const EN: Record<string, string> = {
   '{0}: fehlt im Cluster': '{0}: missing in the cluster',
   '{0}: kein Erfolg seit {1}': '{0}: no success since {1}',
   'Stand der Backups lässt sich nicht lesen seit {0}': 'The state of the backups cannot be read since {0}',
+  'Bei den Backups stimmt etwas nicht': 'Something is wrong with the backups',
   'Die Backups wurden noch nie geprüft': 'The backups have never been checked',
   'Die Prüfung der Backups steht seit {0}': 'The check of the backups has not run since {0}',
   'Shipli: Backup ausgeblieben': 'Shipli: backup missing',

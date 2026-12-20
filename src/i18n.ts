@@ -5,20 +5,40 @@ export type Lang = 'de' | 'en';
 export type T = ((text: string, ...args: (string | number)[]) => string) & { lang: Lang; locale: string };
 
 const fill = (text: string, args: (string | number)[]) => text.replace(/\{(\d)\}/g, (_, i) => String(args[i]));
-// Fertige Meldungen („Passwort braucht mindestens 10 Zeichen“) aus src/ erkennt t() am Muster mit Platzhaltern
+// Fertige Meldungen („Passwort braucht mindestens 10 Zeichen“) aus src/ erkennt t() am Muster mit Platzhaltern.
+// Bewusst kein Regex: t() sieht auch Text von aussen (/login?error=…, Build-Logs), und mehrere Platzhalter liessen den
+// Regex kubisch zurückgehen
 const patterns = Object.entries(EN).filter(([k]) => /\{\d\}/.test(k)).map(([k, en]) => ({
-  re: new RegExp(`^${k.replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\{\d\}/g, '([\\s\\S]*?)')}$`),
+  parts: k.split(/\{\d\}/),
   order: [...k.matchAll(/\{(\d)\}/g)].map((m) => Number(m[1])),
   en,
 }));
 
-function english(text: string): string {
+/** Was zwischen den festen Stücken steht, jedes Stück so früh wie möglich; undefined, wenn der Text nicht passt. */
+function valuesOf(text: string, parts: string[]): string[] | undefined {
+  const last = parts.at(-1)!;
+  if (!text.startsWith(parts[0]) || !text.endsWith(last)) return undefined;
+  const end = text.length - last.length;
+  const values: string[] = [];
+  let pos = parts[0].length;
+  for (const part of parts.slice(1, -1)) {
+    const at = text.indexOf(part, pos);
+    if (at < 0) return undefined;
+    values.push(text.slice(pos, at));
+    pos = at + part.length;
+  }
+  return pos > end ? undefined : [...values, text.slice(pos, end)];
+}
+
+// depth: Werte sind selbst höchstens eine Meldung in einer Meldung, tiefer verschachtelt ist nur präparierter Text
+function english(text: string, depth = 0): string {
   if (Object.hasOwn(EN, text)) return EN[text];
-  for (const { re, order, en } of patterns) {
-    const m = re.exec(text);
-    if (!m) continue;
+  if (depth > 2) return text;
+  for (const { parts, order, en } of patterns) {
+    const values = valuesOf(text, parts);
+    if (!values) continue;
     const args: string[] = [];
-    order.forEach((n, i) => { args[n] = m[i + 1].split(', ').map(english).join(', '); });
+    order.forEach((n, i) => { args[n] = values[i].split(', ').map((v) => english(v, depth + 1)).join(', '); });
     return fill(en, args);
   }
   return text;

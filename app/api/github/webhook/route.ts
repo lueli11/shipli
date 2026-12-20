@@ -1,5 +1,5 @@
 import { after } from 'next/server';
-import { githubAppById, verifySignature } from '../../../../src/github.ts';
+import { githubAppById, signedBody } from '../../../../src/github.ts';
 import { startDeploysForPush } from '../../../../src/projects.ts';
 import { sql } from '../../../../src/db.ts';
 
@@ -8,8 +8,8 @@ type Push = { ref: string; after: string; deleted?: boolean; repository: { full_
 export async function POST(req: Request) {
   // jede App eines Users hat ihr eigenes Webhook-Secret; GitHub nennt die App im Header
   const app = await githubAppById(Number(req.headers.get('x-github-hook-installation-target-id')));
-  const body = await req.text();
-  if (!app || !verifySignature(app.webhook_secret, body, req.headers.get('x-hub-signature-256'))) {
+  const body = await signedBody(req, app?.webhook_secret);
+  if (!app || body === undefined) {
     return new Response('Signatur ungültig', { status: 401 });
   }
   const event = req.headers.get('x-github-event');

@@ -121,3 +121,23 @@ export function verifySignature(secret: string, body: string, signature: string 
   const given = Buffer.from(signature);
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
+
+// grösser schickt GitHub nicht
+const MAX_WEBHOOK = 25 * 1024 * 1024;
+
+/**
+ * Inhalt eines Webhooks, wenn die Signatur stimmt; secret: undefined, wenn es die App nicht gibt. Gelesen wird als
+ * Strom und nur bis zur Grenze: Die Route ist ohne Konto erreichbar, und ein beliebig grosser Inhalt füllte den Speicher.
+ */
+export async function signedBody(req: Request, secret: string | undefined, max = MAX_WEBHOOK): Promise<string | undefined> {
+  if (!secret || !req.body) return undefined;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of req.body) {
+    size += chunk.length;
+    if (size > max) return undefined;
+    chunks.push(chunk);
+  }
+  const body = Buffer.concat(chunks).toString();
+  return verifySignature(secret, body, req.headers.get('x-hub-signature-256')) ? body : undefined;
+}

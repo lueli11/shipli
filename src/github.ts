@@ -1,5 +1,6 @@
 import { createHmac, createSign, randomBytes, timingSafeEqual } from 'node:crypto';
 import { sql } from './db.ts';
+import { githubAt, seal, unseal } from './crypt.ts';
 
 // Wie bei Dokploy: Jeder User legt per Manifest seine eigene private App an und installiert sie gleich danach.
 // Privat heisst: nur sein eigenes GitHub-Konto kann sie installieren.
@@ -33,7 +34,10 @@ async function gh<T>(path: string, init: RequestInit & { auth?: string } = {}): 
 }
 
 // bigint kommt aus Postgres als String
-const row = (r: GithubApp | undefined) => r && { ...r, app_id: Number(r.app_id), installation_id: r.installation_id && Number(r.installation_id) };
+const row = (r: GithubApp | undefined) => r && {
+  ...r, app_id: Number(r.app_id), installation_id: r.installation_id && Number(r.installation_id),
+  pem: unseal(r.pem, githubAt(r.user_id, 'pem')), webhook_secret: unseal(r.webhook_secret, githubAt(r.user_id, 'webhook_secret')),
+};
 
 export async function githubApp(userId: number): Promise<GithubApp | undefined> {
   const [r] = await sql<GithubApp[]>`SELECT * FROM github_apps WHERE user_id = ${userId}`;
@@ -68,7 +72,7 @@ export async function convertManifest(userId: number, code: string): Promise<Git
   // legt der User eine neue App an, ersetzt sie die alte (die alte bleibt bei GitHub, bis er sie dort löscht)
   const [app] = await sql<GithubApp[]>`
     INSERT INTO github_apps (user_id, app_id, slug, html_url, pem, webhook_secret)
-    VALUES (${userId}, ${r.id}, ${r.slug}, ${r.html_url}, ${r.pem}, ${r.webhook_secret})
+    VALUES (${userId}, ${r.id}, ${r.slug}, ${r.html_url}, ${seal(r.pem, githubAt(userId, 'pem'))}, ${seal(r.webhook_secret, githubAt(userId, 'webhook_secret'))})
     ON CONFLICT (user_id) DO UPDATE SET app_id = EXCLUDED.app_id, slug = EXCLUDED.slug, html_url = EXCLUDED.html_url,
       pem = EXCLUDED.pem, webhook_secret = EXCLUDED.webhook_secret, installation_id = NULL, created_at = now()
     RETURNING *`;

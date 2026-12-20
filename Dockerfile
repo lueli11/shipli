@@ -16,6 +16,9 @@ COPY --from=build /app/public ./public
 COPY --from=build /app/db ./db
 COPY --from=build /app/scripts/db-init.ts ./scripts/db-init.ts
 COPY --from=build /app/src/db.ts ./src/db.ts
+# Werte in der Datenbank verschlüsseln, nach dem Ausrollen (infra/rollout.sh)
+COPY --from=build /app/scripts/seal.ts ./scripts/seal.ts
+COPY --from=build /app/src/crypt.ts ./src/crypt.ts
 # zot-sync läuft mit demselben Image als eigener Pod (deploy/shipli.yaml)
 COPY --from=build /app/scripts/zot-sync.ts ./scripts/zot-sync.ts
 COPY --from=build /app/src/zot-sync.ts /app/src/zot-config.json ./src/

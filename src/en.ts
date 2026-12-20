@@ -436,6 +436,7 @@ export const EN: Record<string, string> = {
   'Es läuft schon ein Build': 'A build is already running',
   'Das Projekt läuft noch nicht, zuerst deployen': 'The project is not running yet, deploy it first',
   'Dein Platz für Images ist voll ({0} von {1} GiB, samt alten Versionen und Build-Cache). Lösche ein Projekt, seine Images sind nach etwa einem Tag weg, oder frag den Admin nach mehr.': 'Your space for images is full ({0} of {1} GiB, including old versions and build cache). Delete a project, its images are gone after about a day, or ask the admin for more.',
+  'Gespeicherter Wert lässt sich nicht entschlüsseln. Der Admin muss SHIPLI_DATA_KEY prüfen.': 'A stored value cannot be decrypted. The admin has to check SHIPLI_DATA_KEY.',
   'Dein Speicher ({0} GiB) ist voll. Lösche ein Projekt oder frag den Admin nach mehr.': 'Your storage ({0} GiB) is full. Delete a project or ask the admin for more.',
   'App startet nicht: {0}': 'The app does not start: {0}',
   'Deine Grenze ist erreicht, die App bekommt keinen Platz (verlangt: {0}). Unter „Nutzung“ siehst du, was belegt ist; der Admin kann die Grenze erhöhen.':

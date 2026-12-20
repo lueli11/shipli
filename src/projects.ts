@@ -3,6 +3,7 @@ import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
 import { deploy, FAIL, STEP, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { githubApp, installationToken } from './github.ts';
+import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
@@ -310,11 +311,11 @@ export async function setEnv(userId: number, projectId: number, key: string, val
     // FOR UPDATE: gleichzeitige Anfragen können die Grenze nicht gemeinsam überschreiten
     const [p] = await tx`SELECT id FROM projects WHERE id = ${projectId} AND user_id = ${userId} FOR UPDATE`;
     if (!p) throw new Error('Projekt nicht gefunden');
-    const [{ bytes }] = await tx<{ bytes: number }[]>`
-      SELECT coalesce(sum(octet_length(key) + octet_length(value)), 0)::int AS bytes FROM project_env WHERE project_id = ${projectId} AND key <> ${key}`;
+    const others = await tx<{ key: string; value: string }[]>`SELECT key, value FROM project_env WHERE project_id = ${projectId} AND key <> ${key}`;
+    const bytes = others.reduce((n, e) => n + Buffer.byteLength(e.key + unseal(e.value, envAt(projectId, e.key))), 0);
     // mehr fasst das Secret in Kubernetes ohnehin nicht, der Deploy bräche erst dort ab
     if (bytes + Buffer.byteLength(key + value) > MAX_ENV_BYTES) throw new Error('Die Variablen eines Projekts dürfen zusammen höchstens 1 MB haben');
-    await tx`INSERT INTO project_env (project_id, key, value) VALUES (${projectId}, ${key}, ${value})
+    await tx`INSERT INTO project_env (project_id, key, value) VALUES (${projectId}, ${key}, ${seal(value, envAt(projectId, key))})
       ON CONFLICT (project_id, key) DO UPDATE SET value = EXCLUDED.value`;
   });
 }
@@ -343,7 +344,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
     // vor den Variablen und dem Git-Token (1 h gültig), damit beide beim Start aktuell sind
     await waitForTurn(id, out);
     if (await isSuspended(userId)) throw new Error('Das Konto ist gesperrt');
-    const env = await sql<{ key: string; value: string }[]>`SELECT e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
+    const env = await sql<{ project_id: number; key: string; value: string }[]>`SELECT e.project_id, e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     const app = await githubApp(userId);
     room = await registryRoom(userId, input.user);
@@ -351,7 +352,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
       status: 'done',
       ...(await deploy({
         ...input,
-        env: Object.fromEntries(env.map((e) => [e.key, e.value])),
+        env: Object.fromEntries(env.map((e) => [e.key, unseal(e.value, envAt(e.project_id, e.key))])),
         gitToken: app?.installation_id ? await installationToken(app) : undefined,
         limits: await getLimits(userId),
         uploadLimit: room.left,

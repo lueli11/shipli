@@ -165,6 +165,9 @@ spec:
             - { name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: shipli-db, key: password } } }
             # shipli-db-rw zeigt immer auf den aktuellen Primary (CloudNativePG, deploy/db.yaml)
             - { name: DATABASE_URL, value: "postgres://shipli:$(DB_PASSWORD)@shipli-db-rw:5432/shipli" }
+            # Schlüssel für Variablen und GitHub-Schlüssel in der Datenbank (src/crypt.ts)
+            - name: SHIPLI_DATA_KEY
+              valueFrom: { secretKeyRef: { name: shipli-daten, key: key, optional: true } }
             - { name: SHIPLI_APP_URL, value: "https://${SHIPLI_HOST}" }
             - { name: SHIPLI_DOMAIN, value: "${SHIPLI_DOMAIN}" }
             - { name: SHIPLI_DOMAIN_SCHEME, value: "${SHIPLI_DOMAIN_SCHEME}" }

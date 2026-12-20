@@ -69,7 +69,7 @@ Then point an A record for the Shipli host to your public IP. The certificate fo
 | `shipli add-node` | grows a single node to three (HA) and moves Longhorn to three replicas |
 | `shipli add-disk <GB>` | attaches a disk of that size to every node and adds it to Longhorn |
 
-Configuration and secrets (k3s token, registry passwords, initial admin password) live in `~/.config/shipli/` on the machine where you ran the installer. Back that folder up.
+Configuration and secrets (k3s token, registry passwords, initial admin password) live in `~/.config/shipli/` on the machine where you ran the installer. Back that folder up. `data-key` in it encrypts the environment variables and GitHub keys in the Shipli database: without this key they cannot be recovered from a backup. Before you go back to a release older than this encryption, run `kubectl -n shipli-system exec deploy/shipli -- node scripts/seal.ts open`.
 
 Once you are logged in, go to "New project" and create your GitHub App (one per user, private). Then invite friends under "Users".
 

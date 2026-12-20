@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 // Die Skripte laufen mit einer erfundenen Konfiguration, und im PATH stehen Attrappen vor den echten Programmen:
 // nichts davon erreicht einen Server. Jede Attrappe schreibt ihre Argumente nach calls.
-function run(t: { after(fn: () => void): void }, script: string, config: Record<string, string>, stubs: Record<string, string>) {
+function run(t: { after(fn: () => void): void }, script: string, config: Record<string, string>, stubs: Record<string, string>, args: string[] = []) {
   const dir = mkdtempSync(join(tmpdir(), 'shipli-infra-'));
   t.after(() => rmSync(dir, { recursive: true }));
   mkdirSync(join(dir, 'bin'));
@@ -19,7 +19,7 @@ function run(t: { after(fn: () => void): void }, script: string, config: Record<
   }
   for (const [name, text] of Object.entries(config)) writeFileSync(join(dir, name), text);
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, SHIPLI_ENV: join(dir, 'shipli.env'), KUBECONFIG: join(dir, 'kubeconfig') };
-  const r = spawnSync('bash', [script], { env, encoding: 'utf8' });
+  const r = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' });
   return { out: r.stdout + r.stderr, calls: readFileSync(calls, 'utf8') };
 }
 const example = readFileSync('install/shipli.env.example', 'utf8');
@@ -50,6 +50,19 @@ test('release.sh: Passwort für zot nie in den Argumenten eines Programms', (t) 
   const auth = Buffer.from('release:geheimes-passwort').toString('base64');
   assert.ok(calls.includes(`docker-auth {"auths":{"10.0.80.11:30500":{"auth":"${auth}"}}}`), calls);
   assert.ok(calls.includes('curl-config user = "release:geheimes-passwort"'), calls);
+});
+
+// haben die Server nicht dieselbe Einstellung, startet k3s auf der neuen Node nicht
+test('k3s-node.sh: neuer Cluster verschlüsselt Secrets, eine Node übernimmt die Einstellung der ersten', (t) => {
+  const config = (mode: string, first: string) => run(t, 'infra/k3s-node.sh', { 'shipli.env': example }, {
+    ssh: `case "$*" in *encryption-config.json*) echo ${first};; *config.yaml*) sed 's/^/config /' >> "$(dirname "$0")/../calls";; esac`,
+  }, ['10.0.80.12', mode]).calls;
+  assert.match(config('join', 'true'), /^config secrets-encryption: true$/m);
+  const old = config('join', 'false');
+  assert.match(old, /^config secrets-encryption: false$/m);
+  // gefragt wird die erste Node, nicht die neue
+  assert.match(old, /ubuntu@10\.0\.80\.11 .*encryption-config\.json/);
+  assert.match(old, /^config kubelet-arg: \[pod-max-pids=4096\]$/m);
 });
 
 // save() schreibt die Konfiguration nach jedem update neu, was in der Liste fehlt, ist danach weg

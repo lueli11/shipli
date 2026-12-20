@@ -73,6 +73,10 @@ Configuration and secrets (k3s token, registry passwords, initial admin password
 
 Once you are logged in, go to "New project" and create your GitHub App (one per user, private). Then invite friends under "Users".
 
+### Encrypt secrets
+
+New clusters encrypt Kubernetes secrets in etcd. A cluster installed before December 2026 does not; turn it on with the k3s procedure for [existing clusters](https://docs.k3s.io/cli/secrets-encrypt#enable-secrets-encryption-on-an-existing-cluster) (`secrets-encryption: true` goes into `/etc/rancher/k3s/config.yaml` on every node). Take a snapshot with `k3s etcd-snapshot save` first.
+
 ### Backups
 
 Backups are off until you give Shipli an S3 bucket. Set `SHIPLI_BACKUP_TARGET` and `SHIPLI_BACKUP_ENDPOINT` in `~/.config/shipli/shipli.env`, put the keys into `backup-s3` next to it (see [`install/shipli.env.example`](install/shipli.env.example)) and run `infra/manifests-sync.sh --apply` from `~/shipli/current`. Longhorn then saves all volumes hourly and daily, and the Shipli database is dumped every hour.

@@ -97,9 +97,13 @@ export async function login(email: string, password: string, ip?: string, now = 
   return token;
 }
 
+// passt zu keinem Passwort: gerechnet wird auch ohne Konto, sonst verriete die Antwortzeit, welche E-Mails eines haben
+const NO_ACCOUNT = `scrypt$${Buffer.alloc(16).toString('base64')}$${Buffer.alloc(64).toString('base64')}`;
+
 async function checkLogin(email: string, password: string): Promise<string | undefined> {
   const [user] = await sql<{ id: number; password_hash: string }[]>`SELECT id, password_hash FROM users WHERE email = ${email}`;
-  if (!user || !(await verifyPassword(password, user.password_hash))) return undefined;
+  const ok = await verifyPassword(password, user?.password_hash ?? NO_ACCOUNT);
+  if (!user || !ok) return undefined;
   return createSession(user.id);
 }
 

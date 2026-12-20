@@ -176,6 +176,25 @@ test('Login-Sperre h채lt auch gleichzeitige Versuche auf, ein richtiger Login z�
   assert.ok(checked.filter((r) => r.status === 'rejected' && /falsch/.test(r.reason.message)).length <= 10);
 });
 
+// schnellster von f체nf L채ufen, damit ein ausgelasteter Rechner den Vergleich nicht verf채lscht
+async function fastest(run: () => Promise<unknown>): Promise<number> {
+  let best = Infinity;
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    await run().catch(() => {});
+    best = Math.min(best, performance.now() - start);
+  }
+  return best;
+}
+
+test('Antwortzeit beim Login verr채t nicht, ob es die E-Mail gibt', db, async () => {
+  const name = `t${suffix}-zeit`;
+  await acceptInvite(await createInvite(`${name}@example.com`, name), 'langes-passwort');
+  const known = await fastest(() => login(`${name}@example.com`, 'falsches-passwort'));
+  const unknown = await fastest(() => login(`${name}-gibt-es-nicht@example.com`, 'falsches-passwort'));
+  assert.ok(unknown > known / 2, `unbekannt ${unknown.toFixed(1)} ms, bekannt ${known.toFixed(1)} ms`);
+});
+
 test('Registrierung: gleichzeitige Versuche kommen nicht an der Drossel vorbei', db, async () => {
   await sql`DELETE FROM login_failures WHERE key = 'reg:192.0.2.9'`;
   const before = await getRegistration();

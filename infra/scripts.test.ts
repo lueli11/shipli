@@ -35,3 +35,19 @@ test('manifests-sync.sh zeigt die Schlüssel des Backups nicht im Vergleich', (t
   assert.match(out, /AWS_SECRET_ACCESS_KEY/, 'der Unterschied selbst bleibt sichtbar');
   for (const secret of ['neue-kennung', 'neues-geheimnis', 'alte-kennung', 'altes-geheimnis']) assert.ok(!out.includes(secret), secret);
 });
+
+test('release.sh: Passwort für zot nie in den Argumenten eines Programms', (t) => {
+  const { calls } = run(t, 'deploy/release.sh', { 'shipli.env': example, 'zot-release': 'geheimes-passwort', kubeconfig: '' }, {
+    kubectl: 'exit 1',
+    // hält fest, ob die Anmeldung trotzdem ankommt
+    docker: `tmp=$(sed -n 's/.*-v \\([^:]*\\):.*/\\1/p' <<<"$*"); [ -n "$tmp" ] && echo "docker-auth $(cat "$tmp/auth.json" 2>/dev/null | tr -d ' \\n')" >> "$(dirname "$0")/../calls"; true`,
+    // bricht vor dem Ausrollen ab
+    curl: `echo "curl-config $([ -t 0 ] || cat)" >> "$(dirname "$0")/../calls"; exit 22`,
+  });
+  const argv = calls.split('\n').filter((l) => /^(docker|curl|kubectl) /.test(l));
+  assert.ok(argv.some((l) => l.startsWith('docker run')) && argv.some((l) => l.startsWith('curl ')), calls);
+  for (const line of argv) assert.ok(!line.includes('geheimes-passwort'), line);
+  const auth = Buffer.from('release:geheimes-passwort').toString('base64');
+  assert.ok(calls.includes(`docker-auth {"auths":{"10.0.80.11:30500":{"auth":"${auth}"}}}`), calls);
+  assert.ok(calls.includes('curl-config user = "release:geheimes-passwort"'), calls);
+});

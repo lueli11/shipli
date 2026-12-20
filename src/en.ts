@@ -312,6 +312,7 @@ export const EN: Record<string, string> = {
   'Variable "{0}": nur Buchstaben, Ziffern und _, nicht mit einer Ziffer am Anfang': 'Variable "{0}": only letters, digits and _, not starting with a digit',
   'Variable "{0}" setzt Shipli selbst': 'Shipli sets the variable "{0}" itself',
   'Wert ist zu lang (höchstens 32 KB)': 'The value is too long (at most 32 KB)',
+  'Die Variablen eines Projekts dürfen zusammen höchstens 1 MB haben': 'The variables of a project can have at most 1 MB in total',
   '{0} "{1}": Pfad im Repo, z. B. Dockerfile oder apps/web': '{0} "{1}": path in the repo, e.g. Dockerfile or apps/web',
   'Stage "{0}": nur Buchstaben, Ziffern, . _ -': 'Stage "{0}": only letters, digits, . _ -',
 

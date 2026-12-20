@@ -95,7 +95,7 @@ export function validate({ user, project, repo, env = {}, build, replicas = 1, v
   if (replicas !== 1 && replicas !== 2) throw new Error('Betriebsart: einzeln oder Cluster');
   if (replicas > 1 && volume) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht');
   validateName('Projekt', project);
-  if (!REPO.test(repo)) throw new Error(`Repo "${repo}": nur https://github.com/<owner>/<repo>`);
+  if (repo.length > 200 || !REPO.test(repo)) throw new Error(`Repo "${repo}": nur https://github.com/<owner>/<repo>`);
   Object.keys(env).forEach(validateEnvKey);
   if (build) validateBuild(build);
 }

@@ -239,12 +239,23 @@ export async function listEnvKeys(userId: number, projectId: number): Promise<st
   return rows.map((r) => r.key);
 }
 
+const MAX_ENV_BYTES = 2 ** 20;
+
 export async function setEnv(userId: number, projectId: number, key: string, value: string): Promise<void> {
   validateEnvKey(key);
   if (value.length > 32_768) throw new Error('Wert ist zu lang (höchstens 32 KB)');
-  if (!(await getProject(userId, projectId))) throw new Error('Projekt nicht gefunden');
-  await sql`INSERT INTO project_env (project_id, key, value) VALUES (${projectId}, ${key}, ${value})
-    ON CONFLICT (project_id, key) DO UPDATE SET value = EXCLUDED.value`;
+  if (!isId(projectId)) throw new Error('Projekt nicht gefunden');
+  await sql.begin(async (tx) => {
+    // FOR UPDATE: gleichzeitige Anfragen können die Grenze nicht gemeinsam überschreiten
+    const [p] = await tx`SELECT id FROM projects WHERE id = ${projectId} AND user_id = ${userId} FOR UPDATE`;
+    if (!p) throw new Error('Projekt nicht gefunden');
+    const [{ bytes }] = await tx<{ bytes: number }[]>`
+      SELECT coalesce(sum(octet_length(key) + octet_length(value)), 0)::int AS bytes FROM project_env WHERE project_id = ${projectId} AND key <> ${key}`;
+    // mehr fasst das Secret in Kubernetes ohnehin nicht, der Deploy bräche erst dort ab
+    if (bytes + Buffer.byteLength(key + value) > MAX_ENV_BYTES) throw new Error('Die Variablen eines Projekts dürfen zusammen höchstens 1 MB haben');
+    await tx`INSERT INTO project_env (project_id, key, value) VALUES (${projectId}, ${key}, ${value})
+      ON CONFLICT (project_id, key) DO UPDATE SET value = EXCLUDED.value`;
+  });
 }
 
 export async function unsetEnv(userId: number, projectId: number, key: string): Promise<void> {

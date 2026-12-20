@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { acceptInvite, createInvite, userBySession } from './auth.ts';
-import { createProject, getDeployment, startDeploy } from './projects.ts';
+import { createProject, getDeployment, listEnvKeys, setEnv, startDeploy } from './projects.ts';
 import { sql } from './db.ts';
 
 // Deploy von Anfang bis Ende gegen eine nachgebaute Kubernetes-API auf localhost, ohne Cluster und ohne GitHub
@@ -113,4 +113,19 @@ test('Logs alter Deploys werden geleert, die 20 neuesten bleiben', db, async () 
   await (await startDeploy(u, id, sha)).run();
   const logs = await sql<{ log: string }[]>`SELECT log FROM deployments WHERE project_id = ${id} ORDER BY id DESC`;
   assert.deepEqual(logs.map((l) => l.log.length > 0), logs.map((_, i) => i < 20));
+});
+
+test('Variablen eines Projekts: zusammen höchstens 1 MiB, auch bei gleichzeitigen Anfragen', db, async () => {
+  const u = await newUser('env');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const value = 'ü'.repeat(32_768); // 64 KiB
+  const results = await Promise.allSettled(Array.from({ length: 20 }, (_, i) => setEnv(u.id, id, `K${i}`, value)));
+  assert.equal((await listEnvKeys(u.id, id)).length, 15); // Namen zählen mit, der 16. passt nicht mehr ganz
+  assert.ok(results.every((r) => r.status === 'fulfilled' || /höchstens 1 MB/.test(r.reason.message)));
+  // ändern und kleinere Werte gehen weiter
+  const [key] = await listEnvKeys(u.id, id);
+  await setEnv(u.id, id, key, value);
+  await setEnv(u.id, id, 'KLEIN', 'wert');
+  assert.equal((await listEnvKeys(u.id, id)).length, 16);
+  await assert.rejects(createProject(u, 'lang', `https://github.com/lueli11/${'x'.repeat(1000)}`), /Repo/);
 });

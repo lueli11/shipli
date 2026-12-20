@@ -208,9 +208,11 @@ export async function startDeploy(user: User, projectId: number, sha?: string): 
   try {
     [{ id }] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${projectId}) RETURNING id`;
   } catch (err) {
-    if ((err as { code?: string }).code === '23505') throw new Error('Es läuft schon ein Build');
+    if ((err as { code?: string }).code === '23505') throw Object.assign(new Error('Es läuft schon ein Build'), { building: true });
     throw err;
   }
+  // von Hand gestartet: nimmt den neuesten Commit, ein gemerkter Push ist darin schon enthalten
+  if (!sha) await sql`UPDATE projects SET pending_sha = NULL WHERE id = ${projectId}`;
   const volume = project.volume_path && project.volume_mib ? { path: project.volume_path, mib: project.volume_mib } : undefined;
   const db = await getDatabase(user.id, projectId);
   const build: Build = project.dockerfile
@@ -222,7 +224,9 @@ export async function startDeploy(user: User, projectId: number, sha?: string): 
     run: async () => {
       // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
       if (db) await refreshDbPolicy(user.name, project.name, db, project.replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
-      await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, sha, volume, build, replicas: project.replicas, database });
+      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, sha, volume, build, replicas: project.replicas, database });
+      const next = await startPending(projectId, built).catch((err) => console.warn(`Gemerkter Push für Projekt ${projectId}: ${(err as Error).message}`));
+      if (next) await next.run();
     },
   };
 }
@@ -237,6 +241,45 @@ export async function setStopped(user: User, projectId: number, stopped: boolean
   await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
 }
 
+type Started = Awaited<ReturnType<typeof startDeploy>>;
+
+/**
+ * Startet den Commit, dessen Push während eines Builds kam (projects.pending_sha). Wer ihn aus der Zeile nimmt, startet
+ * ihn, auch bei zwei Replikas also nur einmal. built: der eben gebaute Commit, nochmals bauen brächte nichts.
+ */
+export async function startPending(projectId: number, built?: string): Promise<Started | undefined> {
+  const [p] = await sql<(User & { sha: string; stopped: boolean })[]>`
+    UPDATE projects p SET pending_sha = NULL
+    FROM (SELECT id, pending_sha FROM projects WHERE id = ${projectId} AND pending_sha IS NOT NULL FOR UPDATE) alt, users u
+    WHERE p.id = alt.id AND u.id = p.user_id AND NOT EXISTS (SELECT 1 FROM deployments WHERE project_id = p.id AND status = 'building')
+    RETURNING u.id, u.email, u.name, alt.pending_sha AS sha, p.stopped`;
+  if (!p || p.stopped || p.sha === built) return undefined;
+  const { sha, stopped: _, ...user } = p;
+  return deployPushed(user, projectId, sha);
+}
+
+/** Deploy für einen Push; läuft schon ein Build, merkt sich das Projekt den Commit und baut ihn danach. */
+async function deployPushed(user: User, projectId: number, sha: string): Promise<Started | undefined> {
+  try {
+    return await startDeploy(user, projectId, sha);
+  } catch (err) {
+    if (!(err as { building?: boolean }).building) throw err;
+    await sql`UPDATE projects SET pending_sha = ${sha} WHERE id = ${projectId}`;
+    // endete der Build genau dazwischen, hat er den Commit nicht mehr gesehen
+    return startPending(projectId);
+  }
+}
+
+/** Gemerkte Pushes, deren Build mit seiner Replika starb; läuft mit der Messung (src/metrics.ts). */
+export async function resumePending(): Promise<void> {
+  const rows = await sql<{ id: number }[]>`SELECT id FROM projects p WHERE pending_sha IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM deployments WHERE project_id = p.id AND status = 'building')`;
+  for (const { id } of rows) {
+    const next = await startPending(id);
+    if (next) void next.run().catch((err) => console.warn(`Gemerkter Push für Projekt ${id}: ${(err as Error).message}`));
+  }
+}
+
 /** Push-Webhook: alle Projekte des Users (dem die App gehört) mit diesem Repo neu deployen, ausser gestoppte. */
 export async function startDeploysForPush(userId: number, repoFullName: string, sha: string) {
   const rows = await sql<(User & { project_id: number })[]>`
@@ -245,7 +288,8 @@ export async function startDeploysForPush(userId: number, repoFullName: string, 
   const started = [];
   for (const { project_id, ...user } of rows) {
     try {
-      started.push(await startDeploy(user, project_id, sha));
+      const d = await deployPushed(user, project_id, sha);
+      if (d) started.push(d);
     } catch (err) {
       console.warn(`Push-Deploy für Projekt ${project_id} übersprungen: ${(err as Error).message}`);
     }
@@ -324,7 +368,8 @@ export async function unsetEnv(userId: number, projectId: number, key: string): 
   await sql`DELETE FROM project_env e USING projects p WHERE p.id = e.project_id AND p.user_id = ${userId} AND e.project_id = ${projectId} AND e.key = ${key}`;
 }
 
-async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'limits'>): Promise<void> {
+/** Gibt den gebauten Commit zurück, bei einem Fehler nichts. */
+async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'limits'>): Promise<string | undefined> {
   let pending = '';
   let chain = Promise.resolve();
   const flush = () => {
@@ -382,4 +427,5 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
       .then((bytes) => sql`UPDATE deployments SET image_bytes = ${bytes} WHERE id = ${id}`)
       .catch((err) => console.warn(`Imagegrösse für ${input.user}/${input.project}: ${(err as Error).message}`));
   }
+  return result.sha;
 }

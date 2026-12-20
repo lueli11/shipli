@@ -12,7 +12,7 @@ state=$(dirname "$SHIPLI_ENV")
 read -ra nodes <<<"$SHIPLI_NODES"
 first=${nodes[0]}
 export SHIPLI_DOMAIN_SCHEME=${SHIPLI_DOMAIN_SCHEME:-http} SHIPLI_HIDE_APP_URL=${SHIPLI_HIDE_APP_URL:-}
-export SHIPLI_CONCURRENT_BUILDS=${SHIPLI_CONCURRENT_BUILDS:-}
+export SHIPLI_CONCURRENT_BUILDS=${SHIPLI_CONCURRENT_BUILDS:-} SHIPLI_ALERT_URL=${SHIPLI_ALERT_URL:-}
 # Longhorn: eine Kopie pro Node, höchstens 3
 export SHIPLI_REPLICAS=$(( ${#nodes[@]} < 3 ? ${#nodes[@]} : 3 ))
 # CNPG-Operator, Shipli-Datenbank und zot laufen doppelt, aber nie zweimal auf demselben Node: mit einer VM nur einmal

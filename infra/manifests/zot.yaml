@@ -4,7 +4,8 @@
 # Ohne Anmeldung geht nichts; Konten und Konfiguration (src/zot-config.json) legt scripts/zot-sync.ts an.
 # Aufräumen (in src/zot-config.json, je Instanz): pro Repo die 5 neuesten Tags plus buildcache; Apps laufen per Digest, darum bleiben auch die 3
 # neuesten Images ohne Tag (ein fehlgeschlagener Deploy darf der laufenden App das Image nicht wegnehmen).
-# Images gelöschter Projekte räumt zot ganz weg, die Liste dieser Repos schreibt scripts/zot-sync.ts in die Konfiguration.
+# Images gelöschter Projekte räumt zot ganz weg, die Liste dieser Repos schreibt scripts/zot-sync.ts in die Konfiguration;
+# die Images gelöschter User löscht scripts/zot-sync.ts nach 7 Tagen selbst.
 # Metriken (/metrics, nur Konto puller): belegter Platz pro Repo, daraus rechnet Shipli die Grenze pro User (src/limits.ts)
 apiVersion: v1
 kind: Namespace

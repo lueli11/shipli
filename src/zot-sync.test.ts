@@ -23,6 +23,14 @@ test('zot-Konten: Rechte pro User, Passwörter bleiben, htpasswd stabil', async 
   assert.ok(!removed.htpasswd.includes('u-nino') && !JSON.parse(removed.config).http.accessControl.repositories['nino/**']);
 });
 
+test('Images gelöschter User: nur dort darf release löschen, nie bei einem lebenden User', async () => {
+  const { config } = await buildAccounts(['nino'], new Map(), system, '', ['weg']);
+  const repos = JSON.parse(config).http.accessControl.repositories;
+  assert.deepEqual(repos['weg/**'].policies[0], { users: ['release'], actions: ['read', 'delete'] });
+  assert.ok(!JSON.stringify(repos['nino/**']).includes('delete') && !JSON.stringify(repos['**']).includes('delete'));
+  for (const bad of ['nino', 'shipli', 'a/b']) await assert.rejects(buildAccounts(['nino'], new Map(), system, '', [bad]), bad);
+});
+
 test('zot-Konten: kaputte Namen aus der DB brechen ab', async () => {
   for (const bad of ['shipli', 'Nino', 'a/b', '../x', 'x"}']) await assert.rejects(buildAccounts([bad], new Map(), system), bad);
 });
@@ -62,10 +70,10 @@ test('zot gleicht nur die neuesten Images ab, sonst holte es zurück, was es ger
   assert.deepEqual(policy.keepTags.slice(1), JSON.parse(config).storage.retention.policies[0].keepTags);
 });
 
-test('Images gelöschter Projekte: eigene Regel, die nichts behält; nie Shipli selbst, nie alles auf einmal', async () => {
+test('Images gelöschter Projekte: eigene Regel, die nichts behält; nie Shipli selbst, nichts bei leerer Datenbank', async () => {
   const projects = ['nino/blog'];
-  assert.deepEqual(orphansOf(['nino/weg', 'nino/blog', 'nino/weg', 'anna/app', 'shipli/app', 'shipli/proxy/caddy', '**'], projects), ['anna/app', 'nino/weg']);
-  assert.deepEqual(orphansOf(['nino/blog'], []), []);
+  assert.deepEqual(orphansOf(['nino/weg', 'nino/blog', 'nino/weg', 'anna/app', 'shipli/app', 'shipli/proxy/caddy', '**'], projects, ['nino']), ['nino/weg']);
+  assert.deepEqual(orphansOf(['nino/blog'], [], []), []);
   const { config } = await buildAccounts(['nino'], new Map(), system);
   const before = JSON.parse(config).storage.retention.policies;
   const { policies } = JSON.parse(instanceConfig(config, 0, { deployed: [], orphans: ['nino/weg'] })).storage.retention;

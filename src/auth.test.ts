@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { acceptInvite, changePassword, checkPassword, clientIp, createApiToken, createFirstAdmin, createInvite, getRegistration, hashPassword, inviteByToken, login, register, setRegistration, userByApiToken, userBySession, verifyPassword } from './auth.ts';
-import { concurrentBuilds, createProject, deploysAhead, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush } from './projects.ts';
+import { concurrentBuilds, createProject, deploysAhead, failStaleDeploys, getDeployment, getProject, listProjects, startDeploy, startDeploysForPush, startPending } from './projects.ts';
 import { sql } from './db.ts';
 
 const db = { skip: !process.env.DATABASE_URL && 'DATABASE_URL fehlt' };
@@ -135,6 +135,38 @@ test('Push startet gestoppte Projekte nicht', db, async () => {
   await sql`UPDATE projects SET stopped = true WHERE id = ${id}`;
   assert.equal((await startDeploysForPush(u.id, `t${suffix}/stopp`, 'a'.repeat(40))).length, 0);
   assert.equal((await getProject(u.id, id))!.stopped, true);
+});
+
+test('Push während eines Builds geht nicht verloren: der letzte Commit startet danach, genau einmal', db, async () => {
+  const u = await newUser('pend');
+  const id = await createProject(u, 'app', `https://github.com/t${suffix}/pend`);
+  const push = (c: string) => startDeploysForPush(u.id, `t${suffix}/pend`, c.repeat(40));
+  const pending = async () => (await sql<{ pending_sha: string | null }[]>`SELECT pending_sha FROM projects WHERE id = ${id}`)[0].pending_sha;
+  const finish = (dep: number) => sql`UPDATE deployments SET status = 'done' WHERE id = ${dep}`;
+
+  const [first] = await push('a');
+  assert.equal((await push('b')).length, 0);
+  assert.equal((await push('c')).length, 0);
+  assert.equal(await pending(), 'c'.repeat(40));
+  assert.equal(await startPending(id), undefined, 'solange der Build läuft, startet nichts');
+  await finish(first.id);
+  // beide Replikas gleichzeitig: nur eine bekommt ihn
+  const started = (await Promise.all([startPending(id), startPending(id)])).filter((d) => d !== undefined);
+  assert.equal(started.length, 1);
+  assert.equal(await pending(), null);
+
+  // derselbe Commit wurde eben gebaut: kein zweites Mal
+  assert.equal((await push('d')).length, 0);
+  await finish(started[0].id);
+  assert.equal(await startPending(id, 'd'.repeat(40)), undefined);
+  assert.equal(await pending(), null);
+
+  // gestoppt: verwerfen statt starten; von Hand gestartet: HEAD enthält ihn schon
+  await sql`UPDATE projects SET pending_sha = ${'e'.repeat(40)}, stopped = true WHERE id = ${id}`;
+  assert.equal(await startPending(id), undefined);
+  await sql`UPDATE projects SET pending_sha = ${'e'.repeat(40)} WHERE id = ${id}`;
+  await startDeploy(u, id);
+  assert.equal(await pending(), null);
 });
 
 test('Passwort ändern: altes nötig, andere Geräte abgemeldet, eigene Session bleibt', db, async () => {

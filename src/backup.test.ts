@@ -180,10 +180,10 @@ test('Manifeste: Shipli darf genau die geprüften CronJobs lesen, und die gibt e
   const backup = yaml('infra/backup.yaml').filter((o) => o.kind === 'CronJob' || o.kind === 'RecurringJob').map((o) => `${o.metadata.namespace}/${o.metadata.name}`);
   assert.deepEqual(backup.sort(), asked.sort());
   const shipli = yaml('deploy/shipli.yaml');
-  const allowed = shipli.filter((o) => o.kind === 'Role').flatMap((o) => o.rules.filter((r) => r.resources.includes('cronjobs')).flatMap((r) => {
+  const binding = (o: typeof shipli[number]) => shipli.find((b) => b.kind === 'RoleBinding' && b.metadata.namespace === o.metadata.namespace && b.roleRef.name === o.metadata.name);
+  // der CronJob backup-waechter hat seine eigene Rolle
+  const allowed = shipli.filter((o) => o.kind === 'Role' && binding(o)?.subjects.some((s) => s.name === 'shipli')).flatMap((o) => o.rules.filter((r) => r.resources.includes('cronjobs')).flatMap((r) => {
     assert.deepEqual(r.verbs, ['get']);
-    const binding = shipli.find((b) => b.kind === 'RoleBinding' && b.metadata.namespace === o.metadata.namespace && b.roleRef.name === o.metadata.name);
-    assert.deepEqual(binding?.subjects.map((s) => s.name), ['shipli']);
     return r.resourceNames!.map((n) => `${o.metadata.namespace}/${n}`);
   }));
   assert.deepEqual(allowed.sort(), asked.sort());

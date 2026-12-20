@@ -128,6 +128,9 @@ CREATE TABLE IF NOT EXISTS pod_metrics (
 );
 CREATE INDEX IF NOT EXISTS pod_metrics_user ON pod_metrics (user_id, at);
 CREATE INDEX IF NOT EXISTS pod_metrics_at ON pod_metrics (at);
+-- dauerhafter Ordner: belegt und Grösse in Bytes, NULL ohne Ordner
+ALTER TABLE pod_metrics ADD COLUMN IF NOT EXISTS folder bigint;
+ALTER TABLE pod_metrics ADD COLUMN IF NOT EXISTS folder_total bigint;
 
 -- Bandbreite pro Tag bleibt länger als die Rohwerte (7 Tage)
 CREATE TABLE IF NOT EXISTS usage_daily (
@@ -137,6 +140,8 @@ CREATE TABLE IF NOT EXISTS usage_daily (
   tx bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, day)
 );
+ALTER TABLE usage_daily ADD COLUMN IF NOT EXISTS cpu_seconds double precision NOT NULL DEFAULT 0;
+ALTER TABLE usage_daily ADD COLUMN IF NOT EXISTS memory_peak bigint NOT NULL DEFAULT 0;  -- Bytes, alle Pods des Users zusammen
 
 -- Phase 4: Dateiname aus der Google Search Console (Methode HTML-Datei), gilt für alle Domains des Projekts
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS google_verification text;
@@ -194,6 +199,9 @@ ALTER TABLE deployments ADD COLUMN IF NOT EXISTS alive_at timestamptz NOT NULL D
 
 -- gestoppt: Deployment auf 0 Pods, alles andere bleibt (Ordner, Domains, Variablen); ein Push startet sie nicht
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS stopped boolean NOT NULL DEFAULT false;
+
+-- Commit eines Pushes, der während eines Builds kam; der nächste Deploy startet, sobald der Build fertig ist
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS pending_sha text;
 
 -- Phase 9: Postgres pro Projekt (CloudNativePG-Cluster <projekt>-db im Namespace des Users). Den Stand liefert der
 -- Cluster selbst; env_name: Variable mit der Verbindungs-URL (secretKeyRef auf <projekt>-db-app), NULL = keine

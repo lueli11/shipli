@@ -42,7 +42,7 @@ test('release.sh: Passwort für zot nie in den Argumenten eines Programms', (t) 
     // hält fest, ob die Anmeldung trotzdem ankommt
     docker: `tmp=$(sed -n 's/.*-v \\([^:]*\\):.*/\\1/p' <<<"$*"); [ -n "$tmp" ] && echo "docker-auth $(cat "$tmp/auth.json" 2>/dev/null | tr -d ' \\n')" >> "$(dirname "$0")/../calls"; true`,
     // bricht vor dem Ausrollen ab
-    curl: `echo "curl-config $([ -t 0 ] || cat)" >> "$(dirname "$0")/../calls"; exit 22`,
+    curl: `[ "$1" = -K ] && echo "curl-config $(cat "$2")" >> "$(dirname "$0")/../calls"; exit 22`,
   });
   const argv = calls.split('\n').filter((l) => /^(docker|curl|kubectl) /.test(l));
   assert.ok(argv.some((l) => l.startsWith('docker run')) && argv.some((l) => l.startsWith('curl ')), calls);

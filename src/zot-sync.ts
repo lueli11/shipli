@@ -13,9 +13,9 @@ export type Accounts = { htpasswd: string; config: string; passwords: Map<string
 /**
  * Baut htpasswd und config.json. Bestehende Passwörter (aus den Push-Secrets) bleiben, und eine Zeile aus dem alten
  * htpasswd wird übernommen, solange sie zum Passwort passt: bcrypt salzt jedes Mal neu, sonst änderte sich das Secret
- * bei jedem Durchlauf und zot lüde jedes Mal neu.
+ * bei jedem Durchlauf und zot lüde jedes Mal neu. purge: gelöschte User, deren Images weg sollen; nur dort darf release löschen.
  */
-export async function buildAccounts(users: string[], known: Map<string, string>, system: { release: string; puller: string }, oldHtpasswd = ''): Promise<Accounts> {
+export async function buildAccounts(users: string[], known: Map<string, string>, system: { release: string; puller: string }, oldHtpasswd = '', purge: string[] = []): Promise<Accounts> {
   for (const u of users) {
     // Namen landen in Secret-Namen und Policies; die DB prüft das Format nicht selbst
     if (!NAME.test(u) || u === 'shipli') throw new Error(`Ungültiger Username in der DB: '${u}'`);
@@ -33,6 +33,10 @@ export async function buildAccounts(users: string[], known: Map<string, string>,
   for (const u of users) {
     repos[`${u}/**`] = { policies: [{ users: [`u-${u}`], actions: ['read', 'create', 'update'] }, { users: ['puller'], actions: ['read'] }] };
   }
+  for (const u of purge) {
+    if (!NAME.test(u) || u === 'shipli' || users.includes(u)) throw new Error(`Images von '${u}' werden nicht gelöscht`);
+    repos[`${u}/**`] = { policies: [{ users: ['release'], actions: ['read', 'delete'] }, { users: ['puller'], actions: ['read'] }] };
+  }
   return { htpasswd: lines.join('\n') + '\n', config: JSON.stringify(config, null, 2), passwords };
 }
 
@@ -49,9 +53,9 @@ export const zotInstance = (i: number) => `zot-${i}.zot.svc.cluster.local:5000`;
 export type Repos = { deployed: { repo: string; shas: string[] }[]; orphans: string[] };
 const REPO = /^[a-z0-9]+(-[a-z0-9]+)*\/[a-z0-9]+([._-]+[a-z0-9]+)*$/;
 
-/** Repos in zot, zu denen es kein Projekt mehr gibt. Ohne ein einziges Projekt keine: dann ist eher die DB leer als alles gelöscht. */
-export const orphansOf = (catalog: string[], projects: string[]): string[] =>
-  projects.length ? [...new Set(catalog)].filter((r) => REPO.test(r) && !r.startsWith('shipli/') && !projects.includes(r)).sort() : [];
+/** Repos gelöschter Projekte. Nur von Usern, die es gibt: die Images gelöschter User räumt purgeImages() nach 7 Tagen weg, und eine leere DB löscht nichts. */
+export const orphansOf = (catalog: string[], projects: string[], users: string[]): string[] =>
+  [...new Set(catalog)].filter((r) => REPO.test(r) && users.includes(r.split('/')[0]) && !projects.includes(r)).sort();
 
 /** Konfiguration einer Instanz (0 oder 1) samt Sync von der anderen; Datei für zot ist config-<i>.json. */
 export function instanceConfig(config: string, i: number, { deployed, orphans }: Repos = { deployed: [], orphans: [] }): string {

@@ -69,6 +69,7 @@ export const EN: Record<string, string> = {
   'CPU (garantiert, kurz bis 4×)': 'CPU (guaranteed, short bursts up to 4×)',
   'Speicher (Images und /tmp)': 'Storage (images and /tmp)',
   'Ordner und Datenbanken (zugeteilt)': 'Folders and databases (allocated)',
+  'Ordner von {0} (belegt)': 'Folder of {0} (used)',
   'Bandbreite im {0}': 'Bandwidth in {0}',
   'der garantierten CPU': 'of the guaranteed CPU',
   'Alle Projekte': 'All projects',
@@ -454,6 +455,7 @@ export const EN: Record<string, string> = {
   'Keine Registry-Instanz erreichbar, Build abgebrochen. In ein paar Minuten nochmals versuchen.': 'No registry instance reachable, build cancelled. Try again in a few minutes.',
   'Ungültiger Commit {0}': 'Invalid commit {0}',
   'Im Cluster ist gerade kein Platz für deinen Ordner. Frag den Admin.': 'The cluster has no room for your folder right now. Ask the admin.',
+  'Dein Ordner ist ausgefallen, keine seiner Kopien ist lesbar. Frag den Admin, er kann ihn aus dem Backup zurückholen.': 'Your folder has failed, none of its copies is readable. Ask the admin, they can restore it from the backup.',
   'Abgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.': 'Cancelled: the Shipli replica that ran the deploy no longer responds. Just deploy again.',
 
   // Backup-Alarm (src/backup.ts)

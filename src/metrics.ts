@@ -3,6 +3,7 @@ import { CoreV1Api, KubeConfig } from '@kubernetes/client-node';
 import type { ReservedSql } from 'postgres';
 import { sql } from './db.ts';
 import { watchBackups } from './backup.ts';
+import { volumeOf } from './deploy.ts';
 import { imageBytesOf } from './limits.ts';
 
 // Messwerte kommen nur aus /stats/summary der Kubelets (wie Dokploys Sammler, aber ohne Docker-Socket).
@@ -15,10 +16,12 @@ const KEEP_DAILY = '13 months';
 type Counter = { rx: number; tx: number };
 type Summary = {
   node: { nodeName: string; cpu?: { usageNanoCores?: number }; memory?: { workingSetBytes?: number }; fs?: { usedBytes?: number; capacityBytes?: number }; network?: { rxBytes?: number; txBytes?: number } };
-  pods: { podRef: { name: string; namespace: string; uid: string }; cpu?: { usageNanoCores?: number }; memory?: { workingSetBytes?: number }; network?: { rxBytes?: number; txBytes?: number }; 'ephemeral-storage'?: { usedBytes?: number } }[];
+  pods: { podRef: { name: string; namespace: string; uid: string }; cpu?: { usageNanoCores?: number }; memory?: { workingSetBytes?: number }; network?: { rxBytes?: number; txBytes?: number }; 'ephemeral-storage'?: { usedBytes?: number };
+    volume?: { usedBytes?: number; capacityBytes?: number; pvcRef?: { name: string } }[] }[];
 };
 export type NodeRow = { node: string; cpu: number; cpu_total: number; memory: number; memory_total: number; disk: number; disk_total: number; rx: number; tx: number };
-export type PodRow = { user_id: number; project: string; pod: string; cpu: number; memory: number; disk: number; rx: number; tx: number };
+export type PodRow = { user_id: number; project: string; pod: string; cpu: number; memory: number; disk: number; rx: number; tx: number;
+  folder: number | null; folder_total: number | null }; // dauerhafter Ordner: belegt und Grösse des Dateisystems
 
 /** Zuwachs eines Zählers; nach einem Neustart beginnt er bei 0, dann zählt der neue Stand ganz. */
 export const delta = (prev: number | undefined, cur: number) => (prev === undefined ? 0 : cur < prev ? cur : cur - prev);
@@ -57,13 +60,17 @@ export function parseSummary(
     const { name, namespace, uid } = p.podRef;
     const userId = namespace.startsWith('shipli-u-') ? users.get(namespace.slice('shipli-u-'.length)) : undefined;
     if (userId === undefined) continue;
+    const project = projectOfPod(name);
+    const folder = p.volume?.find((v) => v.pvcRef?.name === volumeOf(project));
     pods.push({
       user_id: userId,
-      project: projectOfPod(name),
+      project,
       pod: name,
       cpu: milli(p.cpu?.usageNanoCores),
       memory: p.memory?.workingSetBytes ?? 0,
       disk: p['ephemeral-storage']?.usedBytes ?? 0,
+      folder: folder?.usedBytes ?? null,
+      folder_total: folder?.capacityBytes ?? null,
       ...count(`pod/${uid}`, p.network),
     });
   }
@@ -98,6 +105,16 @@ async function kubeletSummary(kc: KubeConfig, ip: string, port: number): Promise
   });
 }
 
+/** Was eine Messrunde pro User zu usage_daily beiträgt; RAM ist die Summe seiner Pods in dieser Runde. */
+export function dailyUsage(pods: PodRow[]): Map<number, Counter & { cpu_seconds: number; memory: number }> {
+  const users = new Map<number, Counter & { cpu_seconds: number; memory: number }>();
+  for (const p of pods) {
+    const u = users.get(p.user_id) ?? { rx: 0, tx: 0, cpu_seconds: 0, memory: 0 };
+    users.set(p.user_id, { rx: u.rx + p.rx, tx: u.tx + p.tx, cpu_seconds: u.cpu_seconds + (p.cpu / 1000) * (INTERVAL_MS / 1000), memory: u.memory + p.memory });
+  }
+  return users;
+}
+
 const prev = new Map<string, Counter>();
 let lastPrune = 0;
 
@@ -124,15 +141,10 @@ export async function collect(kc: KubeConfig): Promise<{ nodes: number; pods: nu
   }));
   if (nodeRows.length) await sql`INSERT INTO node_metrics ${sql(nodeRows.map((r) => ({ at, ...r })))}`;
   if (podRows.length) await sql`INSERT INTO pod_metrics ${sql(podRows.map((r) => ({ at, ...r })))}`;
-  const perUser = new Map<number, Counter>();
-  for (const p of podRows) {
-    const u = perUser.get(p.user_id) ?? { rx: 0, tx: 0 };
-    perUser.set(p.user_id, { rx: u.rx + p.rx, tx: u.tx + p.tx });
-  }
-  for (const [userId, c] of perUser) {
-    if (!c.rx && !c.tx) continue;
-    await sql`INSERT INTO usage_daily (user_id, day, rx, tx) VALUES (${userId}, ${at}::date, ${c.rx}, ${c.tx})
-      ON CONFLICT (user_id, day) DO UPDATE SET rx = usage_daily.rx + EXCLUDED.rx, tx = usage_daily.tx + EXCLUDED.tx`;
+  for (const [userId, d] of dailyUsage(podRows)) {
+    await sql`INSERT INTO usage_daily (user_id, day, rx, tx, cpu_seconds, memory_peak) VALUES (${userId}, ${at}::date, ${d.rx}, ${d.tx}, ${d.cpu_seconds}, ${d.memory})
+      ON CONFLICT (user_id, day) DO UPDATE SET rx = usage_daily.rx + EXCLUDED.rx, tx = usage_daily.tx + EXCLUDED.tx,
+        cpu_seconds = usage_daily.cpu_seconds + EXCLUDED.cpu_seconds, memory_peak = greatest(usage_daily.memory_peak, EXCLUDED.memory_peak)`;
   }
   if (Date.now() - lastPrune > 3600_000) {
     lastPrune = Date.now();
@@ -188,7 +200,9 @@ export function startCollector(): void {
     // nicht abwarten: ein hängender Mailserver soll die Messung nicht anhalten
     void watchBackups(kc);
     // dynamisch: projects.ts hängt über deploy.ts an dieser Datei
-    await (await import('./projects.ts')).failStaleDeploys();
+    const { failStaleDeploys, resumePending } = await import('./projects.ts');
+    await failStaleDeploys();
+    await resumePending();
     return collect(kc);
   }).then(
     (r) => {
@@ -272,6 +286,18 @@ export async function userSeries(userId: number, project: string | undefined, n:
     networkIn: round(Number(r.rx) / 1024 / (INTERVAL_MS / 1000), 1),
     networkOut: round(Number(r.tx) / 1024 / (INTERVAL_MS / 1000), 1),
   }));
+}
+
+export type Folder = { user_id: number; project: string; path: string; used: number; total: number }; // Bytes
+
+/** Belegte Bytes der dauerhaften Ordner (letzte Messung); fehlt, solange die App nicht läuft. */
+export async function folders(userId?: number): Promise<Folder[]> {
+  const rows = await sql<{ user_id: number; project: string; path: string; used: string; total: string }[]>`
+    SELECT p.user_id, p.name AS project, p.volume_path AS path, m.folder AS used, m.folder_total AS total FROM projects p
+    JOIN LATERAL (SELECT folder, folder_total FROM pod_metrics WHERE user_id = p.user_id AND project = p.name AND folder IS NOT NULL
+      AND at > now() - interval '2 minutes' ORDER BY at DESC LIMIT 1) m ON true
+    WHERE p.volume_path IS NOT NULL ${userId === undefined ? sql`` : sql`AND p.user_id = ${userId}`} ORDER BY p.name`;
+  return rows.map((r) => ({ ...r, used: Number(r.used), total: Number(r.total) }));
 }
 
 export type Usage = {

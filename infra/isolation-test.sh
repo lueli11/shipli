@@ -90,7 +90,7 @@ spec:
   volumes: [{ name: t, configMap: { name: isolation-test } }]
   containers:
     - name: t
-      image: alpine:3.22
+      image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
       command: [sh, /t/t.sh]
       resources: { requests: { cpu: 50m, memory: 32Mi }, limits: { cpu: 100m, memory: 64Mi } }
       securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }

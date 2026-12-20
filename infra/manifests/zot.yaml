@@ -65,7 +65,7 @@ spec:
         - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
       containers:
         - name: zot
-          image: ghcr.io/project-zot/zot:v2.1.23
+          image: ghcr.io/project-zot/zot:v2.1.23@sha256:9d3de83ac2099e6f4843045b4c9b65b7e8baf40f92d28f54906dee9d4d390fd7
           args: [serve, /etc/zot/config.json]
           ports: [{ containerPort: 5000 }]
           startupProbe: { httpGet: { path: /startupz, port: 5000 }, periodSeconds: 5, failureThreshold: 60 }
@@ -131,7 +131,7 @@ spec:
         - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
       containers:
         - name: zot
-          image: ghcr.io/project-zot/zot:v2.1.23
+          image: ghcr.io/project-zot/zot:v2.1.23@sha256:9d3de83ac2099e6f4843045b4c9b65b7e8baf40f92d28f54906dee9d4d390fd7
           args: [serve, /etc/zot/config.json]
           ports: [{ containerPort: 5000 }]
           startupProbe: { httpGet: { path: /startupz, port: 5000 }, periodSeconds: 5, failureThreshold: 60 }

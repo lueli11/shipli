@@ -32,7 +32,7 @@ fi
 for t in "${targets[@]}"; do
   # als Datei statt in den Argumenten: die sieht jeder Prozess auf dem Rechner
   (umask 077; printf '{"auths":{"%s":{"auth":"%s"}}}' "$t" "$(printf %s "$ZOT_AUTH" | base64 | tr -d '\n')" > "$tmp/auth.json")
-  docker run --rm --network host -v "$tmp:/work:ro" quay.io/skopeo/stable:v1.20.0 \
+  docker run --rm --network host -v "$tmp:/work:ro" quay.io/skopeo/stable:v1.20.0@sha256:47853bb9fb24202af9110531ebd6e43c5f97701254ca290596640290d17942f4 \
     copy --dest-tls-verify=false --dest-authfile /work/auth.json docker-archive:/work/image.tar "docker://$t/shipli/app:$tag" >/dev/null
 done
 digest=$(printf 'user = "%s"\n' "$ZOT_AUTH" | curl -K - -fsSI -H 'Accept: application/vnd.oci.image.manifest.v1+json' -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \

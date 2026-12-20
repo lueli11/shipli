@@ -64,7 +64,7 @@ spec:
           containers:
             - name: dump
               # gleiche Hauptversion wie shipli-db (deploy/db.yaml), pg_dump verweigert neuere Server
-              image: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
+              image: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:aa612272d7842711011a266d763111ff0ada3a61b7c040d1e6905654fdd5b0f5
               env:
                 - { name: PGHOST, value: shipli-db-rw }
                 - { name: PGDATABASE, value: shipli }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -59,4 +59,20 @@ test('Installer behält beim Speichern jede Einstellung aus der Vorlage', () => 
   const known = [...example.matchAll(/^#?(SHIPLI_\w+)=/gm)].map((m) => m[1]);
   assert.ok(known.length > 10);
   assert.deepEqual(known.filter((v) => !saved.includes(v)), []);
+});
+
+// ein Tag kann jemand nachträglich austauschen, die Prüfsumme nicht
+test('Images und GitHub Actions stehen mit Prüfsumme da', () => {
+  const read = (files: string[], pattern: RegExp) => files.flatMap((f) => [...readFileSync(f, 'utf8').matchAll(pattern)].map((m) => `${f}: ${m[1]}`));
+  const manifests = readdirSync('infra/manifests').map((f) => `infra/manifests/${f}`);
+  const images = [
+    ...read([...manifests, 'infra/backup.yaml', 'infra/isolation-test.sh', 'deploy/shipli.yaml'], /^\s+(?:- )?image: (\S+)/gm),
+    ...read(['Dockerfile'], /^FROM (\S+)/gm),
+    ...read(['deploy/release.sh'], /(quay\.io\/\S+)/g),
+  ].filter((i) => !i.endsWith('${SHIPLI_IMAGE}')); // das setzt infra/rollout.sh selbst auf den Digest
+  assert.ok(images.length >= 7, images.join('\n'));
+  assert.deepEqual(images.filter((i) => !/@sha256:[0-9a-f]{64}$/.test(i)), []);
+  const actions = read(readdirSync('.github/workflows').map((f) => `.github/workflows/${f}`), /uses: (\S+)/g);
+  assert.ok(actions.length >= 5);
+  assert.deepEqual(actions.filter((a) => !/@[0-9a-f]{40}$/.test(a)), []);
 });

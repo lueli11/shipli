@@ -61,12 +61,14 @@ writeFileSync(process.env.KUBECONFIG, JSON.stringify({
 }));
 
 after(async () => {
-  await sql`DELETE FROM users WHERE name LIKE ${'p' + suffix + '%'}`;
-  await sql`DELETE FROM invites WHERE name LIKE ${'p' + suffix + '%'}`;
-  await sql.end();
+  // zuerst: scheitert das Aufräumen in der Datenbank, hielte der Server den Testlauf sonst offen
   server.closeAllConnections();
   server.close();
   rmSync(dir, { recursive: true });
+  if (!process.env.DATABASE_URL) return;
+  await sql`DELETE FROM users WHERE name LIKE ${'p' + suffix + '%'}`;
+  await sql`DELETE FROM invites WHERE name LIKE ${'p' + suffix + '%'}`;
+  await sql.end();
 });
 
 async function newUser(tag: string) {

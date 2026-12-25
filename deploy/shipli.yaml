@@ -238,7 +238,8 @@ spec:
             - { name: DATABASE_URL, value: "postgres://shipli:$(DB_PASSWORD)@shipli-db-rw:5432/shipli" }
             # Schlüssel für Variablen und GitHub-Schlüssel in der Datenbank (src/crypt.ts)
             - name: SHIPLI_DATA_KEY
-              valueFrom: { secretKeyRef: { name: shipli-daten, key: key, optional: true } }
+              # nicht optional: ohne ihn schriebe Shipli neue Variablen und Schlüssel unbemerkt im Klartext
+              valueFrom: { secretKeyRef: { name: shipli-daten, key: key } }
             - { name: SHIPLI_APP_URL, value: "https://${SHIPLI_HOST}" }
             - { name: SHIPLI_DOMAIN, value: "${SHIPLI_DOMAIN}" }
             - { name: SHIPLI_DOMAIN_SCHEME, value: "${SHIPLI_DOMAIN_SCHEME}" }
@@ -467,6 +468,21 @@ spec:
         request.resource.resource != 'namespaces' || request.operation == 'DELETE' ||
         object.metadata.?labels[?'pod-security.kubernetes.io/enforce'].orValue('') == 'restricted'
       message: Namespaces von Shipli brauchen PSA restricted
+    # eine alte Version von restricted erlaubt mehr
+    - expression: >-
+        request.resource.resource != 'namespaces' || request.operation == 'DELETE' ||
+        object.metadata.?labels[?'pod-security.kubernetes.io/enforce-version'].orValue('latest') == 'latest'
+      message: PSA restricted nur in der Version latest
+    # LoadBalancer (kube-vip) und externalIPs zögen beliebige Adressen im Cluster und im LAN an sich
+    - expression: >-
+        request.resource.resource != 'services' || request.operation == 'DELETE' ||
+        (object.spec.?type.orValue('ClusterIP') == 'ClusterIP' && object.spec.?externalIPs.orValue([]).size() == 0)
+      message: Services von Shipli nur ClusterIP und ohne externalIPs
+    # sonst könnte Shipli dort die NetworkPolicy der Builds ändern oder Deployments anlegen
+    - expression: >-
+        request.resource.resource == 'namespaces' || request.namespace != 'shipli-builds' ||
+        request.resource.resource in ['jobs', 'secrets']
+      message: in shipli-builds legt Shipli nur Jobs und Secrets an
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -490,6 +506,8 @@ spec:
   validations:
     - expression: "!object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) && !object.spec.?hostIPC.orValue(false)"
       message: kein hostNetwork, hostPID oder hostIPC
+    - expression: "!object.spec.?hostUsers.orValue(true)"
+      message: nur mit eigenem User-Namespace (hostUsers false)
     - expression: object.spec.?volumes.orValue([]).all(v, !has(v.hostPath))
       message: keine hostPath-Volumes
     - expression: >-
@@ -509,6 +527,33 @@ spec:
   matchResources:
     namespaceSelector:
       matchLabels: { kubernetes.io/metadata.name: shipli-builds }
+---
+# Shipli selbst: nur über Traefik (kube-system) und aus dem eigenen Namespace, dazu der Operator der Datenbank. Sonst
+# erreicht es jedes Gerät im Netz der VMs direkt über die Pod-IP, an Traefik vorbei und mit erfundener Absender-IP
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shipli-system
+  namespace: shipli-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: cnpg-system } }
+---
+# Oberfläche von Longhorn: kennt keine Anmeldung und reicht an die API durch, die jedes Volume lesen und löschen kann.
+# Das Chart sperrt sie nur mit eigenem Ingress. Ansehen: kubectl -n longhorn-system port-forward deploy/longhorn-ui 8000
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: longhorn-ui-zu
+  namespace: longhorn-system
+spec:
+  podSelector: { matchLabels: { app: longhorn-ui } }
+  policyTypes: [Ingress]
 ---
 # Builds: Internet (ohne private Netze), DNS und zot zum Schieben; hinein nichts
 apiVersion: networking.k8s.io/v1

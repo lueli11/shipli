@@ -46,6 +46,8 @@ configs:
     auth: { username: puller, password: "$(secret zot-puller)" }
 YAML
 
+./node-firewall.sh "$ip"
+
 if [ "$mode" = init ]; then ./manifests-sync.sh --apply "$ip"; fi
 
 run bash -s <<REMOTE

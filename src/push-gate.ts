@@ -13,7 +13,7 @@ const { auths } = JSON.parse(require('node:fs').readFileSync('/zot/config.json',
 const { TARGETS, REPO, SHA, LIMIT } = process.env;
 const allowed = new RegExp('^/v2/(' + REPO + '/(blobs/(uploads/[A-Za-z0-9_-]*|sha256:[0-9a-f]{64})|manifests/(' + SHA + '|buildcache|sha256:[0-9a-f]{64})))?([?]|$)');
 const sent = TARGETS.split(' ').map(() => 0); // pro Instanz: jede hat ihre eigene Platte und bekommt dasselbe Image
-let most = 0, toldFull = false, errors = 0;
+let most = 0, toldFull = false, errors = 0, requests = 0;
 const report = () => { const n = Math.max(...sent); if (n > most) console.log('gesendet ' + (most = n)); };
 TARGETS.split(' ').forEach((target, i) => {
   const [host, port] = target.split(':');
@@ -30,6 +30,7 @@ TARGETS.split(' ').forEach((target, i) => {
     };
     req.on('error', () => {});
     res.on('error', () => {});
+    if (++requests > 20000) return deny(429, 'too many requests in one build'); // tausende winzige Manifeste hielten zot auf Trab
     if (!allowed.test(req.url)) return deny(403, 'only ' + REPO);
     if (sent[i] + Number(req.headers['content-length'] || 0) > LIMIT) return full();
     const up = http.request({ agent: false, host, port, method: req.method, path: req.url, headers: { ...req.headers, host: target, authorization: 'Basic ' + (auths[target] || {}).auth } }, (r) => {

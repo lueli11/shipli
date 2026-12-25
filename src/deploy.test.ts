@@ -105,6 +105,14 @@ test('Build hat Limits und den zot-Zugang nur im Wächter', () => {
   assert.ok(pod.containers[0].volumeMounts.some((m: { mountPath: string }) => m.mountPath === '/etc/subuid'));
 });
 
+test('Build hört vor der Frist des Jobs auf, sonst fehlt das Log des Wächters', () => {
+  const { activeDeadlineSeconds, template } = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec;
+  const build = template.spec.containers[0];
+  const end = Number(build.env.find((e: { name: string }) => e.name === 'SHIPLI_BUILD_END')!.value);
+  assert.ok(end > Date.now() / 1000 && end <= Date.now() / 1000 + activeDeadlineSeconds - 60);
+  assert.match(build.command[2], /timeout \$\(\(SHIPLI_BUILD_END/);
+});
+
 test('Build: Platte auch ausserhalb der Volumes begrenzt, sonst schreibt ein Build die Node voll', () => {
   const pod = buildJob(ok, 'f'.repeat(40), { env: 'e' }).spec.template.spec;
   const gi = (v?: string) => parseQuantity(v ?? '') / 2 ** 30;

@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { acceptInvite, createApiToken, createInvite, createSession, login, userByApiToken, userBySession, type User } from './auth.ts';
 import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listEnvKeys, setEnv, setStopped, setSuspended, startDeploy, startDeploysForPush } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
+import { imageBytes } from './deploy.ts';
 import { sql } from './db.ts';
 
 // Deploy von Anfang bis Ende gegen eine nachgebaute Kubernetes-API auf localhost, ohne Cluster und ohne GitHub
@@ -26,6 +27,7 @@ let onDelete: (() => Promise<void>) | undefined;
 let gateLog = '';
 let buildStatus: { succeeded?: number; failed?: number } = { succeeded: 1 };
 let zotMetrics = '';
+let zotManifest: unknown = { layers: [{ size: 1000 }] };
 // Projekt → Pods, wie es Shipli zuletzt verlangt hat
 const pods = new Map<string, number>();
 
@@ -43,7 +45,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   const last = pathname.split('/').at(-1)!;
   if (pathname === '/metrics') return void res.end(zotMetrics);
   if (pathname === '/v2/') return json({}, 401); // zot ohne Anmeldung: lebt
-  if (pathname.startsWith('/v2/')) return json({ layers: [{ size: 1000 }] }); // zot
+  if (pathname.startsWith('/v2/')) return json(zotManifest); // zot
   if (/^\/apis?\/([^/]+\/)?v1(alpha1)?$/.test(pathname)) {
     return json({ resources: Object.entries(kinds).map(([kind, name]) => ({ kind, name, namespaced: kind !== 'Namespace' })) });
   }
@@ -246,6 +248,40 @@ test('Während eines Builds gesperrt: die App bleibt danach nicht laufen', db, a
   await d.run();
   buildLog = (res) => void res.end('gebaut\n');
   assert.equal(pods.get('mitten'), 0);
+});
+
+test('Während des Builds abgebrochen: die App wird nicht mehr ausgerollt', db, async () => {
+  const u = await newUser('weg');
+  const id = await createProject(u, 'weg', 'https://github.com/lueli11/webseite');
+  const d = await startDeploy(u, id, sha);
+  buildLog = async (res) => {
+    await sql`UPDATE deployments SET status = 'failed' WHERE id = ${d.id}`;
+    res.end('gebaut\n');
+  };
+  await d.run().finally(() => { buildLog = (res) => void res.end('gebaut\n'); });
+  assert.equal(pods.has('weg'), false);
+});
+
+test('Grösse eines Images: negative Zahlen und endlose Indexe zählen nicht', async () => {
+  try {
+    assert.equal(await imageBytes('nino', 'blog', sha), 1000);
+    zotManifest = { layers: [{ size: 1000 }, { size: -5000 }] };
+    await assert.rejects(imageBytes('nino', 'blog', sha), /Ungültige Grösse/);
+    zotManifest = { manifests: Array.from({ length: 51 }, () => ({ digest: `sha256:${'a'.repeat(64)}` })) };
+    await assert.rejects(imageBytes('nino', 'blog', sha), /Zu viele Einträge/);
+  } finally {
+    zotManifest = { layers: [{ size: 1000 }] };
+  }
+});
+
+test('Der letzte Admin kann sein Konto nicht löschen', db, async () => {
+  await sql`UPDATE users SET is_admin = false WHERE name LIKE ${`p${suffix}-%`}`;
+  const others = await sql`SELECT 1 FROM users WHERE is_admin AND suspended_at IS NULL`;
+  const admin = await newAdmin('letzter');
+  if (!others.length) await assert.rejects(deleteAccount(admin, 'langes-passwort', admin.name), /letzte Admin/);
+  await newAdmin('zweiter');
+  await deleteAccount(admin, 'langes-passwort', admin.name);
+  assert.equal((await sql`SELECT 1 FROM users WHERE id = ${admin.id}`).length, 0);
 });
 
 test('Konten verwalten nur Admins, nie das eigene, und es bleibt immer einer übrig', db, async () => {

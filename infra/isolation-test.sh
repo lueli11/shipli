@@ -51,8 +51,22 @@ check() {
   [ "\$got" = "\$1" ] && r=ok || r=FEHLER
   echo "\$r  \$got  \$2 (\$3:\$4)"
 }
+# IPv6: link-lokale Adresse der Node auf der Pod-Bridge, aus der MAC des Gateways (steht nach der ersten Anfrage im ARP)
+node_v6() {
+  gw=\$(ip route | awk '/^default/ {print \$3}')
+  nc -z -w 1 "\$gw" 1 2>/dev/null
+  mac=\$(awk -v gw="\$gw" '\$1 == gw {print \$4}' /proc/net/arp)
+  IFS=: read -r a b c d e f <<MAC
+\$mac
+MAC
+  printf 'fe80::%x:%xff:fe%s:%x%%eth0' \$((((0x\$a ^ 2) << 8) + 0x\$b)) 0x\$c "\$d" \$(((0x\$e << 8) + 0x\$f))
+}
 run() {
   echo "== \$1"
+  v6=\$(node_v6)
+  check zu node-kubelet-ipv6 "\$v6" 10250
+  check zu node-api-ipv6 "\$v6" 6443
+  check zu node-ssh-ipv6 "\$v6" 22
   check offen eigene-app $project.$ns.svc.cluster.local 80
   check offen internet 1.1.1.1 443
   check offen internet-dns example.com 443
@@ -71,6 +85,7 @@ run() {
   check zu postgres shipli-db-rw.shipli-system.svc.cluster.local 5432
   check zu postgres-replika shipli-db-r.shipli-system.svc.cluster.local 5432
   check zu shipli-ui shipli.shipli-system.svc.cluster.local 80
+  check zu longhorn-ui longhorn-frontend.longhorn-system.svc.cluster.local 80
   $other_check
   $db_check
 }
@@ -121,6 +136,12 @@ muss_scheitern "Shipli-SA: zot-Konten ändern" kubectl auth can-i update secret/
 # RBAC erlaubt Datenbanken clusterweit, die Admission-Policy nur in shipli-u-*
 muss_scheitern "Shipli-SA: Datenbank in shipli-system anlegen" kubectl -n shipli-system create --as="$sa" --dry-run=server -f - \
   <<<'{"apiVersion":"postgresql.cnpg.io/v1","kind":"Cluster","metadata":{"name":"evil"},"spec":{"instances":1,"storage":{"size":"1Gi"}}}'
+# Services mit fremder IP zögen Verkehr aus Cluster und LAN an sich
+svc() { printf '{"apiVersion":"v1","kind":"Service","metadata":{"name":"evil","namespace":"%s"},"spec":{"ports":[{"port":80}],%s}}' "$ns" "$1"; }
+muss_scheitern "Shipli-SA: Service mit externalIPs" kubectl create --as="$sa" --dry-run=server -f - <<<"$(svc '"externalIPs":["192.0.2.1"]')"
+muss_scheitern "Shipli-SA: LoadBalancer" kubectl create --as="$sa" --dry-run=server -f - <<<"$(svc '"type":"LoadBalancer"')"
+muss_scheitern "Shipli-SA: Service in shipli-builds" kubectl -n shipli-builds create service clusterip evil --tcp=80 --as="$sa" --dry-run=server
+muss_scheitern "Pod in shipli-builds ohne eigenen User-Namespace" kubectl -n shipli-builds run evil --image=alpine:3.22 --dry-run=server
 muss_scheitern "Shipli-SA: Endpunkte in default auflisten" kubectl auth can-i list endpointslices -n default --as="$sa" --quiet
 muss_scheitern "zot-sync: Secrets in shipli-system lesen" kubectl auth can-i get secrets -n shipli-system --as=system:serviceaccount:shipli-system:zot-sync --quiet
 muss_scheitern "zot-sync: andere Secrets in zot ändern" kubectl auth can-i update secret/evil -n zot --as=system:serviceaccount:shipli-system:zot-sync --quiet

@@ -73,7 +73,7 @@ spec:
           startupProbe: { httpGet: { path: /startupz, port: 5000 }, periodSeconds: 5, failureThreshold: 60 }
           readinessProbe: { httpGet: { path: /readyz, port: 5000 }, periodSeconds: 5 }
           livenessProbe: { httpGet: { path: /livez, port: 5000 }, periodSeconds: 10 }
-          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 1Gi } }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { cpu: "2", memory: 1Gi } }
           volumeMounts:
             - { name: daten, mountPath: /var/lib/registry }
             - { name: zugang, mountPath: /etc/zot }
@@ -139,7 +139,7 @@ spec:
           startupProbe: { httpGet: { path: /startupz, port: 5000 }, periodSeconds: 5, failureThreshold: 60 }
           readinessProbe: { httpGet: { path: /readyz, port: 5000 }, periodSeconds: 5 }
           livenessProbe: { httpGet: { path: /livez, port: 5000 }, periodSeconds: 10 }
-          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 1Gi } }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { cpu: "2", memory: 1Gi } }
           volumeMounts:
             - { name: daten, mountPath: /var/lib/registry }
             - { name: zugang, mountPath: /etc/zot }

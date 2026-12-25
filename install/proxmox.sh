@@ -10,6 +10,8 @@
 #   shipli add-disk <GB>      jeder Node eine Disk dieser Grösse für Longhorn anhängen
 # Alles ist erneut aufrufbar: fertige Schritte werden übersprungen. Ohne Fragen: Werte als SHIPLI_* setzen und SHIPLI_YES=1.
 set -euo pipefail
+# ein Fork bleibt beim update ein Fork
+[ -n "${SHIPLI_REPO:-}" ] || SHIPLI_REPO=$(sed -n 's/^SHIPLI_REPO=//p' "${SHIPLI_ENV:-$HOME/.config/shipli/shipli.env}" 2>/dev/null || true)
 REPO=${SHIPLI_REPO:-lueli11/shipli}
 cmd=${1:-install}
 die() { echo "Error: $*" >&2; exit 1; }
@@ -73,6 +75,23 @@ vm_name() { on_host "$1" "$2" <<<'qm config "$1" 2>/dev/null | sed -n "s/^name: 
 free_vmid() { local h=$1; shift; on_host "$h" "$@" <<<'id=$(pvesh get /cluster/nextid); while printf "%s\n" "$@" | grep -qx "$id" || ! pvesh get /cluster/nextid --vmid "$id" >/dev/null 2>&1; do id=$((id + 1)); done; echo "$id"'; }
 # nächste IP im selben /24: next_ip 10.0.0.11 2 -> 10.0.0.13
 next_ip() { echo "${1%.*}.$(( ${1##*.} + $2 ))"; }
+# nächste IP nach der ersten Node, die noch keine Node, API-VIP oder Eingangs-IP ist
+free_ip() {
+  local n=1 ip
+  while ip=$(next_ip "${nodes[0]}" $n); [[ " ${nodes[*]} ${SHIPLI_API_VIP:-} ${SHIPLI_INGRESS_IP:-} " == *" $ip "* ]]; do n=$((n + 1)); done
+  echo "$ip"
+}
+is_ip() { [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && (( BASH_REMATCH[1] < 256 && BASH_REMATCH[2] < 256 && BASH_REMATCH[3] < 256 && BASH_REMATCH[4] < 256 )); }
+# Die Policies sperren Apps und Builds nur von privaten Netzen aus: Nodes mit öffentlicher IP könnten sie erreichen
+check_ips() {
+  local ip
+  for ip in "$@"; do
+    is_ip "$ip" || die "$ip is not an IPv4 address"
+    [[ $ip =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]] || die "$ip is not a private address. Apps are only kept away from private networks (10/8, 172.16/12, 192.168/16)"
+    [ "$(printf '%s\n' "${nodes[@]}" "$SHIPLI_API_VIP" "$SHIPLI_INGRESS_IP" | grep -cxF "$ip")" = 1 ] || die "$ip is used twice"
+    ! ping -c 1 -W 1 "$ip" >/dev/null 2>&1 || die "$ip already answers, choose an unused address"
+  done
+}
 
 # fragt die Nodes ab Nummer $1 bis $2 ab (IP, Proxmox-Host, VM-ID) und hängt sie an
 ask_nodes() {
@@ -82,7 +101,7 @@ ask_nodes() {
   read -ra add <<<"${SHIPLI_ADD_PVE_HOSTS:-}"
   for ((i = from; i <= to; i++)); do
     ip="" host=""
-    ask ip "IP of VM $SHIPLI_NAME-$i (unused, static)" "$( [ "$i" -gt 1 ] && next_ip "${nodes[0]}" $((i - 1)) )"
+    ask ip "IP of VM $SHIPLI_NAME-$i (unused, static)" "$( [ "$i" -gt 1 ] && free_ip )"
     ask host "Proxmox host for $SHIPLI_NAME-$i${hosts[*]:+ (in the cluster: ${hosts[*]})}" "${add[i - from]:-${hosts[$(( (i - 1) % (${#hosts[@]} > 0 ? ${#hosts[@]} : 1) ))]:-}}"
     on_host "$host" <<<'command -v qm >/dev/null' || die "$host is not a reachable Proxmox host (root SSH?)"
     nodes+=("$ip") pve+=("$host") vmids+=("$(free_vmid "$host" "${vmids[@]}")")
@@ -130,6 +149,10 @@ configure() {
     else SHIPLI_TRUSTED_IPS="[]"; fi
   fi
   ask SHIPLI_SSH_KEY "Your SSH public key for the VMs (empty = only this machine)" "" optional
+  check_ips "${nodes[@]}" "$SHIPLI_API_VIP" "$SHIPLI_INGRESS_IP"
+  # diese Werte landen unverändert in den Manifesten
+  is_ip "$SHIPLI_GATEWAY" && is_ip "$SHIPLI_PUBLIC_IP" || die "SHIPLI_GATEWAY and SHIPLI_PUBLIC_IP have to be IPv4 addresses"
+  [[ "$SHIPLI_HOST $SHIPLI_DOMAIN" =~ ^[A-Za-z0-9.-]+\ [A-Za-z0-9.-]+$ ]] || die "SHIPLI_HOST and SHIPLI_DOMAIN have to be host names"
   SHIPLI_IMAGE=${SHIPLI_IMAGE:-ghcr.io/$REPO:$SHIPLI_VERSION}
   SHIPLI_NODES=${nodes[*]} SHIPLI_PVE_HOSTS=${pve[*]} SHIPLI_VMIDS=${vmids[*]}
 
@@ -144,15 +167,16 @@ Interface:  https://$SHIPLI_HOST (admin $SHIPLI_ADMIN_EMAIL)" || die "cancelled"
 
 save() {
   local v
-  (umask 077
+  # umask vor der Umleitung, sonst wäre die Datei für alle lesbar
+  (umask 077; {
    echo "# Shipli installation, written by install/proxmox.sh. Template and explanation: install/shipli.env.example"
-   for v in SHIPLI_VERSION SHIPLI_IMAGE SHIPLI_NAME SHIPLI_NODES SHIPLI_PVE_HOSTS SHIPLI_VMIDS SHIPLI_PREFIX SHIPLI_GATEWAY \
+   for v in SHIPLI_VERSION SHIPLI_IMAGE SHIPLI_NAME SHIPLI_NODES SHIPLI_PVE_HOSTS SHIPLI_VMIDS SHIPLI_PREFIX SHIPLI_GATEWAY SHIPLI_DNS SHIPLI_REPO \
      SHIPLI_API_VIP SHIPLI_INGRESS_IP SHIPLI_BRIDGE SHIPLI_VLAN SHIPLI_STORAGE SHIPLI_HOST SHIPLI_ADMIN_EMAIL SHIPLI_PUBLIC_IP \
      SHIPLI_DOMAIN SHIPLI_DOMAIN_SCHEME SHIPLI_HIDE_APP_URL SHIPLI_CONCURRENT_BUILDS SHIPLI_BLOCKED_DOMAINS SHIPLI_TRUSTED_IPS SHIPLI_SSH_KEY SHIPLI_VM_CORES SHIPLI_VM_MEMORY SHIPLI_VM_DISK \
      SHIPLI_BACKUP_TARGET SHIPLI_BACKUP_ENDPOINT SHIPLI_ALERT_URL; do
      [ -n "${!v:-}" ] && printf '%s=%q\n' "$v" "${!v}"
    done
-   true) > "$SHIPLI_ENV.part" && mv "$SHIPLI_ENV.part" "$SHIPLI_ENV"
+   true; } > "$SHIPLI_ENV.part") && mv "$SHIPLI_ENV.part" "$SHIPLI_ENV"
 }
 
 load() {
@@ -248,8 +272,11 @@ case $cmd in
     new=$SHIPLI_VERSION
     load
     SHIPLI_VERSION=$new SHIPLI_IMAGE=ghcr.io/$REPO:$new
+    # zuerst das Image: gibt es das noch nicht, bleibt alles, wie es ist
+    image=$(pin "$SHIPLI_IMAGE")
+    for ip in "${nodes[@]}"; do "$src/infra/node-firewall.sh" "$ip"; done
     "$src/infra/manifests-sync.sh" --apply >/dev/null
-    "$src/infra/rollout.sh" "$SHIPLI_IMAGE"
+    "$src/infra/rollout.sh" "$image"
     save
     ln -sfn "$src" "$HOME/shipli/current"
     ;;
@@ -258,6 +285,7 @@ case $cmd in
     case ${#nodes[@]} in
       1)
         ask_nodes 2 3
+        check_ips "${nodes[@]:1}"
         SHIPLI_NODES=${nodes[*]} SHIPLI_PVE_HOSTS=${pve[*]} SHIPLI_VMIDS=${vmids[*]}
         save
         load ;;

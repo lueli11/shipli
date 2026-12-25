@@ -35,6 +35,8 @@ net="virtio,bridge=$bridge"; [ -n "$vlan" ] && net="$net,tag=$vlan"
 qm create "$vmid" --name "$name" --memory "$memory" --cores "$cores" --cpu host --ostype l26 \
   --net0 "$net" --scsihw virtio-scsi-single --agent 1 \
   --serial0 socket --vga serial0 --onboot 1 --tags shipli
+# scheitert ein weiterer Schritt, die halbe VM wieder löschen: der nächste Lauf hielte sie sonst für fertig
+trap 'echo "Creating VM $vmid failed, removing it again" >&2; qm stop "$vmid" >/dev/null 2>&1; qm destroy "$vmid" --purge >/dev/null 2>&1' ERR
 qm set "$vmid" --scsi0 "$storage:0,import-from=$dir/$img,discard=on,ssd=1,iothread=1" >/dev/null
 qm resize "$vmid" scsi0 "$disk"
 qm set "$vmid" --ide2 "$storage:cloudinit" --boot order=scsi0 >/dev/null

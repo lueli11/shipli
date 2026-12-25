@@ -9,7 +9,12 @@ sec() {
   printf 'apiVersion: v1\nkind: Secret\nmetadata: { name: %s, namespace: %s }\ndata:\n' "$1" "$2"; shift 2
   for kv in "$@"; do printf '  %s: %s\n' "${kv%%=*}" "$(printf %s "${kv#*=}" | base64 -w0)"; done
 }
-missing() { ! k -n "$2" get secret "$1" >/dev/null 2>&1; }
+# nur „NotFound“ heisst, dass es fehlt: nach einem kurzen Ausfall der API entstünde sonst ein neues Datenbank-Passwort
+missing() {
+  local err
+  err=$(k -n "$2" get secret "$1" 2>&1 >/dev/null) && return 1
+  grep -q NotFound <<<"$err" || { echo "Secret $2/$1 cannot be read: $err" >&2; exit 1; }
+}
 
 for ns in shipli-system shipli-builds; do k get ns "$ns" >/dev/null 2>&1 || k create ns "$ns" >/dev/null; done
 {

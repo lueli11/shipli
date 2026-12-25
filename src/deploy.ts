@@ -39,8 +39,9 @@ const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/; // kein "--", damit "<projekt>--<user>"
 const REPO = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // diese Namen setzt Shipli selbst im Build- oder App-Container
-const RESERVED_ENV = new Set(['PORT', 'REPO', 'SHA', 'RAILPACK_VERSION', 'SHIPLI_ENV_KEYS', 'SHIPLI_GIT_TOKEN', 'BUILDKITD_FLAGS', 'SHIPLI_DOCKERFILE', 'SHIPLI_BUILD_ARGS']);
+const RESERVED_ENV = new Set(['PORT', 'REPO', 'SHA', 'RAILPACK_VERSION', 'SHIPLI_ENV_KEYS', 'SHIPLI_GIT_TOKEN', 'BUILDKITD_FLAGS', 'SHIPLI_DOCKERFILE', 'SHIPLI_BUILD_ARGS', 'SHIPLI_BUILD_END']);
 const PORT = 3000;
+const BUILD_SECONDS = 900;
 // Schritt-Zeilen von Shipli; die normale Log-Ansicht zeigt nur diese, Fehler und was vor einem Fehler kam
 export const STEP = '▸ ';
 export const FAIL = '✖ ';
@@ -58,6 +59,7 @@ export type DeployInput = {
   build?: Build; // ohne: Railpack
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
+  beforeRollout?: () => Promise<void>; // wirft, wenn der Deploy inzwischen abgebrochen oder das Projekt gelöscht ist
   database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
@@ -189,7 +191,7 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
     metadata: { generateName: `build-${project}--${user}-`, namespace: config.buildNamespace, labels: labels(user, project) },
     spec: {
       backoffLimit: 0,
-      activeDeadlineSeconds: 900,
+      activeDeadlineSeconds: BUILD_SECONDS,
       ttlSecondsAfterFinished: 3600,
       template: {
         metadata: { labels: labels(user, project) },
@@ -262,7 +264,9 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             // austauscht; buildctl schreibt atomar über eine Temp-Datei, das geht in /dev nicht
             // Dockerfile: Variablen zusätzlich als Build-Argumente (ARG), wie bei Dokploy; die Werte erst hier aus der
             // Umgebung lesen, damit sie nicht im Job-Spec stehen
-            command: ['sh', '-c', 'for k in $SHIPLI_BUILD_ARGS; do set -- "$@" --opt "build-arg:$k=$(printenv "$k")"; done; buildctl-daemonless.sh "$@" --metadata-file /tmp/meta.json && cat /tmp/meta.json > /dev/termination-log', 'sh'],
+            // eine Minute vor der Frist des Jobs selbst aufhören: danach löscht Kubernetes den Pod samt dem Log des Wächters,
+            // und was der Build hochgeladen hat, zählte nicht
+            command: ['sh', '-c', 'for k in $SHIPLI_BUILD_ARGS; do set -- "$@" --opt "build-arg:$k=$(printenv "$k")"; done; timeout $((SHIPLI_BUILD_END - $(date +%s))) buildctl-daemonless.sh "$@" --metadata-file /tmp/meta.json && cat /tmp/meta.json > /dev/termination-log', 'sh'],
             args: [
               'build',
               ...frontend,
@@ -284,7 +288,8 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
             resources: { requests: { cpu: '500m', memory: '1Gi', 'ephemeral-storage': '1Gi' }, limits: { cpu: '2', memory: '3Gi', 'ephemeral-storage': '14Gi' } },
             // der Git-Token bleibt draussen: ohne Prozess-Sandbox könnten Build-Schritte die Umgebung von buildkitd lesen
             envFrom,
-            env: [{ name: 'BUILDKITD_FLAGS', value: '--oci-worker-no-process-sandbox' }, { name: 'SHIPLI_BUILD_ARGS', value: docker ? keys.join(' ') : '' }],
+            env: [{ name: 'BUILDKITD_FLAGS', value: '--oci-worker-no-process-sandbox' }, { name: 'SHIPLI_BUILD_ARGS', value: docker ? keys.join(' ') : '' },
+              { name: 'SHIPLI_BUILD_END', value: String(Math.floor(Date.now() / 1000) + BUILD_SECONDS - 60) }],
             // rootless BuildKit braucht Unconfined, deshalb laufen Builds im eigenen Namespace statt beim User
             securityContext: {
               runAsUser: 1000,
@@ -494,10 +499,15 @@ export async function imageBytes(user: string, project: string, sha: string): Pr
     return res.json() as Promise<{ manifests?: { digest: string }[]; layers?: { size: number }[]; config?: { size: number } }>;
   };
   const sizeOf = (m: { layers?: { size: number }[]; config?: { size: number } }) =>
-    (m.layers ?? []).reduce((n, l) => n + l.size, 0) + (m.config?.size ?? 0);
+    [...(m.layers ?? []), ...(m.config ? [m.config] : [])].reduce((n, { size }) => {
+      // das Manifest schreibt der Build des Users, zot nimmt auch negative Grössen an
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error(`Ungültige Grösse im Manifest von ${user}/${project}:${sha}`);
+      return n + size;
+    }, 0);
   const top = await get(sha);
   if (!top.manifests) return sizeOf(top);
   let total = 0;
+  if (top.manifests.length > 50) throw new Error(`Zu viele Einträge im Index von ${user}/${project}:${sha}`);
   // den Index schiebt der Build des Users, ein präparierter Digest wiche sonst im Pfad auf fremde Repos aus
   for (const m of top.manifests) {
     if (!DIGEST.test(m.digest)) throw new Error(`Ungültiger Digest im Index von ${user}/${project}:${sha}`);
@@ -578,6 +588,10 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   const job = await batch.createNamespacedJob({
     namespace: ns,
     body: buildJob(input, sha, { env: envSecret.metadata!.name!, git: gitSecret?.metadata?.name }, targets.up),
+  }).catch(async (err) => {
+    // ohne Job räumt sie niemand weg
+    for (const s of [envSecret, gitSecret]) if (s) await core.deleteNamespacedSecret({ name: s.metadata!.name!, namespace: ns }).catch(() => {});
+    throw err;
   });
   const jobName = job.metadata!.name!;
   // Secrets hängen am Job und verschwinden mit ihm (ttlSecondsAfterFinished)
@@ -610,8 +624,11 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     const s = (await batch.readNamespacedJob({ name: jobName, namespace: ns })).status;
     return s?.succeeded ? 'ok' : s?.failed ? 'failed' : undefined;
   });
-  const gate = readGateLog(await core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 }).catch((err) => (console.warn(`Wächter von ${podName}: ${(err as Error).message}`), '')));
-  input.onUpload?.(gate.bytes);
+  const gateLog = await core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 })
+    .catch((err) => void console.warn(`Wächter von ${podName}: ${(err as Error).message}`));
+  const gate = readGateLog(gateLog ?? '');
+  // Log weg (Pod gelöscht, Node ausgefallen): das Schlimmste annehmen, sonst füllte jemand zot mit abgebrochenen Builds
+  input.onUpload?.(gateLog === undefined ? input.uploadLimit ?? 0 : gate.bytes);
   if (status !== 'ok') {
     if (gate.full) throw new Error(`Das Image braucht mehr Platz, als du noch frei hast (${((input.uploadLimit ?? 0) / 2 ** 30).toFixed(1)} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.`);
     throw new Error('Build fehlgeschlagen, Details im Log oben');
@@ -667,6 +684,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   if (input.volume) out.write(`${STEP}Mit dauerhaftem Ordner ${input.volume.path}: die alte Version stoppt zuerst\n`);
   else if (!surge) out.write(`${STEP}Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst\n`);
   const manifests = appManifests(input, sha, digest, surge);
+  await input.beforeRollout?.();
   const apps = kc.makeApiClient(AppsV1Api);
   if (input.volume) {
     // rollingUpdate setzt Kubernetes bei älteren Deployments als Standard, Server-Side Apply entfernt es dann nicht,

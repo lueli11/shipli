@@ -86,6 +86,9 @@ export async function deleteProject(user: User, projectId: number, confirm: stri
 export async function deleteAccount(user: User, password: string, confirm: string): Promise<void> {
   if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
   await checkPassword(user, password);
+  // sonst gäbe es keinen Admin mehr, und ohne User legte der nächste Start ihn mit dem Anfangspasswort neu an
+  const [other] = await sql`SELECT 1 FROM users WHERE is_admin AND suspended_at IS NULL AND id <> ${user.id} UNION ALL SELECT 1 FROM users WHERE id = ${user.id} AND NOT is_admin`;
+  if (!other) throw new Error('Du bist der letzte Admin. Lade zuerst einen anderen Admin ein.');
   await removeAccount(user);
 }
 
@@ -402,6 +405,11 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
         limits: await getLimits(userId),
         uploadLimit: room.left,
         onUpload: (bytes) => { uploaded = bytes; },
+        // war die Datenbank länger weg, gilt der Deploy als abgebrochen, und das Projekt kann schon gelöscht sein
+        beforeRollout: async () => {
+          const [d] = await sql`SELECT 1 FROM deployments WHERE id = ${id} AND status = 'building'`;
+          if (!d) throw new Error('Der Deploy wurde inzwischen abgebrochen');
+        },
       }, out)),
     };
   } catch (err) {

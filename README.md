@@ -130,6 +130,10 @@ If you run your own cluster from a workstation, put your values in `~/.config/sh
 | `deploy/release.sh` | builds the working tree, pushes the image to the cluster's zot and rolls it out |
 | `infra/manifests-sync.sh [--apply]` | compares or copies the rendered `infra/manifests/` to the first node. k3s re-applies them on every restart, so never `kubectl apply` them yourself. |
 
+## Contributing
+
+Pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Report security holes privately, see [SECURITY.md](SECURITY.md).
+
 ## The name
 
 **Shipli** = English *ship* + Swiss German *-li*.

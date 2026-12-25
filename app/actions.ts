@@ -18,7 +18,10 @@ import { requireUser, sessionToken, setSessionCookie, takeSessionCookie } from '
 const field = (form: FormData, name: string) => String(form.get(name) ?? '');
 // section: Fehler erscheint beim Formular statt oben, value: Eingabe bleibt stehen
 const withError = (path: string, err: unknown, section?: string, value?: string): never => {
-  const q = new URLSearchParams({ error: (err as Error).message });
+  // eigene Meldungen sind einfache Errors ohne code; was Postgres, Kubernetes oder der Mailserver sagen, geht niemanden an
+  const own = err instanceof Error && err.constructor === Error && !('code' in err);
+  if (!own) console.error(err);
+  const q = new URLSearchParams({ error: own ? err.message : 'Das hat nicht geklappt. Versuch es nochmals oder frag den Admin.' });
   if (section) q.set('in', section);
   if (value) q.set('value', value);
   return redirect(`${path}?${q}${section ? `#${section}` : ''}`);

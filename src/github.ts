@@ -126,21 +126,30 @@ export function verifySignature(secret: string, body: string, signature: string 
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-// grösser schickt GitHub nicht
-const MAX_WEBHOOK = 25 * 1024 * 1024;
+// GitHub schickt höchstens 25 MB, ein normaler Push hat wenige KB. Ein grösserer startet keinen Deploy (von Hand deployen):
+// so viel hielte sonst jede gleichzeitige Anfrage im Speicher, bevor die Signatur geprüft ist
+const MAX_WEBHOOK = 2 * 1024 * 1024;
+const WEBHOOK_TIMEOUT_MS = 10_000;
 
 /**
  * Inhalt eines Webhooks, wenn die Signatur stimmt; secret: undefined, wenn es die App nicht gibt. Gelesen wird als
  * Strom und nur bis zur Grenze: Die Route ist ohne Konto erreichbar, und ein beliebig grosser Inhalt füllte den Speicher.
  */
-export async function signedBody(req: Request, secret: string | undefined, max = MAX_WEBHOOK): Promise<string | undefined> {
-  if (!secret || !req.body) return undefined;
+export async function signedBody(req: Request, secret: string | undefined, max = MAX_WEBHOOK, timeoutMs = WEBHOOK_TIMEOUT_MS): Promise<string | undefined> {
+  if (!secret || !req.body || Number(req.headers.get('content-length')) > max) return undefined;
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for await (const chunk of req.body) {
-    size += chunk.length;
-    if (size > max) return undefined;
-    chunks.push(chunk);
+  const reader = req.body.getReader();
+  // wer trödelt, dem wird das Lesen abgebrochen; der Rest fehlt dann, und die Signatur stimmt nicht
+  const timer = setTimeout(() => void reader.cancel().catch(() => {}), timeoutMs);
+  try {
+    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      size += r.value.length;
+      if (size > max) return void reader.cancel().catch(() => {});
+      chunks.push(r.value);
+    }
+  } finally {
+    clearTimeout(timer);
   }
   const body = Buffer.concat(chunks).toString();
   return verifySignature(secret, body, req.headers.get('x-hub-signature-256')) ? body : undefined;

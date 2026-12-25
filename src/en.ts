@@ -396,6 +396,8 @@ export const EN: Record<string, string> = {
   // Meldungen: Konto
   'E-Mail oder Passwort falsch': 'Wrong email or password',
   'Zu viele Fehlversuche, warte 15 Minuten': 'Too many failed attempts, wait 15 minutes',
+  'Das hat nicht geklappt. Versuch es nochmals oder frag den Admin.': 'That did not work. Try again or ask the admin.',
+  'Du bist der letzte Admin. Lade zuerst einen anderen Admin ein.': 'You are the last admin. Invite another admin first.',
   'Passwort ist falsch': 'Wrong password',
   'Die neuen Passwörter stimmen nicht überein': 'The new passwords do not match',
   'Neues Passwort braucht mindestens {0} Zeichen': 'The new password needs at least {0} characters',
@@ -448,6 +450,9 @@ export const EN: Record<string, string> = {
   'Die App stürzt beim Start ab. Im Log der App steht, warum.': 'The app crashes on start. The log of the app says why.',
   'zot antwortet {0} für {1}/{2}:{3}': 'zot answers {0} for {1}/{2}:{3}',
   'Ungültiger Digest im Index von {0}/{1}:{2}': 'Invalid digest in the index of {0}/{1}:{2}',
+  'Ungültige Grösse im Manifest von {0}/{1}:{2}': 'Invalid size in the manifest of {0}/{1}:{2}',
+  'Zu viele Einträge im Index von {0}/{1}:{2}': 'Too many entries in the index of {0}/{1}:{2}',
+  'Der Deploy wurde inzwischen abgebrochen': 'The deployment has been cancelled in the meantime',
   'Zeitüberschreitung: {0}': 'Timeout: {0}',
   'Build fehlgeschlagen, Details im Log oben': 'Build failed, see the log above',
   'Das Image braucht mehr Platz, als du noch frei hast ({0} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.': 'The image needs more space than you have left ({0} GiB). Make it smaller, delete a project or ask the admin for more.',

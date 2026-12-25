@@ -44,7 +44,8 @@ export async function deleteSession(token: string): Promise<void> {
 
 // in Postgres, damit alle Replikas dieselben Fehlversuche sehen; alte Zeilen löscht die Messung (metrics.ts)
 const WINDOW_MS = 15 * 60_000;
-const MAX_FAILURES = 10;
+const MAX_FAILURES = 10; // pro E-Mail und Adresse: von woanders kommt der Besitzer weiter hinein
+const MAX_EMAIL_FAILURES = 100; // pro E-Mail über alle Adressen, gegen verteiltes Raten
 // pro IP grosszügiger: dahinter können mehrere Leute stecken (NAT), aber sie bremst das Durchprobieren vieler E-Mails
 const MAX_IP_FAILURES = 30;
 
@@ -72,20 +73,22 @@ async function countAttempt(limits: [key: string, max: number][], now: number): 
 }
 
 /**
- * Echte Client-IP: X-Real-Ip von Traefik, ausser die Verbindung kommt von einem Proxy aus SHIPLI_TRUSTED_IPS ohne
- * PROXY-Protokoll (Cloudflare-Tunnel); dann steht sie in Cf-Connecting-Ip. Von allen anderen wäre der Header gefälscht.
+ * Echte Client-IP: der letzte Eintrag in X-Forwarded-For, der kein Proxy aus SHIPLI_TRUSTED_IPS ist. Jeder Proxy hängt
+ * hinten an, wer ihn fragt; davor kann der Client schreiben, was er will (X-Real-Ip auf Port 80 ebenso). Stehen dort nur
+ * eigene Proxys, kam die Anfrage durch den Cloudflare-Tunnel, dann steht die Adresse in Cf-Connecting-Ip.
  */
 export function clientIp(h: { get(name: string): string | null }, trusted = process.env.SHIPLI_TRUSTED_IPS || '[]'): string | undefined {
-  const real = h.get('x-real-ip') ?? undefined;
-  const cf = h.get('cf-connecting-ip');
-  if (!real || !cf || !isIP(real) || !isIP(cf)) return real;
+  const hops = (h.get('x-forwarded-for') ?? '').split(',').map((ip) => ip.trim()).filter((ip) => isIP(ip));
   const family = (ip: string) => (isIP(ip) === 6 ? 'ipv6' : 'ipv4');
   const proxies = new BlockList();
   for (const cidr of JSON.parse(trusted) as string[]) {
     const [ip, bits] = cidr.split('/');
     proxies.addSubnet(ip, Number(bits ?? (family(ip) === 'ipv6' ? 128 : 32)), family(ip));
   }
-  return proxies.check(real, family(real)) ? cf : real;
+  const client = hops.findLast((ip) => !proxies.check(ip, family(ip)));
+  if (client || !hops.length) return client;
+  const cf = h.get('cf-connecting-ip');
+  return cf && isIP(cf) ? cf : hops.at(-1);
 }
 
 /** Wofür die Drossel zählt: bei IPv6 das /64, ein einzelner Anschluss hat darin beliebig viele Adressen. */
@@ -100,7 +103,11 @@ function throttled(ip: string): string {
 export async function login(email: string, password: string, ip?: string, now = Date.now()): Promise<string | undefined> {
   email = email.trim().toLowerCase();
   if (email.length > MAX_EMAIL) return undefined;
-  const undo = await countAttempt([[email, MAX_FAILURES], ...(ip ? [[`ip:${throttled(ip)}`, MAX_IP_FAILURES] as [string, number]] : [])], now);
+  const from = ip && throttled(ip);
+  // „email:“ davor: sonst zählte jemand mit der E-Mail „ip:…“ oder „reg:…“ auf die Sperre einer fremden Adresse
+  const limits: [string, number][] = [[`email:${email}|${from ?? ''}`, MAX_FAILURES], [`email:${email}`, MAX_EMAIL_FAILURES]];
+  if (from) limits.push([`ip:${from}`, MAX_IP_FAILURES]);
+  const undo = await countAttempt(limits, now);
   if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const token = await checkLogin(email, password);
   if (token) await undo();
@@ -120,9 +127,9 @@ async function checkLogin(email: string, password: string): Promise<string | und
   return createSession(user.id);
 }
 
-/** Prüft das Passwort eines eingeloggten Users; Fehlversuche zählen zur Login-Sperre. */
+/** Prüft das Passwort eines eingeloggten Users. Eigene Sperre, damit niemand ohne Session sie auslösen kann. */
 export async function checkPassword(user: User, password: string): Promise<void> {
-  const undo = await countAttempt([[user.email, MAX_FAILURES]], Date.now());
+  const undo = await countAttempt([[`user:${user.id}`, MAX_FAILURES]], Date.now());
   if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const [row] = await sql<{ password_hash: string }[]>`SELECT password_hash FROM users WHERE id = ${user.id}`;
   if (!row || !(await verifyPassword(password, row.password_hash))) throw new Error('Passwort ist falsch');

@@ -212,9 +212,24 @@ test('Login-Sperre hält auch gleichzeitige Versuche auf, ein richtiger Login z�
   for (let i = 0; i < 12; i++) assert.ok(await login(email, 'langes-passwort'));
   const tried = await Promise.allSettled(Array.from({ length: 40 }, () => login(email, 'falsches-passwort')));
   assert.ok(tried.filter((r) => r.status === 'fulfilled').length <= 10, `${tried.filter((r) => r.status === 'fulfilled').length} Versuche geprüft`);
-  await sql`DELETE FROM login_failures WHERE key = ${email}`;
+  await sql`DELETE FROM login_failures WHERE key LIKE ${`email:${email}%`}`;
   const checked = await Promise.allSettled(Array.from({ length: 40 }, () => checkPassword(user, 'falsches-passwort')));
   assert.ok(checked.filter((r) => r.status === 'rejected' && /falsch/.test(r.reason.message)).length <= 10);
+});
+
+// vorher reichten zehn falsche Versuche mit der E-Mail eines anderen, um ihn auszusperren
+test('Login-Sperre: ein Fremder sperrt den Besitzer nicht aus, auch nicht dessen Aktionen im Konto', db, async () => {
+  const user = await newUser('besitzer');
+  for (let i = 0; i < 10; i++) await login(user.email, 'falsches-passwort', '203.0.113.251');
+  await assert.rejects(login(user.email, 'langes-passwort', '203.0.113.251'), /Zu viele/);
+  assert.ok(await login(user.email, 'langes-passwort', '198.51.100.8'));
+  await checkPassword(user, 'langes-passwort');
+});
+
+test('Login-Sperre: eine E-Mail, die wie eine Adresse aussieht, zählt nicht auf deren Sperre', db, async () => {
+  for (let i = 0; i < 10; i++) await login('ip:203.0.113.252', 'falsches-passwort', `198.51.100.${20 + i}`);
+  assert.equal((await sql`SELECT 1 FROM login_failures WHERE key = 'ip:203.0.113.252'`).length, 0);
+  await sql`DELETE FROM login_failures WHERE key LIKE 'email:ip:%' OR key LIKE 'ip:198.51.100.%'`;
 });
 
 // schnellster von fünf Läufen, damit ein ausgelasteter Rechner den Vergleich nicht verfälscht
@@ -306,13 +321,17 @@ test('Name eines gelöschten Kontos wird nie wieder vergeben, auch nicht per Reg
   }
 });
 
-test('clientIp glaubt Cf-Connecting-Ip nur vom Tunnel', () => {
-  const trusted = '["10.11.5.41/32", "10.11.5.44/31"]';
-  const h = (real: string, cf?: string) => new Headers({ 'x-real-ip': real, ...(cf && { 'cf-connecting-ip': cf }) });
-  assert.equal(clientIp(h('10.11.5.45', '203.0.113.9'), trusted), '203.0.113.9');
-  assert.equal(clientIp(h('10.11.5.41', '2001:db8::1'), trusted), '2001:db8::1');
-  assert.equal(clientIp(h('198.51.100.4', '203.0.113.9'), trusted), '198.51.100.4');
-  assert.equal(clientIp(h('10.11.5.45'), trusted), '10.11.5.45');
-  assert.equal(clientIp(h('10.11.5.45', 'kein-ip'), trusted), '10.11.5.45');
-  assert.equal(clientIp(h('10.11.5.45', '203.0.113.9'), '[]'), '10.11.5.45');
+test('clientIp: letzter fremder Eintrag in X-Forwarded-For, Cf-Connecting-Ip nur vom Tunnel', () => {
+  const trusted = '["10.0.5.41/32", "10.0.5.44/31"]';
+  const h = (hops: string, more = {}) => new Headers({ 'x-forwarded-for': hops, ...more });
+  assert.equal(clientIp(h('198.51.100.4'), trusted), '198.51.100.4');
+  assert.equal(clientIp(h('198.51.100.4, 10.0.5.45'), trusted), '198.51.100.4');
+  assert.equal(clientIp(h('2001:db8::1, 10.0.5.41'), trusted), '2001:db8::1');
+  // was der Client selbst davor schreibt, zählt nicht
+  assert.equal(clientIp(h('6.6.6.6, 198.51.100.4, 10.0.5.45'), trusted), '198.51.100.4');
+  assert.equal(clientIp(h('198.51.100.4', { 'x-real-ip': '6.6.6.6', 'cf-connecting-ip': '6.6.6.6' }), trusted), '198.51.100.4');
+  assert.equal(clientIp(h('10.0.5.45', { 'cf-connecting-ip': '203.0.113.9' }), trusted), '203.0.113.9');
+  assert.equal(clientIp(h('10.0.5.45', { 'cf-connecting-ip': 'kein-ip' }), trusted), '10.0.5.45');
+  assert.equal(clientIp(h('10.0.5.45', { 'cf-connecting-ip': '203.0.113.9' }), '[]'), '10.0.5.45');
+  assert.equal(clientIp(new Headers({ 'x-real-ip': '6.6.6.6' }), trusted), undefined);
 });

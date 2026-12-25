@@ -32,6 +32,19 @@ test('Webhook liest ohne bekannte App nichts und sonst höchstens so viel, wie G
   assert.equal(await signedBody(hook(good, `${body} `), 'geheim'), undefined);
 });
 
+test('Webhook: zu gross angekündigt wird nicht gelesen, wer nichts mehr schickt, fliegt hinaus', async () => {
+  let read = 0;
+  const hook = (headers: Record<string, string>, pull: (c: ReadableStreamDefaultController) => void) => new Request('https://shipli.example.com/api/github/webhook', {
+    method: 'POST', headers: { 'x-hub-signature-256': 'sha256=x', ...headers }, body: new ReadableStream({ pull }), duplex: 'half',
+  } as RequestInit);
+  assert.equal(await signedBody(hook({ 'content-length': '10001' }, (c) => { read += 1024; c.enqueue(new Uint8Array(1024)); }), 'geheim', 10_000), undefined);
+  assert.ok(read <= 1024, `${read} Bytes gelesen`);
+  // ein Stück, dann Stille
+  const start = Date.now();
+  assert.equal(await signedBody(hook({}, (c) => (read++ < 5000 ? c.enqueue(new Uint8Array(1)) : new Promise<void>(() => {})) as void), 'geheim', 10_000, 100), undefined);
+  assert.ok(Date.now() - start < 5000);
+});
+
 test('App-JWT ist mit dem privaten Schlüssel signiert und kurz gültig', () => {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const jwt = appJwt({ app_id: 42, pem: privateKey.export({ type: 'pkcs1', format: 'pem' }).toString() }, 1_000_000);

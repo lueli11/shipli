@@ -1,0 +1,28 @@
+# Tests für jeden PR, auch von Forks: nur Leserechte, keine Secrets, kein Cache, den image.yml später verwendet
+name: test
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        env: { POSTGRES_USER: shipli, POSTGRES_PASSWORD: shipli, POSTGRES_DB: shipli }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U shipli" --health-interval 2s --health-retries 30
+    env:
+      DATABASE_URL: postgres://shipli:shipli@127.0.0.1:5432/shipli
+      NEXT_TELEMETRY_DISABLED: 1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, package-manager-cache: false }
+      - run: npm ci --ignore-scripts
+      - run: npx tsc --noEmit
+      - run: npm run db:init
+      - run: npm test
+      - run: npx next build

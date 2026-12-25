@@ -22,7 +22,7 @@ The interface comes in English and German. It follows your browser language, and
 - CPU, RAM, storage and project limits per user, monitoring for the admin, usage page for each user
 - An MCP server, so Claude Code or Codex can create projects and databases, deploy and read logs with a user's token
 
-Not included on purpose: other databases than Postgres, billing, open registration, CDN, preview deployments, teams.
+Not included on purpose: other databases than Postgres, billing, CDN, preview deployments, teams.
 
 ## Install on Proxmox
 
@@ -45,6 +45,8 @@ You need:
 - a fast SSD: etcd waits for every single write. On slow or busy consumer SSDs k3s restarts a few times during the install and builds can stall; `SHIPLI_CONCURRENT_BUILDS=1` helps there
 - one free static IP per VM, plus two more IPs in the same network: one for the Kubernetes API and one for ingress
 - a public IPv4 address
+- private addresses for the VMs (10/8, 172.16/12 or 192.168/16): the network policies keep apps away from private networks, not from public node addresses
+- better a VLAN of its own for the VMs. Devices in the same network can reach the cluster's internal network, and during the install the script trusts the SSH host key a new VM shows first
 
 The machine running the installer must reach the VMs over SSH. If your Proxmox hosts cannot reach the VM network (separate VLANs with a firewall), run the same command on any Linux machine that can, with root SSH access to the Proxmox hosts, and name them: `SHIPLI_PVE_HOSTS="pve1 pve2 pve3"`. That also works for Proxmox hosts that are not in a cluster.
 
@@ -65,7 +67,7 @@ Then point an A record for the Shipli host to your public IP. The certificate fo
 
 | Command | What it does |
 |---|---|
-| `shipli update [version]` | rolls out a new release (default: the latest), waits for running builds first |
+| `shipli update [version]` | rolls out a new release (default: the latest), waits for running builds first. Does not update k3s or Ubuntu packages |
 | `shipli add-node` | grows a single node to three (HA) and moves Longhorn to three replicas |
 | `shipli add-disk <GB>` | attaches a disk of that size to every node and adds it to Longhorn |
 
@@ -97,7 +99,7 @@ flowchart LR
 ```
 
 - **Builds** run as Kubernetes jobs in `shipli-builds` with rootless BuildKit and Railpack, and push to zot. Each user has their own zot account that can only write `<user>/**`. `scripts/zot-sync.ts` maintains these accounts under its own service account.
-- **Apps** run in `shipli-u-<user>` with Pod Security `restricted`, a ResourceQuota and a NetworkPolicy. Apps cannot reach other users, the nodes, the Kubernetes API or private networks.
+- **Apps** run in `shipli-u-<user>` with Pod Security `restricted`, a ResourceQuota and a NetworkPolicy. Apps cannot reach other users, the nodes, the Kubernetes API or private networks. The cluster is IPv4 only; `infra/node-firewall.sh` blocks IPv6 between pods on every node, because network policies do not cover it there.
 - **Shipli itself** may only write into `shipli-u-*` and `shipli-builds`, enforced by a ValidatingAdmissionPolicy. It cannot read any secret. `infra/isolation-test.sh <user> <project>` checks all of this from inside a user's namespace.
 - **The UI** is Next.js with Postgres, both in `shipli-system`, stored on Longhorn.
 

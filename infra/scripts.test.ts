@@ -55,7 +55,7 @@ test('release.sh: Passwort für zot nie in den Argumenten eines Programms', (t) 
 // haben die Server nicht dieselbe Einstellung, startet k3s auf der neuen Node nicht
 test('k3s-node.sh: neuer Cluster verschlüsselt Secrets, eine Node übernimmt die Einstellung der ersten', (t) => {
   const config = (mode: string, first: string) => run(t, 'infra/k3s-node.sh', { 'shipli.env': example }, {
-    ssh: `case "$*" in *encryption-config.json*) echo ${first};; *config.yaml*) sed 's/^/config /' >> "$(dirname "$0")/../calls";; esac`,
+    ssh: `case "$*" in *encryption-config.json*) echo ${first};; *config.yaml*) sed 's/^/config /' >> "$(dirname "$0")/../calls";; *) cat >/dev/null;; esac`,
   }, ['10.0.80.12', mode]).calls;
   assert.match(config('join', 'true'), /^config secrets-encryption: true$/m);
   const old = config('join', 'false');
@@ -63,6 +63,32 @@ test('k3s-node.sh: neuer Cluster verschlüsselt Secrets, eine Node übernimmt di
   // gefragt wird die erste Node, nicht die neue
   assert.match(old, /ubuntu@10\.0\.80\.11 .*encryption-config\.json/);
   assert.match(old, /^config kubelet-arg: \[pod-max-pids=4096\]$/m);
+});
+
+test('secrets.sh: antwortet die API nicht, entsteht kein neues Datenbank-Passwort', (t) => {
+  const apply = (error: string) => run(t, 'infra/secrets.sh', { 'shipli.env': example, kubeconfig: '' }, {
+    kubectl: `case "$*" in *"get secret"*) echo "${error}" >&2; exit 1;; *"-f -"*) sed 's/^/yaml /' >> "$(dirname "$0")/../calls";; esac`,
+  });
+  assert.match(apply('Error from server (NotFound): secrets not found').calls, /^yaml {3}password: /m);
+  const down = apply('The connection to the server was refused');
+  assert.ok(!down.calls.includes('password: '), down.calls);
+  assert.match(down.out, /cannot be read/);
+});
+
+test('Installer: Adressen müssen privat, frei und verschieden sein', (t) => {
+  const fns = readFileSync('install/proxmox.sh', 'utf8').match(/^next_ip\(\)[\s\S]*?^check_ips\(\)[\s\S]*?^}$/m)![0];
+  const bash = (code: string) => spawnSync('bash', ['-c', `set -euo pipefail
+die() { echo "$*"; exit 1; }
+ping() { [ "\${!#}" = 10.0.80.13 ]; }
+nodes=(10.0.80.11 10.0.80.12); SHIPLI_API_VIP=10.0.80.13 SHIPLI_INGRESS_IP=10.0.80.20
+${fns}
+${code}`], { encoding: 'utf8' }).stdout.trim();
+  assert.equal(bash('free_ip'), '10.0.80.14');
+  assert.equal(bash('check_ips "${nodes[@]}" "$SHIPLI_INGRESS_IP"; echo gut'), 'gut');
+  assert.match(bash('check_ips "$SHIPLI_API_VIP"'), /already answers/);
+  assert.match(bash('nodes=(203.0.113.5); check_ips 203.0.113.5'), /not a private address/);
+  assert.match(bash('nodes=(10.0.80.300); check_ips 10.0.80.300'), /not an IPv4/);
+  assert.match(bash('nodes=(10.0.80.20); check_ips 10.0.80.20'), /used twice/);
 });
 
 // save() schreibt die Konfiguration nach jedem update neu, was in der Liste fehlt, ist danach weg

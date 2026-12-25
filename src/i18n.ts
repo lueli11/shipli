@@ -1,18 +1,36 @@
 import { EN } from './en.ts';
 
 // Die deutschen Texte stehen im Code und sind zugleich die Schlüssel; src/en.ts hat das Englische dazu.
-export type Lang = 'de' | 'en';
+type Texts = Record<string, string>;
+// Eine neue Sprache kommt hier dazu (mit ihrer Texttabelle, z. B. src/fr.ts); Umschalter, Cookie und
+// Browsersprache lesen alle diese Liste. Deutsch hat keine Tabelle, weil die Schlüssel schon Deutsch sind.
+// Fehlende Texte einer neuen Sprache fallen auf Englisch zurück, erst dann auf den deutschen Schlüssel.
+export const LANGUAGES = [
+  { code: 'de', name: 'Deutsch', locale: 'de-CH', texts: undefined },
+  { code: 'en', name: 'English', locale: 'en-GB', texts: EN },
+] as const satisfies readonly { code: string; name: string; locale: string; texts: Texts | undefined }[];
+export type Lang = (typeof LANGUAGES)[number]['code'];
 export type T = ((text: string, ...args: (string | number)[]) => string) & { lang: Lang; locale: string };
+export const isLang = (value: string | undefined): value is Lang => LANGUAGES.some((l) => l.code === value);
 
 const fill = (text: string, args: (string | number)[]) => text.replace(/\{(\d)\}/g, (_, i) => String(args[i]));
 // Fertige Meldungen („Passwort braucht mindestens 10 Zeichen“) aus src/ erkennt t() am Muster mit Platzhaltern.
 // Bewusst kein Regex: t() sieht auch Text von aussen (/login?error=…, Build-Logs), und mehrere Platzhalter liessen den
-// Regex kubisch zurückgehen
-const patterns = Object.entries(EN).filter(([k]) => /\{\d\}/.test(k)).map(([k, en]) => ({
-  parts: k.split(/\{\d\}/),
-  order: [...k.matchAll(/\{(\d)\}/g)].map((m) => Number(m[1])),
-  en,
-}));
+// Regex kubisch zurückgehen. Die Muster einer Tabelle werden einmal gebaut und dann wiederverwendet.
+type Pattern = { parts: string[]; order: number[]; text: string };
+const patternCache = new WeakMap<Texts, Pattern[]>();
+function patternsOf(texts: Texts): Pattern[] {
+  let patterns = patternCache.get(texts);
+  if (!patterns) {
+    patterns = Object.entries(texts).filter(([k]) => /\{\d\}/.test(k)).map(([k, text]) => ({
+      parts: k.split(/\{\d\}/),
+      order: [...k.matchAll(/\{(\d)\}/g)].map((m) => Number(m[1])),
+      text,
+    }));
+    patternCache.set(texts, patterns);
+  }
+  return patterns;
+}
 
 /** Was zwischen den festen Stücken steht, jedes Stück so früh wie möglich; undefined, wenn der Text nicht passt. */
 function valuesOf(text: string, parts: string[]): string[] | undefined {
@@ -30,37 +48,44 @@ function valuesOf(text: string, parts: string[]): string[] | undefined {
   return pos > end ? undefined : [...values, text.slice(pos, end)];
 }
 
-// depth: Werte sind selbst höchstens eine Meldung in einer Meldung, tiefer verschachtelt ist nur präparierter Text
-function english(text: string, depth = 0): string {
-  if (Object.hasOwn(EN, text)) return EN[text];
-  if (depth > 2) return text;
-  for (const { parts, order, en } of patterns) {
-    const values = valuesOf(text, parts);
-    if (!values) continue;
-    const args: string[] = [];
-    order.forEach((n, i) => { args[n] = values[i].split(', ').map((v) => english(v, depth + 1)).join(', '); });
-    return fill(en, args);
+// depth: Werte sind selbst höchstens eine Meldung in einer Meldung, tiefer verschachtelt ist nur präparierter Text.
+// chain: erst die gewählte Sprache, dann Englisch als Rückfall; undefined heisst: nirgends gefunden.
+function translated(text: string, chain: Texts[], depth = 0): string | undefined {
+  for (const texts of chain) if (Object.hasOwn(texts, text)) return texts[text];
+  if (depth > 2) return undefined;
+  for (const texts of chain) {
+    for (const { parts, order, text: template } of patternsOf(texts)) {
+      const values = valuesOf(text, parts);
+      if (!values) continue;
+      const args: string[] = [];
+      order.forEach((n, i) => { args[n] = values[i].split(', ').map((v) => translated(v, chain, depth + 1) ?? v).join(', '); });
+      return fill(template, args);
+    }
   }
-  return text;
+  return undefined;
 }
 
 /** Übersetzer für eine Sprache; Text ohne Übersetzung bleibt, wie er ist. */
 export function translator(lang: Lang): T {
+  const language = LANGUAGES.find((l) => l.code === lang)!;
+  const chain: Texts[] = language.texts ? [language.texts, ...(language.texts === EN ? [] : [EN])] : [];
   const t = (text: string, ...args: (string | number)[]) => {
-    if (lang === 'de') return args.length ? fill(text, args) : text;
-    return args.length ? fill(EN[text] ?? text, args) : english(text);
+    if (!chain.length) return args.length ? fill(text, args) : text;
+    if (!args.length) return translated(text, chain) ?? text;
+    for (const texts of chain) if (Object.hasOwn(texts, text)) return fill(texts[text], args);
+    return fill(text, args);
   };
-  return Object.assign(t, { lang, locale: lang === 'de' ? 'de-CH' : 'en-GB' });
+  return Object.assign(t, { lang, locale: language.locale });
 }
 
-/** Cookie vor Browsersprache; alles ausser Deutsch bekommt Englisch. */
+/** Cookie vor Browsersprache; wer keine angebotene Sprache hat, bekommt Englisch. */
 export function pickLang(cookie: string | undefined, accept: string | null): Lang {
-  if (cookie === 'de' || cookie === 'en') return cookie;
+  if (isLang(cookie)) return cookie;
   const first = (accept ?? '').split(',')
     .map((part) => ({ tag: part.trim().slice(0, 2).toLowerCase(), q: Number(/;\s*q=([\d.]+)/.exec(part)?.[1] ?? 1) }))
-    .filter((l) => l.tag === 'de' || l.tag === 'en')
+    .filter((l): l is { tag: Lang; q: number } => isLang(l.tag))
     .sort((a, b) => b.q - a.q)[0];
-  return first?.tag === 'de' ? 'de' : 'en';
+  return first?.tag ?? 'en';
 }
 
 /** Build-Log: nur die Zeilen von Shipli selbst, die Ausgabe der Werkzeuge bleibt unberührt. */

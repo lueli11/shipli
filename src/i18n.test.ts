@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { EN } from './en.ts';
-import { pickLang, translateLog, translator } from './i18n.ts';
+import { LANGUAGES, isLang, pickLang, translateLog, translator } from './i18n.ts';
 
 const en = translator('en');
 
@@ -14,6 +14,20 @@ test('Sprache: Cookie vor Browser, sonst Englisch', () => {
   assert.equal(pickLang(undefined, null), 'en');
   assert.equal(pickLang('de', 'en-US'), 'de');
   assert.equal(pickLang('xx', 'de'), 'de');
+  assert.equal(pickLang('xx', 'fr-FR,fr;q=0.9'), 'en');
+});
+
+test('Sprachenliste: jede Sprache einmal, mit Name und Locale', () => {
+  assert.deepEqual(LANGUAGES.map((l) => l.code), ['de', 'en']);
+  assert.equal(new Set(LANGUAGES.map((l) => l.code)).size, LANGUAGES.length);
+  for (const language of LANGUAGES) {
+    assert.ok(language.name && language.locale, language.code);
+    assert.equal(translator(language.code).lang, language.code);
+    assert.equal(translator(language.code).locale, language.locale);
+    assert.equal(isLang(language.code), true);
+  }
+  assert.equal(isLang('xx'), false);
+  assert.equal(isLang(undefined), false);
 });
 
 test('fertige Meldungen mit Werten', () => {

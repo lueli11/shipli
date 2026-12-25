@@ -4,6 +4,7 @@ import { after } from 'next/server';
 import { redirect } from 'next/navigation';
 import { cookies, headers } from 'next/headers';
 import { getT } from './i18n.ts';
+import { isLang } from '../src/i18n.ts';
 import { acceptInvite, changePassword, clientIp, createApiToken, createInvite, deleteSession, login, register, revokeApiToken, setRegistration } from '../src/auth.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
@@ -40,7 +41,8 @@ export async function loginAction(form: FormData) {
 }
 
 export async function setLangAction(form: FormData) {
-  (await cookies()).set('lang', field(form, 'lang') === 'de' ? 'de' : 'en', { path: '/', maxAge: 365 * 24 * 3600, sameSite: 'lax' });
+  const lang = field(form, 'lang');
+  (await cookies()).set('lang', isLang(lang) ? lang : 'en', { path: '/', maxAge: 365 * 24 * 3600, sameSite: 'lax' });
 }
 
 export async function logoutAction() {

@@ -1,19 +1,21 @@
 'use client';
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { translator, type Lang } from '../src/i18n.ts';
+import { LANGUAGES, translator, type Lang } from '../src/i18n.ts';
 import { setLangAction } from './actions.ts';
 
 const LangContext = createContext<Lang>('en');
 export const LangProvider = ({ lang, children }: { lang: Lang; children: ReactNode }) => <LangContext value={lang}>{children}</LangContext>;
 export const useT = () => translator(useContext(LangContext));
 
-/** Schaltet auf die andere Sprache um, gemerkt im Cookie. */
+/** Bietet alle anderen Sprachen an, die Wahl wird im Cookie gemerkt. */
 export function LangSwitch() {
-  const other = useContext(LangContext) === 'de' ? 'en' : 'de';
+  const current = useContext(LangContext);
   return (
-    <form action={setLangAction} className="text-center text-sm">
-      <button name="lang" value={other} lang={other} className="link cursor-pointer">{other === 'de' ? 'Deutsch' : 'English'}</button>
+    <form action={setLangAction} className="flex justify-center gap-3 text-sm">
+      {LANGUAGES.filter((l) => l.code !== current).map((l) => (
+        <button key={l.code} name="lang" value={l.code} lang={l.code} className="link cursor-pointer">{l.name}</button>
+      ))}
     </form>
   );
 }

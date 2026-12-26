@@ -2,7 +2,6 @@ import type { ReactNode } from 'react';
 import type { Metadata } from 'next';
 import { currentUser } from '../../session.ts';
 import { getProject } from '../../../src/projects.ts';
-import { getT } from '../../i18n.ts';
 
 export async function generateMetadata(props: { params: Promise<{ id: string }> }): Promise<Metadata> {
   const user = await currentUser();

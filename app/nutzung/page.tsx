@@ -5,6 +5,12 @@ import { PageHead } from '../page-head.tsx';
 import { MetricsView } from '../monitoring/charts.tsx';
 import { UsageBar, cores, gb } from '../usage-bar.tsx';
 import { getT } from '../i18n.ts';
+import type { Metadata } from 'next';
+
+export async function generateMetadata(): Promise<Metadata> {
+  const t = await getT();
+  return { title: t('Nutzung') };
+}
 
 export default async function Nutzung() {
   const t = await getT();

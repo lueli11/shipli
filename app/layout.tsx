@@ -14,7 +14,7 @@ import { LangProvider, LangSwitch } from './lang.tsx';
 const display = Bricolage_Grotesque({ subsets: ['latin'], variable: '--font-display-face', weight: ['500', '700', '800'] });
 const body = Instrument_Sans({ subsets: ['latin'], variable: '--font-body' });
 
-export const metadata = { title: 'Shipli', icons: { icon: '/icon.svg' } };
+export const metadata = { title: { default: 'Shipli', template: '%s · Shipli' }, icons: { icon: '/icon.svg' } };
 export const viewport: Viewport = { themeColor: '#242933' };
 
 export default async function RootLayout({ children }: { children: ReactNode }) {

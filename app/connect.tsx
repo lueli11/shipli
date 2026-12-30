@@ -25,13 +25,13 @@ export function Connect({ url, token }: { url: string; token: string }) {
     },
     {
       title: 'claude.ai und Claude-App: Adresse',
-      note: 'In claude.ai unter Connectors einen „Custom connector“ mit dieser Adresse hinzufügen.',
+      note: 'In claude.ai unter Customize → Connectors auf „Add“, dann „Add custom connector“, und diese Adresse einfügen.',
       code: endpoint,
     },
     {
-      title: 'claude.ai und Claude-App: Request header „authorization“',
-      note: 'Bei der Anmeldung einen Request header mit diesem Wert eintragen. Fragt der Dialog nach einem „API key“, dort nur den Token ohne „Bearer“ und bei „Send as“ „Authorization: Bearer“ wählen. Nimm dafür einen Token „nur lesen“: Er liegt dann bei Anthropic, und Logs sind fremder Text, der Claude beeinflussen kann.',
-      code: `Bearer ${token}`,
+      title: 'claude.ai und Claude-App: Token',
+      note: 'Als Anmeldung „API key“ wählen, den Token einfügen und bei „Send as“ „Authorization: Bearer“ nehmen. Gibt es „API key“ nicht: „No sign-in“ und unter „Request headers“ den Header „authorization“ mit „Bearer“, Leerzeichen und Token. Nimm dafür einen Token „nur lesen“: Er liegt dann bei Anthropic, und Logs sind fremder Text, der Claude beeinflussen kann.',
+      code: token,
     },
   ];
   return (

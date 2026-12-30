@@ -28,6 +28,10 @@ const routes = urls('**/route.ts').flatMap((path) =>
 type Account = { id: number; cookie: string; project: number; deployment: number };
 // ein leerer Cluster: nie der, der auf diesem Rechner eingerichtet ist
 const cluster = createServer((_req, res) => void res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"items":[]}'));
+// zot antwortet erst, wenn der Test es sagt
+let answer: (digest: string) => void;
+const answered = new Promise<string>((r) => { answer = r; });
+const zot = createServer(async (_req, res) => void res.writeHead(200, { 'docker-content-digest': await answered }).end());
 const dir = mkdtempSync(join(tmpdir(), 'shipli-pages-'));
 let base = '';
 let server: ChildProcess;
@@ -70,7 +74,7 @@ before(async () => {
   }));
   [anna, bruno, admin] = [await account('anna'), await account('bruno'), await account('chef', true)];
   server = spawn(process.execPath, ['.next/standalone/server.js'], {
-    env: { ...process.env, NODE_ENV: 'production', PORT: String(port), HOSTNAME: '127.0.0.1', SHIPLI_METRICS: 'off', KUBECONFIG, SHIPLI_SMTP_URL: '' },
+    env: { ...process.env, NODE_ENV: 'production', PORT: String(port), HOSTNAME: '127.0.0.1', SHIPLI_METRICS: 'off', KUBECONFIG, SHIPLI_SMTP_URL: '', SHIPLI_REGISTRY_API: `http://127.0.0.1:${await listen(zot)}` },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   for (const stream of [server.stdout!, server.stderr!]) stream.on('data', (chunk) => { output += chunk; });
@@ -83,8 +87,7 @@ before(async () => {
 
 after(async () => {
   server?.kill();
-  cluster.closeAllConnections();
-  cluster.close();
+  for (const s of [cluster, zot]) { s.closeAllConnections(); s.close(); }
   rmSync(dir, { recursive: true });
   await sql`DELETE FROM users WHERE name LIKE ${`s${suffix}-%`}`;
   await sql`DELETE FROM invites WHERE name LIKE ${`s${suffix}-%`}`;
@@ -126,6 +129,33 @@ test('jeder Reiter eines Projekts lädt', async () => {
     const res = await get(`/projects/${anna.project}?tab=${tab}`, anna);
     assert.equal(res.status, 200, `${tab}\n${output.slice(-2000)}`);
   }
+});
+
+test('Deployments: der Verlauf ist da, bevor zot antwortet, die Knöpfe zum Zurückrollen kommen nach', async () => {
+  const digest = `sha256:${'b'.repeat(64)}`;
+  const [old] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${anna.project}, 'done', ${'b'.repeat(40)}, ${digest}) RETURNING id`;
+  const [now] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${anna.project}, 'done', ${'c'.repeat(40)}, ${digest}) RETURNING id`;
+  const button = (id: number) => `aria-label="Auf Deploy #${id} zurückrollen"`;
+  const res = await get(`/projects/${anna.project}?tab=deployments`, anna);
+  const [reader, decoder] = [res.body!.getReader(), new TextDecoder()];
+  let html = '';
+  const readUntil = async (text?: string) => {
+    for (;;) {
+      if (text && html.includes(text)) return;
+      const { done, value } = await reader.read();
+      if (done) return assert.ok(!text, `${text} fehlt`);
+      html += decoder.decode(value, { stream: true });
+    }
+  };
+  // zot schweigt noch. Wartete die Seite darauf, gäbe sie nach 10 s auf, und unten fehlten die Knöpfe
+  await readUntil('</main>');
+  assert.match(html, new RegExp(`deployment=${old.id}"`));
+  assert.ok(!html.includes(button(old.id)));
+  answer(digest);
+  await readUntil();
+  assert.ok(html.includes(button(old.id)) && !html.includes(button(now.id)), 'nur der frühere bekommt einen Knopf');
+  // der Test zum Webhook zählt die Deploys von anna
+  await sql`DELETE FROM deployments WHERE id IN (${old.id}, ${now.id})`;
 });
 
 test('Admin-Seiten gibt es für andere User nicht', async () => {

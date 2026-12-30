@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
@@ -559,10 +559,22 @@ test('Zurückrollen nur auf eigene, geglückte Deploys, deren Image es noch gibt
   const [{ id: failed }] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${id}, 'failed', ${'6'.repeat(40)}, ${`sha256:${'6'.repeat(64)}`}) RETURNING id`;
   await assert.rejects(startRollback(u, id, failed), /nicht gefunden/);
   // der letzte Deploy ist gescheitert: dann geht es auch auf den davor zurück, der vielleicht noch läuft
-  assert.equal((await rollbackTargets(u, id)).length, 2);
+  const targets = await rollbackTargets(u, id);
+  assert.equal(targets.length, 2);
+  // die Seite hält den Knöpfen schon Platz frei, bevor zot antwortet: keiner darf fehlen
+  const maybe = maybeTargets(await listDeployments(u.id, id));
+  assert.ok(targets.every((d) => maybe.includes(d)), `${targets} in ${maybe}`);
 
   await sql`UPDATE users SET suspended_at = now() WHERE id = ${u.id}`;
   await assert.rejects(startRollback(u, id, da), /gesperrt/);
+});
+
+test('Platz für den Knopf hat pro Commit nur der neueste geglückte Deploy, nicht der letzte', () => {
+  const list = [['c', 'done'], ['b', 'failed'], ['c', 'done'], ['b', 'done'], ['a', 'done'], ['b', 'done'], [null, 'building']] as const;
+  const rows = list.map(([sha, status], i) => ({ id: 100 - i, sha, status }));
+  assert.deepEqual(maybeTargets(rows), [97, 96]);
+  assert.deepEqual(maybeTargets(rows.slice(1)), [98, 97, 96], 'der letzte ist gescheitert: auch zurück auf den davor');
+  assert.deepEqual(maybeTargets([]), []);
 });
 
 // nach einem gescheiterten Deploy läuft der Pod der alten Version oft noch, und Zurückrollen trifft genau auf ihn

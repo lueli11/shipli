@@ -1,6 +1,7 @@
+import { Suspense, type ReactNode } from 'react';
 import { redirect } from 'next/navigation';
 import { hideAppUrl, runtimeLog } from '../../../src/deploy.ts';
-import { getLogSince, getProject, listDeployments, listEnvKeys, rollbackTargets } from '../../../src/projects.ts';
+import { getLogSince, getProject, listDeployments, listEnvKeys, maybeTargets, rollbackTargets } from '../../../src/projects.ts';
 import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, rollbackAction, setBranchAction, setBuildAction, setDatabaseEnvAction, setEnvAction, setReplicasAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
 import { databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady } from '../../../src/databases.ts';
 import { requireUser } from '../../session.ts';
@@ -31,6 +32,11 @@ type Tab = (typeof TABS)[number];
 // Fehler (in=…) und Rückmeldungen (saved=…) der Formulare öffnen den Reiter, in dem das Formular steht
 const TAB_OF: Record<string, Tab> = { google: 'domains', 'google-weg': 'domains', branch: 'build', 'ordner-backup': 'ordner', 'datenbank-backup': 'datenbank' };
 
+/** Zeigt children, sobald ready mit true kommt, sonst otherwise. In <Suspense>, damit die Seite nicht darauf wartet. */
+async function When({ ready, otherwise, children }: { ready: Promise<boolean>; otherwise?: ReactNode; children: ReactNode }) {
+  return (await ready) ? children : otherwise;
+}
+
 export default async function ProjectPage(props: { params: Promise<{ id: string }>; searchParams: Promise<Search> }) {
   const t = await getT();
   const user = await requireUser();
@@ -48,7 +54,10 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
   const lastDbImport = tab === 'datenbank' && db ? await lastImport(user.id, project.id) : undefined;
   const kind = tab === 'datenbank' ? 'database' : tab === 'ordner' && project.replicas === 1 ? 'folder' : undefined;
   const [backups, restore] = kind ? await Promise.all([listBackups(user.id, project.id, kind), lastRestore(user.id, project.id, kind)]) : [[], undefined];
-  const rollback = tab === 'deployments' && deployments[0]?.status !== 'building' ? await rollbackTargets(user, project.id) : [];
+  const maybe = tab === 'deployments' && deployments[0]?.status !== 'building' ? maybeTargets(deployments) : [];
+  // ohne await: ob es die Images noch gibt, weiss nur zot, und antwortet es nicht, stünde die Seite 10 s. Die Knöpfe kommen nach
+  const targets: Promise<number[]> = !maybe.length ? Promise.resolve([])
+    : rollbackTargets(user, project.id).catch((err) => (console.warn(`Zurückrollen, Projekt ${project.id}: ${(err as Error).message}`), []));
   const github = tab === 'build' && !!(await githubApp(user.id))?.installation_id;
   // Hauptdomain erst zeigen, wenn ihr Zertifikat angelegt ist (vorher antwortet sie nicht über HTTPS)
   const primary = domains.find((d) => d.is_primary && d.status === 'cert');
@@ -66,6 +75,10 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
       {!!count && <span className="count">{count}</span>}
     </a>
   );
+  const rollbackHint = <p className="mb-3 text-sm text-muted">{t('Zurückrollen startet das Image von damals in Sekunden, ohne neuen Build. Variablen, Ordner und Datenbank bleiben, wie sie jetzt sind; was eine Migration an der Datenbank geändert hat, macht es nicht rückgängig. Das geht auch auf den Stand eines anderen Branches: Der Branch des Projekts bleibt eingestellt, und sein nächster Push deployt wieder normal.')}</p>;
+  // so gross wie der Knopf, damit sich nichts verschiebt, wenn er kommt. Gibt es das Image nicht mehr, bleibt die Lücke, nur
+  // auf dem Handy nicht: dort bräuchte sie eine eigene Zeile
+  const rollbackSpace = <span className="btn btn-sm invisible" aria-hidden="true">{t('Zurückrollen')}</span>;
   const buildLog = shown && (
     <section {...card(1)}>
       <h2 className="label mb-3">Build #{shown.id}</h2>
@@ -145,7 +158,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
               {buildLog}
               <section {...card(2)}>
                 <h2 className="label mb-3">{t('Verlauf')}</h2>
-                {rollback.length > 0 && <p className="mb-3 text-sm text-muted">{t('Zurückrollen startet das Image von damals in Sekunden, ohne neuen Build. Variablen, Ordner und Datenbank bleiben, wie sie jetzt sind; was eine Migration an der Datenbank geändert hat, macht es nicht rückgängig. Das geht auch auf den Stand eines anderen Branches: Der Branch des Projekts bleibt eingestellt, und sein nächster Push deployt wieder normal.')}</p>}
+                {maybe.length > 0 && <Suspense fallback={rollbackHint}><When ready={targets.then((ids) => ids.some((id) => maybe.includes(id)))}>{rollbackHint}</When></Suspense>}
                 {deployments.length === 0 && <p className="text-sm text-muted">{t('Noch keine Deployments.')}</p>}
                 <ul className="rows">
                   {deployments.map((d) => (
@@ -153,12 +166,16 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
                       <a className="link font-semibold" href={`?tab=deployments&deployment=${d.id}`} aria-current={d.id === shown?.id ? 'true' : undefined}>#{d.id}</a>
                       <span className="min-w-0 text-sm text-muted [overflow-wrap:anywhere]">{d.sha?.slice(0, 7) ?? '–'}{d.branch && ` · ${d.branch}`} · <LocalTime iso={d.created_at.toISOString()} /></span>
                       <span className="flex items-center gap-3">
-                        {rollback.includes(d.id) && (
-                          <form action={rollbackAction}>
-                            <input type="hidden" name="projectId" value={project.id} />
-                            <input type="hidden" name="deploymentId" value={d.id} />
-                            <Submit className="btn btn-sm" busy={t('Startet …')} aria-label={t('Auf Deploy #{0} zurückrollen', d.id)}>{t('Zurückrollen')}</Submit>
-                          </form>
+                        {maybe.includes(d.id) && (
+                          <Suspense fallback={rollbackSpace}>
+                            <When ready={targets.then((ids) => ids.includes(d.id))} otherwise={<span className="hidden sm:contents">{rollbackSpace}</span>}>
+                              <form action={rollbackAction}>
+                                <input type="hidden" name="projectId" value={project.id} />
+                                <input type="hidden" name="deploymentId" value={d.id} />
+                                <Submit className="btn btn-sm" busy={t('Startet …')} aria-label={t('Auf Deploy #{0} zurückrollen', d.id)}>{t('Zurückrollen')}</Submit>
+                              </form>
+                            </When>
+                          </Suspense>
                         )}
                         <Status status={d.status} />
                       </span>

@@ -376,6 +376,13 @@ export async function rollbackTargets(user: User, projectId: number): Promise<nu
   return rows.filter((_, i) => there[i]).map((r) => r.id);
 }
 
+/**
+ * Die Zeilen aus listDeployments, auf die es zurückgehen kann, falls zot das Image noch hat (das weiss rollbackTargets).
+ * Pro Commit nur die neueste: das Tag in zot ist der Commit und zeigt auf das zuletzt gebaute Image.
+ */
+export const maybeTargets = (list: Pick<Deployment, 'id' | 'status' | 'sha'>[]): number[] =>
+  list.filter((d, i) => i > 0 && d.status === 'done' && list.findIndex((o) => o.status === 'done' && o.sha === d.sha) === i).map((d) => d.id);
+
 /** Stoppen: Deployment auf 0 Pods, ein Push startet es nicht wieder. Starten: so viele Pods wie die Betriebsart, ein
  * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). */
 export async function setStopped(user: User, projectId: number, stopped: boolean): Promise<void> {

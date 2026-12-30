@@ -27,3 +27,8 @@ spec:
       allowRecurringJobWhileVolumeDetached: true
       # aus demselben Grund: ohne das blieben sie nach add-node oder einem Ausfall bei einer Kopie
       offlineReplicaRebuilding: true
+      # Baut Longhorn eine Kopie nach einem Ausfall neu, bleiben die Dateien der alten liegen. Sie füllen die Platte, und unter
+      # 25 % frei legt es dort keine Kopie mehr an (30.12.2026: 17 Reste, 47 GB, zwei Volumes blieben bei zwei Kopien).
+      # 30 min statt 5: Zeit, einzugreifen, und update-nodes wartet höchstens 1 h auf gesunde Volumes
+      orphanResourceAutoDeletion: replica-data
+      orphanResourceAutoDeletionGracePeriod: 1800

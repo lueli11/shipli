@@ -183,6 +183,29 @@ shipli restore "$user/web" database latest
 ok "der Stand aus dem Backup ist zurück"
 answers "$app"
 
+title "Longhorn räumt alte Kopien weg"
+setting() { k -n longhorn-system get settings.longhorn.io "$1" -o 'jsonpath={.value}' </dev/null; }
+[ "$(setting orphan-resource-auto-deletion)" = replica-data ] || fail "die Einstellung ist nach dem Update nicht da"
+[ "$(setting orphan-resource-auto-deletion-grace-period)" = 1800 ] || fail "die Frist ist $(setting orphan-resource-auto-deletion-grace-period) statt 1800"
+# eine Kopie unter fremdem Namen ist für Longhorn ein Rest; die Frist nur hier auf 0
+k -n longhorn-system patch settings.longhorn.io orphan-resource-auto-deletion-grace-period --type merge -p '{"value":"0"}' </dev/null
+rest=$(ssh -o BatchMode=yes "ubuntu@$vm" 'sudo bash -s' <<'REMOTE'
+cd /var/lib/longhorn/replicas
+d=$(du -s -- */ | sort -n | head -n 1 | cut -f 2); d=${d%/}
+cp -a --sparse=always "$d" "${d%-*}-0123abcd"
+ls | wc -l >&2
+echo "${d%-*}-0123abcd"
+REMOTE
+)
+for _ in {1..60}; do ssh -o BatchMode=yes "ubuntu@$vm" "sudo test -e /var/lib/longhorn/replicas/$rest" </dev/null || break; sleep 5; done
+ssh -o BatchMode=yes "ubuntu@$vm" "sudo test ! -e /var/lib/longhorn/replicas/$rest" </dev/null || fail "$rest liegt nach 5 min noch da"
+for r in $(k -n longhorn-system get replicas.longhorn.io -o 'jsonpath={.items[*].spec.dataDirectoryName}' </dev/null); do
+  ssh -o BatchMode=yes "ubuntu@$vm" "sudo test -e /var/lib/longhorn/replicas/$r/volume.meta" </dev/null || fail "auch die benutzte Kopie $r ist weg"
+done
+ok "$rest ist weg, die benutzten Kopien sind noch da"
+k -n longhorn-system patch settings.longhorn.io orphan-resource-auto-deletion-grace-period --type merge -p '{"value":"1800"}' </dev/null
+[ "$(mark 'SELECT text FROM marke')" = 'vor dem Backup' ] || fail "die Daten sind nach dem Aufräumen weg"
+
 title "Ubuntu und k3s der VM aktualisieren"
 shipli update-nodes
 out=$(shipli update-nodes)

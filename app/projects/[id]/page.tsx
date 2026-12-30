@@ -1,12 +1,13 @@
 import { redirect } from 'next/navigation';
 import { hideAppUrl, runtimeLog } from '../../../src/deploy.ts';
-import { getDeployment, getProject, listDeployments, listEnvKeys, rollbackTargets } from '../../../src/projects.ts';
+import { getLogSince, getProject, listDeployments, listEnvKeys, rollbackTargets } from '../../../src/projects.ts';
 import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, rollbackAction, setBranchAction, setBuildAction, setDatabaseEnvAction, setEnvAction, setReplicasAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
 import { databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady } from '../../../src/databases.ts';
 import { requireUser } from '../../session.ts';
 import { ErrorBox } from '../../error-box.tsx';
 import { Status } from '../../status.tsx';
 import { LiveLog } from './live-log.tsx';
+import { finalView, viewOf } from '../../../src/log-view.ts';
 import { Domains } from './domains.tsx';
 import { PageHead } from '../../page-head.tsx';
 import { CopyButton } from '../../copy-button.tsx';
@@ -54,7 +55,8 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
   const addresses = project.url
     ? [...(primary ? [{ label: 'Hauptdomain', url: `https://${primary.name}` }] : []), ...(hideAppUrl() ? [] : [{ label: 'Shipli-Adresse', url: project.url }])]
     : [];
-  const shown = await getDeployment(user.id, Number(selected ?? deployments[0]?.id));
+  // nur diese zwei Reiter zeigen das Log
+  const shown = tab === 'uebersicht' || tab === 'deployments' ? await getLogSince(user.id, Number(selected ?? deployments[0]?.id)) : undefined;
   const runtime = tab === 'logs' ? await runtimeLog(user.name, project.name, pod).catch(() => undefined) : undefined;
 
   const card = (i: number) => ({ className: 'card rise mb-6 p-5', style: { ['--i' as string]: i } });
@@ -67,7 +69,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
   const buildLog = shown && (
     <section {...card(1)}>
       <h2 className="label mb-3">Build #{shown.id}</h2>
-      <LiveLog key={shown.id} id={shown.id} initial={{ status: shown.status, log: shown.log, url: shown.url }} />
+      <LiveLog key={shown.id} id={shown.id} initial={{ status: shown.status, url: shown.url, view: (shown.status === 'building' ? viewOf : finalView)(shown.log), bytes: shown.bytes, mark: shown.mark }} />
     </section>
   );
 

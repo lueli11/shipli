@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getLogFrom, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
@@ -196,6 +196,43 @@ test('Deploy läuft durch, das ganze Log bleibt', db, async () => {
   const done = (await getDeployment(u.id, d.id))!;
   assert.equal(done.status, 'done', done.log);
   assert.match(done.log, /geholt[\s\S]*gebaut[\s\S]*Läuft nach/);
+});
+
+test('Vom Log kommt nur, was neu ist; passt der Stand des Browsers nicht mehr, das ganze', db, async () => {
+  const u = await newUser('stueck');
+  const project = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const text = `${'x'.repeat(100)}\n▸ Zürich 🚀\nab`;
+  const all = Buffer.from(text);
+  const [{ id }] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, log) VALUES (${project}, ${text}) RETURNING id`;
+  const since = async (after?: number, mark?: string) => (await getLogSince(u.id, id, after, mark))!;
+  const set = (log: string) => sql`UPDATE deployments SET log = ${log} WHERE id = ${id}`;
+
+  const first = await since();
+  assert.deepEqual(first, { id, status: 'building', url: null, from: 0, bytes: all.length, mark: first.mark, log: text });
+  for (let after = 1; after <= all.length + 1; after++) {
+    const r = await since(after);
+    // hinter dem Ende oder mitten in ü oder 🚀: von vorne
+    const from = after > all.length || (all[after] & 0xc0) === 0x80 ? 0 : after;
+    assert.deepEqual([r.from, r.log, r.bytes], [from, all.subarray(from).toString(), all.length], `after=${after}`);
+  }
+  for (const bad of [NaN, -1, 1.5, 2 ** 31, 1e12, Infinity]) assert.equal((await since(bad)).log, text);
+
+  await sql`UPDATE deployments SET log = log || ' neu', status = 'failed' WHERE id = ${id}`;
+  const second = await since(first.bytes, first.mark);
+  assert.deepEqual([second.from, second.log, second.status], [first.bytes, ' neu', 'failed']);
+  assert.deepEqual(await since(second.bytes, second.mark), { ...second, from: second.bytes, log: '' });
+  // der Stand hängt nur am Log, egal ob er aus einem Stück oder aus dem ganzen Log kommt
+  assert.equal((await since()).mark, second.mark);
+
+  // das Umschalten der Datenbank verlor „ neu“, danach kam anderes dazu: gleich viele Bytes davor, anderer Inhalt
+  await set(`${text} und noch mehr`);
+  const healed = await since(second.bytes, second.mark);
+  assert.deepEqual([healed.from, healed.log], [0, `${text} und noch mehr`]);
+  await set('');
+  assert.deepEqual(await since(second.bytes, second.mark), { ...healed, bytes: 0, mark: (await since()).mark, log: '' });
+
+  assert.equal((await getDeploymentState(u.id, id))!.status, 'failed');
+  assert.ok(!('log' in (await getDeploymentState(u.id, id))!));
 });
 
 test('Scheitert schon das Holen (z. B. Dockerfile fehlt), endet der Deploy sofort und belegt keinen Platz', { ...db, timeout: 20_000 }, async () => {
@@ -1036,11 +1073,46 @@ test('Log ab einem Byte: aus den Stücken, am Stück und beides gemischt gleich'
     const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, log) VALUES (${id}, 'failed', ${parts.slice(n).join('')}) RETURNING id`;
     for (let i = 0; i < n; i++) await sql`INSERT INTO deployment_log_chunks VALUES (${d.id}, ${Buffer.byteLength(parts.slice(0, i).join(''))}, ${parts[i]})`;
     assert.equal((await getDeployment(u.id, d.id))!.log, all.toString());
-    for (let from = 0; from <= all.length + 1; from++) {
-      const { bytes, tail } = (await getLogFrom(u.id, d.id, from))!;
-      assert.deepEqual([bytes, tail.toString('hex')], [all.length, all.subarray(from).toString('hex')], `${n} Stücke, ab ${from}`);
+    for (let after = 0; after <= all.length + 1; after++) {
+      const r = (await getLogSince(u.id, d.id, after))!;
+      // hinter dem Ende oder mitten in einem Zeichen: von vorne
+      const from = after > all.length || (all[after] & 0xc0) === 0x80 ? 0 : after;
+      assert.deepEqual([r.from, r.bytes, r.log], [from, all.length, all.subarray(from).toString()], `${n} Stücke, ab ${after}`);
     }
   }
+});
+
+test('Live-Log eines laufenden Builds: jede Antwort bringt nur das Neue, auch wenn das Log am Ende umzieht', db, async () => {
+  const u = await newUser('live');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const d = await startDeploy(u, id, sha);
+  buildLog = async (res) => {
+    for (let i = 0; i < 4; i++) {
+      res.write(`Zeile ${i} mit Ü und 🚀, länger als die Marke von 64 Bytes: ${'ü'.repeat(60)}\n`);
+      await new Promise((r) => setTimeout(r, 1100)); // ein Stück pro Sekunde
+    }
+    res.end();
+  };
+  const run = d.run();
+  let seen = '';
+  const lengths: number[] = [];
+  try {
+    for (let last = { status: 'building', bytes: 0, mark: '' }; last.status === 'building'; await new Promise((r) => setTimeout(r, 100))) {
+      const r = (await getLogSince(u.id, d.id, last.bytes, last.mark))!;
+      assert.equal(r.from, last.bytes, 'das ganze Log kam nochmals');
+      seen += r.log;
+      if (r.log) lengths.push(r.log.length);
+      last = r;
+    }
+    await run;
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+  }
+  const { status, log } = (await getDeployment(u.id, d.id))!;
+  assert.equal(status, 'done', log);
+  assert.equal(seen, log);
+  assert.ok(lengths.length >= 4, `nur ${lengths.length} Stücke`);
+  assert.equal((await sql`SELECT 1 FROM deployment_log_chunks WHERE deployment_id = ${d.id}`).length, 0);
 });
 
 test('Logs alter Deploys werden geleert, die 20 neuesten bleiben', db, async () => {

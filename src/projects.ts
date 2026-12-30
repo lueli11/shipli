@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import type { TransactionSql } from 'postgres';
@@ -192,18 +193,47 @@ export async function getDeployment(userId: number, deploymentId: number): Promi
   return d && { ...d, url: hideAppUrl() ? null : d.url };
 }
 
-/** Das Log ab Byte from (UTF-8) und seine ganze Länge. Während des Builds liest das nur die Stücke ab dort, nicht das ganze Log. */
-export async function getLogFrom(userId: number, deploymentId: number, from: number): Promise<{ status: Deployment['status']; url: string | null; bytes: number; tail: Buffer } | undefined> {
+/** getDeployment ohne das Log, für alle, die nur auf den Status warten: das Log wird über 1 MB gross. */
+export async function getDeploymentState(userId: number, deploymentId: number): Promise<Omit<Deployment, 'log'> | undefined> {
   if (!isId(deploymentId)) return undefined;
-  const [d] = await sql<{ status: Deployment['status']; url: string | null; bytes: number; tail: Buffer }[]>`
-    SELECT d.status, d.url, l.bytes, l.tail FROM deployments d JOIN projects p ON p.id = d.project_id, LATERAL (
-      SELECT coalesce(max(pos + octet_length(text)), 0) + octet_length(d.log) AS bytes,
-        substring(convert_to(coalesce(string_agg(text, '' ORDER BY pos), '') || d.log, 'UTF8') FROM ${from}::int - coalesce(min(pos), 0) + 1) AS tail
-      FROM deployment_log_chunks WHERE deployment_id = d.id
-        -- ab dem Stück, in dem from liegt
-        AND pos >= coalesce((SELECT max(pos) FROM deployment_log_chunks WHERE deployment_id = d.id AND pos <= ${from}::int), 0)) l
+  const [d] = await sql<Omit<Deployment, 'log'>[]>`
+    SELECT d.id, d.status, d.sha, d.branch, d.url, d.created_at FROM deployments d JOIN projects p ON p.id = d.project_id
     WHERE d.id = ${deploymentId} AND p.user_id = ${userId}`;
   return d && { ...d, url: hideAppUrl() ? null : d.url };
+}
+
+const MARK_BYTES = 64;
+const markOf = (log: Buffer) => createHash('sha256').update(log.subarray(-MARK_BYTES)).digest('base64url').slice(0, 12);
+
+/**
+ * Was seit Byte after ans Log kam. Bytes, weil Postgres und JS Zeichen verschieden zählen. Während des Builds liest das nur
+ * die Stücke ab dort, nicht das ganze Log. mark kommt aus der Antwort davor und steht für die letzten Bytes vor after.
+ * Stimmt es nicht mehr (gekürzt, oder das Umschalten der Datenbank verlor das letzte Stück), kommt das ganze Log, mit from 0.
+ */
+export async function getLogSince(userId: number, deploymentId: number, after = 0, mark = ''): Promise<{ id: number; status: string; url: string | null; from: number; bytes: number; mark: string; log: string } | undefined> {
+  if (isId(deploymentId) && isId(after) && after < 2 ** 31) {
+    const start = Math.max(0, after - MARK_BYTES);
+    const [d] = await sql<{ id: number; status: string; url: string | null; bytes: number; tail: Buffer }[]>`
+      SELECT d.id, d.status, d.url, l.bytes, l.tail FROM deployments d JOIN projects p ON p.id = d.project_id, LATERAL (
+        SELECT coalesce(max(pos + octet_length(text)), 0) + octet_length(d.log) AS bytes,
+          substring(convert_to(coalesce(string_agg(text, '' ORDER BY pos), '') || d.log, 'UTF8') FROM ${start}::int - coalesce(min(pos), 0) + 1) AS tail
+        FROM deployment_log_chunks WHERE deployment_id = d.id
+          -- ab dem Stück, in dem start liegt
+          AND pos >= coalesce((SELECT max(pos) FROM deployment_log_chunks WHERE deployment_id = d.id AND pos <= ${start}::int), 0)) l
+      WHERE d.id = ${deploymentId} AND p.user_id = ${userId}`;
+    if (!d) return undefined;
+    const { tail, ...state } = { ...d, url: hideAppUrl() ? null : d.url, from: after };
+    if (d.bytes === after) return { ...state, mark, log: '' };
+    const log = tail.subarray(after - start);
+    // ohne mark wenigstens nicht mitten in einem Zeichen anfangen
+    if (d.bytes > after && (mark ? mark === markOf(tail.subarray(0, after - start)) : (log[0] & 0xc0) !== 0x80)) {
+      return { ...state, mark: markOf(tail), log: log.toString() };
+    }
+  }
+  const d = await getDeployment(userId, deploymentId);
+  if (!d) return undefined;
+  const log = Buffer.from(d.log);
+  return { id: d.id, status: d.status, url: d.url, from: 0, bytes: log.length, mark: markOf(log), log: d.log };
 }
 
 /** Die Replika, die den Deploy ausführt, schickt kein Lebenszeichen mehr. */

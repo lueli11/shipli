@@ -145,7 +145,10 @@ test('das Projekt eines anderen Users ist über keine Adresse zu sehen', async (
     assert.doesNotMatch(text + res.headers.get('location'), /bruno/i, path);
   }
   // Gegenprobe: dem Besitzer zeigen dieselben Adressen etwas
-  assert.match(await (await get(`/projects/${bruno.project}`, bruno)).text(), /app-bruno/);
+  const page = await (await get(`/projects/${bruno.project}`, bruno)).text();
+  assert.match(page, /app-bruno/);
+  // die Seite trägt nur Schritte und Fehler, das ganze Log holt erst Debug
+  assert.doesNotMatch(page, /log-von-bruno/);
   assert.match(await (await get(`/api/deployments/${bruno.deployment}`, bruno)).text(), /log-von-bruno/);
 });
 

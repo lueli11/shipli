@@ -4,7 +4,7 @@ import { createMcpHandler, isLegacyRequest, McpServer, WebStandardStreamableHTTP
 import { z } from 'zod';
 import { sql } from './db.ts';
 import { clientIp, userByApiToken, type TokenUser } from './auth.ts';
-import { createProject, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, startDeploy, startRollback, unsetEnv } from './projects.ts';
+import { createProject, getDeployment, getDeploymentState, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, startDeploy, startRollback, unsetEnv } from './projects.ts';
 import { runtimeLog, STEP } from './deploy.ts';
 import { createDatabase, databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady, setDatabaseEnv } from './databases.ts';
 import { addDomains, checkDomains, googleFileFromContent, listDomains, normalizeDomain, setGoogleVerification, setPrimaryDomain, withWww, type DomainState } from './domains.ts';
@@ -207,12 +207,14 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
       if (!deployment_id) throw new Error('No deploy yet, start one with deploy');
     }
     if (!deployment_id) throw new Error('Pass deployment_id or project_id');
-    let d = await getDeployment(user.id, deployment_id);
+    let now = await getDeploymentState(user.id, deployment_id);
     // ohne Warten fragt ein Agent in einer Minute 40 Mal ab und gibt dann auf (Abnahme 26.11.2026)
-    for (const until = Date.now() + WAIT_MS; wait && d?.status === 'building' && Date.now() < until;) {
+    for (const until = Date.now() + WAIT_MS; wait && now?.status === 'building' && Date.now() < until;) {
       await new Promise((r) => setTimeout(r, 2000));
-      d = await getDeployment(user.id, deployment_id);
+      now = await getDeploymentState(user.id, deployment_id);
     }
+    // das Log erst am Schluss und nur, wenn die Antwort etwas daraus zeigt
+    const d = now?.status === 'done' ? { ...now, log: '' } : await getDeployment(user.id, deployment_id);
     if (!d) throw new Error('Deploy not found');
     const state = JSON.stringify({ id: d.id, status: d.status, commit: d.sha, branch: d.branch, url: d.url, started: d.created_at });
     // auch der Schritt steht im Block: ein Build kann selbst Zeilen mit „▸ “ ausgeben

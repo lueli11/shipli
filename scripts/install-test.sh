@@ -166,6 +166,17 @@ answers "$app"
 title "Backup und Zurückholen"
 k -n longhorn-system create job --from=cronjob/stuendlich installtest </dev/null
 k -n longhorn-system wait job/installtest --for=condition=Complete --timeout=900s </dev/null
+# Shipli liest die Liste der Backups einmal pro Minute ein: vorher kennt "latest" dieses noch nicht
+since=$(k -n longhorn-system get job installtest -o 'jsonpath={.metadata.creationTimestamp}' </dev/null | cut -c1-16)
+newest=
+for _ in {1..36}; do
+  # ohne Zeit zeigt restore die Liste, das neuste zuerst; ist sie leer, scheitert es
+  newest=$(shipli restore "$user/web" database 2>/dev/null | sed -n 1p) || true
+  [[ $newest < $since ]] || break
+  sleep 5
+done
+[[ ! $newest < $since ]] || fail "das Backup von $since fehlt in der Liste, das neuste dort: ${newest:-keines}"
+ok "Shipli kennt das Backup von $newest"
 mark "UPDATE marke SET text = 'nach dem Backup'"
 shipli restore "$user/web" database latest
 [ "$(mark 'SELECT text FROM marke')" = 'vor dem Backup' ] || fail "nach dem Zurückholen steht dort: $(mark 'SELECT text FROM marke')"

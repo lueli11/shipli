@@ -31,7 +31,7 @@ The same runs on every pull request, and the image is built, started and updated
 
 - **Texts:** the German text in the code is the key, the English one goes into `src/en.ts`. `src/i18n.test.ts` tells you what is missing. If you do not speak German, write the English text and say so in the PR, and I will add the German one.
 - **Comments:** most are German. English is fine for new ones.
-- **`infra/` and `install/`:** describe how you tested the change. The maintainer runs the installer on real VMs before each release.
+- **`infra/` and `install/`:** describe how you tested the change. The maintainer runs the installer on real Proxmox hosts before a release that changes it.
 - **New dependencies:** only if there is no reasonable way without them.
 
 ## Versions
@@ -43,7 +43,9 @@ The same runs on every pull request, and the image is built, started and updated
 | `1.0.0` | Shipli has run stable for a longer time, also for other people. |
 | `0.4.1-rc.1` | A test version before a release. |
 
-Every release is first published as a test version and installed on real Proxmox hosts. [docs/testing-releases.md](docs/testing-releases.md) shows how to do that inside VMs, and what to check. Test versions are marked as "pre-release" on GitHub, so neither the install link nor `shipli update` picks them. To install one, name it: `SHIPLI_VERSION=v0.4.1-rc.1` before the install command, or `shipli update v0.4.1-rc.1`. Release tags are never moved; if a test version has a bug, the next one is `-rc.2`.
+Changes are collected: at most one release a week, with everything merged by then. Only security holes and bugs that lose data or take apps down get a release of their own right away.
+
+Every night, `scripts/install-test.sh` runs on GitHub: it installs the last release in a real VM, updates it to `main`, deploys an app, restores a backup and updates the VM itself. Every release is first published as a test version and has to pass the same test (`gh workflow run night.yml -f version=<test version>`). If the installer, `infra/` or anything about several servers changed, it is also installed on real Proxmox hosts. [docs/testing-releases.md](docs/testing-releases.md) shows how to do that inside VMs, and what to check. Test versions are marked as "pre-release" on GitHub, so neither the install link nor `shipli update` picks them. To install one, name it: `SHIPLI_VERSION=v0.4.1-rc.1` before the install command, or `shipli update v0.4.1-rc.1`. Release tags are never moved; if a test version has a bug, the next one is `-rc.2`.
 
 ## AI tools
 

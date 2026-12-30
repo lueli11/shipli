@@ -1,14 +1,15 @@
 import { Writable } from 'node:stream';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
-import { defaultBranch, deploy, FAIL, STEP, hasImage, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
-import { githubApp, installationToken } from './github.ts';
+import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { cloneToken, githubApp } from './github.ts';
 import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
 import { allocatedMib, getDatabase, refreshDbPolicy } from './databases.ts';
 import { mailFailedDeploy } from './alarm.ts';
+import { reportDeploy } from './commit-status.ts';
 import { refuseRestoring } from './restore-lock.ts';
 
 // Jede Abfrage filtert nach user_id: das ist die Grenze zwischen den Usern (bei Kubero fehlte genau das)
@@ -196,7 +197,10 @@ export async function failStaleDeploys(): Promise<void> {
   const rows = await sql<{ id: number }[]>`UPDATE deployments SET status = 'failed', finished_at = now(),
     log = log || ${'\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n'}
     WHERE status = 'building' AND alive_at < now() - interval '2 minutes' RETURNING id`;
-  for (const { id } of rows) void mailFailedDeploy(id);
+  for (const { id } of rows) {
+    void mailFailedDeploy(id);
+    void reportDeploy(id);
+  }
 }
 
 /** SHIPLI_CONCURRENT_BUILDS: so viele Deploys laufen höchstens gleichzeitig, über alle User. Ohne Grenze legte ein User
@@ -248,7 +252,7 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
       await refuseRestoring(tx, user.id, projectId).catch((err) => { throw Object.assign(err as Error, { building: true }); });
       if (from?.setting !== undefined && from.setting !== p.branch && from.branch !== p.branch) throw Object.assign(new Error('Das Projekt hat inzwischen einen anderen Branch'), { otherBranch: true });
       const name = from ? from.branch : p.branch;
-      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch) VALUES (${projectId}, ${name}) RETURNING id`;
+      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha) VALUES (${projectId}, ${name}, ${sha ?? null}) RETURNING id`;
       // von Hand gestartet: nimmt den neuesten Commit, ein gemerkter Push ist darin schon enthalten. Zurückgerollt: der
       // gemerkte Push höbe das gleich wieder auf
       if (!sha || digest) await tx`UPDATE projects SET pending_sha = NULL, pending_branch = NULL WHERE id = ${projectId}`;
@@ -258,6 +262,8 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
     if ((err as { code?: string }).code === '23505') throw Object.assign(new Error('Es läuft schon ein Build'), { building: true });
     throw err;
   }
+  // von Hand gestartet steht der Commit erst in runDeploy fest
+  if (sha) void reportDeploy(id);
   const volume = project.volume_path && project.volume_mib ? { path: project.volume_path, mib: project.volume_mib } : undefined;
   const db = await getDatabase(user.id, projectId);
   const build: Build = project.dockerfile
@@ -516,14 +522,19 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     // Zurückrollen baut nichts: es braucht weder GitHub noch Platz in zot
     const app = input.digest ? undefined : await githubApp(userId);
-    const gitToken = app?.installation_id ? await installationToken(app) : undefined;
+    const gitToken = app?.installation_id ? await cloneToken(app) : undefined;
     if (!input.sha && input.branch === undefined) {
-      // Standard-Branch von Hand: den Namen nur für Liste und Log; ohne ihn nimmt deploy HEAD
+      // Standard-Branch von Hand: den Namen nur für Liste und Log; ohne ihn gilt HEAD
       const name = await defaultBranch(input.repo, gitToken);
       if (name) {
         input = { ...input, branch: name };
         await sql`UPDATE deployments SET branch = ${name} WHERE id = ${id}`;
       }
+    }
+    if (!input.sha) {
+      input = { ...input, sha: await headSha(input.repo, input.branch, gitToken) };
+      await sql`UPDATE deployments SET sha = ${input.sha!} WHERE id = ${id}`;
+      void reportDeploy(id);
     }
     if (!input.digest) room = await registryRoom(userId, input.user);
     result = {
@@ -547,10 +558,11 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   clearInterval(beat);
   flush();
   await chain;
-  const [d] = await sql<{ before: string }[]>`UPDATE deployments d SET status = ${result.status}, sha = ${result.sha ?? null}, digest = ${result.digest ?? null}, url = ${result.url ?? null}, finished_at = now()
+  const [d] = await sql<{ before: string }[]>`UPDATE deployments d SET status = ${result.status}, digest = ${result.digest ?? null}, url = ${result.url ?? null}, finished_at = now()
     FROM (SELECT status FROM deployments WHERE id = ${id}) alt WHERE d.id = ${id} RETURNING alt.status AS before`;
   // galt er schon als abgebrochen, hat failStaleDeploys gemailt
   if (result.status === 'failed' && d?.before === 'building') void mailFailedDeploy(id);
+  void reportDeploy(id);
   // ältere als die Liste zeigt (listDeployments): sonst wächst die Datenbank mit jedem Deploy weiter
   await sql`UPDATE deployments SET log = '' WHERE log <> '' AND project_id = (SELECT project_id FROM deployments WHERE id = ${id})
     AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY id DESC LIMIT 20) neu)`;

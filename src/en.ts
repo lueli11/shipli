@@ -238,6 +238,10 @@ export const EN: Record<string, string> = {
   'ist installiert.': 'is installed.',
   'ist noch nicht installiert.': 'is not installed yet.',
   'Auf GitHub verwalten': 'Manage on GitHub',
+  'Shipli kann das Ergebnis eines Deploys beim Commit auf GitHub anzeigen. Deiner App fehlt dafür noch ein Recht:': 'Shipli can show the result of a deployment next to the commit on GitHub. Your app still needs a permission for that:',
+  'Setz „Commit statuses“ auf „Read and write“ und speichere': 'Set “Commit statuses” to “Read and write” and save',
+  ', dann': ', then',
+  'nimm das neue Recht an': 'accept the new permission',
   'Noch keine GitHub App. Du kannst sie bei „Neues Projekt“ erstellen.': 'No GitHub App yet. You can create it under “New project”.',
   'Tokens für Claude und Codex': 'Tokens for Claude and Codex',
   'Ein Token gibt einem Agenten deine Rechte, ausser Löschen. Er gilt 90 Tage, höchstens 5 gleichzeitig.': 'A token gives an agent your permissions, except deleting. It is valid for 90 days, at most 5 at a time.',
@@ -850,6 +854,11 @@ export const EN: Record<string, string> = {
   'vor dem letzten Zurückholen': 'before the last restore',
   'Ersetzt die jetzigen Daten. Zum Bestätigen': 'Replaces the current data. Type',
   'Zurückholen': 'Restore',
+
+  // Status am Commit (src/commit-status.ts)
+  'Deploy läuft': 'Deploying',
+  'Deploy ist online': 'Deployment is live',
+  'Deploy fehlgeschlagen': 'Deployment failed',
 
   // Mails an den Besitzer eines Projekts (src/alarm.ts)
   'Shipli: Deploy von {0} fehlgeschlagen': 'Shipli: deployment of {0} failed',

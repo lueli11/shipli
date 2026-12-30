@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHmac, createVerify, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { acceptInvite, createInvite, userBySession } from './auth.ts';
 import { sql } from './db.ts';
-import { appJwt, convertManifest, githubApp, githubAppById, linkInstallation, listRepos, manifest, signedBody, verifySignature } from './github.ts';
+import { appJwt, cloneToken, convertManifest, githubApp, githubAppById, linkInstallation, listRepos, manifest, setCommitStatus, signedBody, verifySignature } from './github.ts';
 
 const db = { skip: !process.env.DATABASE_URL && 'DATABASE_URL fehlt' };
 const suffix = randomBytes(3).toString('hex');
@@ -65,11 +65,11 @@ test('App-JWT ist mit dem privaten Schlüssel signiert und kurz gültig', () => 
   assert.deepEqual(claims, { iat: 999_940, exp: 1_000_540, iss: 42 });
 });
 
-test('Manifest: private App pro User, nur Leserechte, Rückweg über /api/github/setup', () => {
+test('Manifest: private App pro User, schreibt nur Commit-Status, Rückweg über /api/github/setup', () => {
   const m = manifest('https://shipli.example.com', 'x'.repeat(20));
   assert.equal(m.public, false);
   assert.equal(m.request_oauth_on_install, true);
-  assert.deepEqual(m.default_permissions, { contents: 'read', metadata: 'read' });
+  assert.deepEqual(m.default_permissions, { contents: 'read', metadata: 'read', statuses: 'write' });
   assert.equal(m.hook_attributes.url, 'https://shipli.example.com/api/github/webhook');
   assert.equal(m.redirect_url, 'https://shipli.example.com/api/github/setup');
   assert.deepEqual(m.callback_urls, ['https://shipli.example.com/api/github/setup']);
@@ -115,4 +115,53 @@ test('GitHub App: erstellen, installieren, Repos lesen; eine fremde Installation
   // eine neue App ersetzt die alte, deren Installation gilt nicht für sie
   await convertManifest(user.id, 'ein/code');
   assert.equal((await githubApp(user.id))!.installation_id, null);
+});
+
+test('Commit-Status: nur mit dem Recht dazu, gefragt bei jedem Mal; der Token für den Build darf nie schreiben', db, async (t) => {
+  const user = (await userBySession(await acceptInvite(await createInvite(`g${suffix}-b@example.com`, `g${suffix}-b`), 'langes-passwort')))!;
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  const appId = 2_000_000 + randomBytes(3).readUIntBE(0, 3);
+  let permissions: Record<string, string> = { contents: 'read', metadata: 'read' };
+  const tokens: unknown[] = [];
+  const statuses: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const { pathname } = new URL(String(input));
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (pathname === '/app-manifests/code/conversions') return Response.json({ id: appId, slug: 'x', pem, webhook_secret: 'geheim', html_url: 'https://github.com/apps/x' });
+    if (pathname === '/app/installations/7') return Response.json({ permissions });
+    if (pathname === '/app/installations/7/access_tokens') {
+      tokens.push(body);
+      return Response.json({ token: body ? 'liest' : 'alles', permissions: body?.permissions ?? permissions });
+    }
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer alles');
+    statuses.push([init?.method, pathname, body]);
+    return Response.json({}, { status: 201 });
+  });
+  const app = async () => (await githubApp(user.id))!;
+  const status = { state: 'success', context: 'shipli/a/b', description: 'ok', target_url: 'https://shipli.example.com/projects/1' } as const;
+  const set = async () => setCommitStatus(await app(), 'z/r', 'a'.repeat(40), status);
+
+  await convertManifest(user.id, 'code');
+  await linkInstallation(user.id, 7);
+  await set();
+  assert.deepEqual([(await app()).statuses, statuses], [false, []], 'eine App von früher');
+
+  permissions = { ...permissions, statuses: 'write' };
+  await set();
+  assert.deepEqual([(await app()).statuses, statuses], [true, [['POST', `/repos/z/r/statuses/${'a'.repeat(40)}`, status]]], 'ohne Webhook bemerkt');
+
+  tokens.length = 0;
+  assert.equal(await cloneToken(await app()), 'liest');
+  assert.deepEqual(tokens, [{ permissions: { contents: 'read' } }]);
+  assert.equal((await app()).statuses, true, 'die Antwort auf den engen Token sagt nichts über die App');
+
+  permissions = { contents: 'read', metadata: 'read', statuses: 'read' };
+  await set();
+  assert.deepEqual([(await app()).statuses, statuses.length], [false, 1], 'wieder entzogen');
+
+  permissions = { contents: 'read', metadata: 'read', statuses: 'write' };
+  await linkInstallation(user.id, 7);
+  assert.equal((await app()).statuses, true, 'eine neue App hat es gleich');
+  await convertManifest(user.id, 'code');
+  assert.equal((await app()).statuses, false);
 });

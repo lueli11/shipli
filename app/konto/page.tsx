@@ -46,7 +46,14 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
       <section {...card(2)}>
         <h2 className="label mb-3">GitHub</h2>
         {app ? (
-          <p className="text-sm">{t('Deine App')} <a className="link" href={app.html_url}>{app.slug}</a> {app.installation_id ? t('ist installiert.') : t('ist noch nicht installiert.')} <a className="link" href={appSettings!}>{t('Auf GitHub verwalten')}</a></p>
+          <>
+            <p className="text-sm">{t('Deine App')} <a className="link" href={app.html_url}>{app.slug}</a> {app.installation_id ? t('ist installiert.') : t('ist noch nicht installiert.')} <a className="link" href={appSettings!}>{t('Auf GitHub verwalten')}</a></p>
+            {app.installation_id && !app.statuses && (
+              <p className="mt-2 text-sm text-muted">
+                {t('Shipli kann das Ergebnis eines Deploys beim Commit auf GitHub anzeigen. Deiner App fehlt dafür noch ein Recht:')} <a className="link" href={`${appSettings}/permissions`}>{t('Setz „Commit statuses“ auf „Read and write“ und speichere')}</a>{t(', dann')} <a className="link" href={`https://github.com/settings/installations/${app.installation_id}`}>{t('nimm das neue Recht an')}</a>.
+              </p>
+            )}
+          </>
         ) : (
           <p className="text-sm text-muted">{t('Noch keine GitHub App. Du kannst sie bei „Neues Projekt“ erstellen.')}</p>
         )}

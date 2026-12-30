@@ -1,5 +1,5 @@
 import { after } from 'next/server';
-import { githubAppById, signedBody } from '../../../../src/github.ts';
+import { githubAppById, maySetStatuses, signedBody } from '../../../../src/github.ts';
 import { startDeploysForPush, type Push } from '../../../../src/projects.ts';
 import { sql } from '../../../../src/db.ts';
 
@@ -15,6 +15,9 @@ export async function POST(req: Request) {
 
   if (event === 'installation' && payload.action === 'deleted') {
     await sql`UPDATE github_apps SET installation_id = NULL WHERE app_id = ${app.app_id}`;
+  }
+  if (event === 'installation' && payload.action === 'new_permissions_accepted') {
+    await sql`UPDATE github_apps SET statuses = ${maySetStatuses(payload.installation)} WHERE app_id = ${app.app_id}`;
   }
   if (event === 'push') {
     // welcher Branch zählt, hängt am Projekt

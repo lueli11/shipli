@@ -2,7 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,10 +12,11 @@ import { acceptInvite, createApiToken, createInvite, createSession, login, reset
 import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
+import { reportDeploy } from './commit-status.ts';
 import { refreshDatabases, refreshPolicies } from './databases.ts';
 import { dumpDatabase } from './db-dump.ts';
 import { envHash, imageBytes, runtimeLog } from './deploy.ts';
-import { envAt, unseal } from './crypt.ts';
+import { envAt, githubAt, seal, unseal } from './crypt.ts';
 import { sql } from './db.ts';
 
 // Deploy von Anfang bis Ende gegen eine nachgebaute Kubernetes-API auf localhost, ohne Cluster und ohne GitHub
@@ -391,7 +392,7 @@ test('Branch während eines Builds gewechselt: der alte Stand geht nicht live, d
     assert.equal(await pending(), null);
     await startDeploysForPush(u.id, push(repo, 'main', '4'));
     assert.equal(await pending(), null);
-  }), [['failed', 'main', null]]);
+  }), [['failed', 'main', '2']]);
   assert.equal(live(), '1');
   const [last] = await listDeployments(u.id, id);
   assert.match((await getDeployment(u.id, last.id))!.log, /✖ Das Projekt wurde inzwischen auf einen anderen Branch umgestellt/);
@@ -402,7 +403,7 @@ test('Branch während eines Builds gewechselt: der alte Stand geht nicht live, d
     await startDeploysForPush(u.id, push(repo, 'dev', '6'));
     await setBranch(u.id, id, 'dev'); // nochmals gespeichert, nichts geht verloren
     assert.equal(await pending(), '6');
-  }), [['done', 'dev', '6'], ['failed', 'release/1.0', null]]);
+  }), [['done', 'dev', '6'], ['failed', 'release/1.0', '5']]);
   assert.equal(live(), '6');
 
   // hin und zurück: der Build ist wieder vom richtigen Branch
@@ -581,6 +582,124 @@ test('Gescheiterter Deploy: genau eine Mail an den Besitzer, höchstens fünf in
     [buildStatus, smtpDown] = [{ succeeded: 1 }, false];
     buildLog = (res) => void res.end('gebaut\n');
   }
+});
+
+type Status = { sha: string; state: string; context: string; description: string; target_url: string };
+
+/** Mit einer GitHub App für u, GitHub als Attrappe; answer gibt die Antwort auf jeden Commit-Status. */
+async function withApp(u: User, run: (github: { statuses: Status[]; answer: () => Response | Promise<Response>; until: (n: number) => Promise<Status[]> }) => Promise<void>) {
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  await sql`INSERT INTO github_apps (user_id, app_id, slug, html_url, pem, webhook_secret, installation_id)
+    VALUES (${u.id}, ${3_000_000_000 + randomBytes(3).readUIntBE(0, 3)}, 'x', 'https://github.com/apps/x', ${seal(pem, githubAt(u.id, 'pem'))}, ${seal('geheim', githubAt(u.id, 'webhook_secret'))}, 7)`;
+  const statuses: Status[] = [];
+  const github = {
+    statuses,
+    answer: (): Response | Promise<Response> => Response.json({}, { status: 201 }),
+    /** Deploys warten nicht auf GitHub, darum hier bis zum n-ten Status. */
+    until: async (n: number) => {
+      for (const end = Date.now() + 10_000; statuses.length < n && Date.now() < end;) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(statuses.length, n);
+      return statuses.splice(0);
+    },
+  };
+  const real = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const at = String(input instanceof Request ? input.url : input);
+    if (!at.startsWith('https://api.github.com/')) return real(input, init);
+    const path = new URL(at).pathname;
+    if (path === '/app/installations/7/access_tokens') return Response.json({ token: 'kurz', permissions: { contents: 'read', statuses: 'write' } });
+    const [, commit] = /^\/repos\/lueli11\/[\w-]+\/statuses\/(\w{40})$/.exec(path) ?? [];
+    if (commit) {
+      const res = await github.answer();
+      statuses.push({ sha: commit[0], ...JSON.parse(String(init!.body)) });
+      return res;
+    }
+    return path.includes('/commits/') ? new Response('e'.repeat(40)) : Response.json({ default_branch: 'main' });
+  };
+  try {
+    await run(github);
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine Zeile, nie mit dem Grund', db, async () => {
+  const u = await newUser('status');
+  const repo = `lueli11/${u.name}`;
+  const [one, two] = [await createProject(u, 'eins', `https://github.com/${repo}`), await createProject(u, 'zwei', `https://github.com/${repo}`)];
+  await withApp(u, async ({ until }) => {
+    // schon beim Push, bevor einer an der Reihe ist
+    const started = await startDeploysForPush(u.id, push(repo, 'main', '1'));
+    const pending = (await until(2)).sort((a, b) => a.context.localeCompare(b.context));
+    assert.deepEqual(pending.map((s) => [s.sha, s.state, s.context, s.description]), [
+      ['1', 'pending', 'shipli/eins', 'Deploying'], ['1', 'pending', 'shipli/zwei', 'Deploying']]);
+    const [first] = await listDeployments(u.id, one);
+    assert.ok(pending[0].target_url.endsWith(`/projects/${one}?tab=deployments&deployment=${first.id}`), pending[0].target_url);
+
+    // der zweite stirbt mit seiner Replika
+    await sql`UPDATE deployments SET alive_at = now() - interval '3 minutes' WHERE project_id = ${two} AND status = 'building'`;
+    await failStaleDeploys();
+    assert.deepEqual((await until(1)).map((s) => [s.sha, s.state, s.context, s.description]), [['1', 'failure', 'shipli/zwei', 'Deployment failed']]);
+
+    builtDigest = `sha256:${'1'.repeat(64)}`;
+    await started.find((d) => d.id === first.id)!.run();
+    tags.set('1'.repeat(40), builtDigest);
+    assert.deepEqual((await until(1)).map((s) => [s.state, s.context, s.description]), [['success', 'shipli/eins', 'Deployment is live']]);
+
+    // von Hand: der Commit steht erst fest, wenn der Deploy an der Reihe ist
+    await setUserLang(u.id, 'de');
+    buildStatus = { failed: 1 };
+    try {
+      const d = await startDeploy(u, one);
+      await d.run();
+      assert.deepEqual((await until(2)).map((s) => [s.sha, s.state, s.description]), [['e', 'pending', 'Deploy läuft'], ['e', 'failure', 'Deploy fehlgeschlagen']]);
+      assert.equal((await getDeployment(u.id, d.id))!.sha, 'e'.repeat(40));
+    } finally {
+      buildStatus = { succeeded: 1 };
+    }
+
+    await (await startRollback(u, one, first.id)).run();
+    assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
+    // ein später Versuch des ersten Deploys überschreibt den neueren desselben Commits nicht
+    await reportDeploy(first.id);
+    await until(0);
+  });
+
+  // gleicher Name am selben Repo, aber ein anderer User: eine eigene Zeile, die nicht sagt, wessen sie ist
+  const other = await newUser('status-zwei');
+  const twin = await createProject(other, 'eins', `https://github.com/${repo}`);
+  await withApp(other, async ({ until }) => {
+    await deployed(other, twin, '3');
+    assert.deepEqual((await until(2)).map((s) => s.context), [`shipli/eins#${twin}`, `shipli/eins#${twin}`]);
+  });
+});
+
+test('Commit-Status: GitHub hält keinen Deploy auf, das Ergebnis kommt nach', db, async () => {
+  const u = await newUser('stumm');
+  const id = await createProject(u, 'stumm', `https://github.com/lueli11/${u.name}`);
+  await withApp(u, async (github) => {
+    // GitHub antwortet auf „läuft“ erst, wenn der Deploy fertig ist, auf alles danach sofort
+    const ok = github.answer;
+    const { promise, resolve } = Promise.withResolvers<Response>();
+    github.answer = () => {
+      github.answer = ok;
+      return promise;
+    };
+    const done = await deployed(u, id, '2');
+    await new Promise((r) => setTimeout(r, 200)); // Zeit für ein Ergebnis, das nicht wartet
+    assert.deepEqual(github.statuses, []);
+    resolve(await ok());
+    assert.deepEqual((await github.until(2)).map((s) => s.state), ['pending', 'success'], 'nie in der falschen Reihenfolge');
+
+    const tries = async (...codes: number[]) => {
+      github.answer = () => Response.json({}, { status: codes.shift() ?? 201 });
+      await reportDeploy(done, [1, 1]);
+      return github.statuses.splice(0).length;
+    };
+    assert.equal(await tries(502, 503), 3);
+    assert.equal(await tries(500, 500, 500, 500), 3, 'nicht ewig');
+    assert.equal(await tries(404), 1, 'Repo nicht freigegeben: nochmals fragen bringt nichts');
+  });
 });
 
 test('Laufzeit-Log: jeder Pod des Projekts, das Log von vor dem Neustart, nie ein fremder Pod', db, async () => {

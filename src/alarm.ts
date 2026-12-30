@@ -10,7 +10,7 @@ import { mailReady, sendMail } from './mail.ts';
 // pro Adresse in 15 min; bei offener Registrierung ist sie nicht bestätigt und kann jemand anderem gehören
 const MAX_MAILS = 5;
 
-const link = (path: string) => `${process.env.SHIPLI_APP_URL ?? 'http://localhost:3000'}${path}`;
+export const link = (path: string) => `${process.env.SHIPLI_APP_URL ?? 'http://localhost:3000'}${path}`;
 
 type Recipient = { email: string; lang: string; mail_token: string };
 

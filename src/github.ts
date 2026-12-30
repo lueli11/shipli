@@ -13,6 +13,8 @@ export type GithubApp = {
   pem: string;
   webhook_secret: string;
   installation_id: number | null;
+  /** hat die Installation das Recht statuses: write? */
+  statuses: boolean;
 };
 
 const API = 'https://api.github.com';
@@ -29,7 +31,7 @@ async function gh<T>(path: string, init: RequestInit & { auth?: string } = {}): 
     headers: { ...headers(init.auth), ...(init.body && { 'Content-Type': 'application/json' }) },
     signal: AbortSignal.timeout(15_000),
   });
-  if (!res.ok) throw new Error(`GitHub ${res.status} bei ${path.replace(/\?.*/, '')}`);
+  if (!res.ok) throw Object.assign(new Error(`GitHub ${res.status} bei ${path.replace(/\?.*/, '')}`), { status: res.status });
   return res.json() as Promise<T>;
 }
 
@@ -61,7 +63,8 @@ export function manifest(baseUrl: string, userName: string) {
     callback_urls: [`${baseUrl}/api/github/setup`],
     request_oauth_on_install: true,
     public: false,
-    default_permissions: { contents: 'read', metadata: 'read' },
+    // statuses: der Haken am Commit (src/commit-status.ts)
+    default_permissions: { contents: 'read', metadata: 'read', statuses: 'write' },
     default_events: ['push'],
   };
 }
@@ -74,7 +77,7 @@ export async function convertManifest(userId: number, code: string): Promise<Git
     INSERT INTO github_apps (user_id, app_id, slug, html_url, pem, webhook_secret)
     VALUES (${userId}, ${r.id}, ${r.slug}, ${r.html_url}, ${seal(r.pem, githubAt(userId, 'pem'))}, ${seal(r.webhook_secret, githubAt(userId, 'webhook_secret'))})
     ON CONFLICT (user_id) DO UPDATE SET app_id = EXCLUDED.app_id, slug = EXCLUDED.slug, html_url = EXCLUDED.html_url,
-      pem = EXCLUDED.pem, webhook_secret = EXCLUDED.webhook_secret, installation_id = NULL, created_at = now()
+      pem = EXCLUDED.pem, webhook_secret = EXCLUDED.webhook_secret, installation_id = NULL, statuses = false, created_at = now()
     RETURNING *`;
   return row(app)!;
 }
@@ -88,10 +91,32 @@ export function appJwt(cfg: Pick<GithubApp, 'app_id' | 'pem'>, now = Math.floor(
   return `${head}.${body}.${b64url(sig)}`;
 }
 
-export async function installationToken(app: GithubApp): Promise<string> {
+type Permissions = { permissions?: { statuses?: string } };
+export const maySetStatuses = (installation?: Permissions): boolean => installation?.permissions?.statuses === 'write';
+
+/** only: ein Token mit höchstens diesen Rechten, sonst hat er alle der Installation. */
+async function access(app: GithubApp, only?: Record<string, string>): Promise<{ token: string; statuses: boolean }> {
   if (!app.installation_id) throw new Error('GitHub App ist noch nicht installiert');
-  const r = await gh<{ token: string }>(`/app/installations/${app.installation_id}/access_tokens`, { method: 'POST', auth: `Bearer ${appJwt(app)}` });
-  return r.token;
+  const r = await gh<{ token: string } & Permissions>(`/app/installations/${app.installation_id}/access_tokens`,
+    { method: 'POST', auth: `Bearer ${appJwt(app)}`, ...(only && { body: JSON.stringify({ permissions: only }) }) });
+  const statuses = maySetStatuses(r);
+  // das Recht kommt und geht auf GitHub, die Antwort auf einen Token mit allen Rechten nennt den Stand von jetzt
+  if (!only && statuses !== app.statuses) await sql`UPDATE github_apps SET statuses = ${statuses} WHERE app_id = ${app.app_id}`;
+  return { token: r.token, statuses };
+}
+
+export const installationToken = async (app: GithubApp): Promise<string> => (await access(app)).token;
+
+/** Für den Build, in dem fremder Code läuft: liest nur, auch wenn die App mehr darf. */
+export const cloneToken = async (app: GithubApp): Promise<string> => (await access(app, { contents: 'read' })).token;
+
+export type CommitStatus = { state: 'pending' | 'success' | 'failure'; context: string; description: string; target_url: string };
+
+/** repo: "owner/name". Ohne das Recht dazu geschieht nichts. */
+export async function setCommitStatus(app: GithubApp, repo: string, sha: string, status: CommitStatus): Promise<void> {
+  // jedes Mal ein neuer Token: er gilt eine Stunde, und ein Deploy kann länger warten
+  const { token, statuses } = await access(app);
+  if (statuses) await gh(`/repos/${repo}/statuses/${sha}`, { method: 'POST', auth: `Bearer ${token}`, body: JSON.stringify(status) });
 }
 
 export type Repo = { fullName: string; url: string; private: boolean; defaultBranch: string };
@@ -125,10 +150,10 @@ export async function linkInstallation(userId: number, installationId: number): 
   const app = await githubApp(userId);
   if (!app) throw new Error('Zuerst die GitHub App erstellen');
   // installation_id kommt aus der URL und lässt sich fälschen; GitHub antwortet nur für Installationen dieser App
-  await gh(`/app/installations/${installationId}`, { auth: `Bearer ${appJwt(app)}` }).catch(() => {
+  const installation = await gh<Permissions>(`/app/installations/${installationId}`, { auth: `Bearer ${appJwt(app)}` }).catch(() => {
     throw new Error('Diese Installation gehört nicht zu deiner GitHub App');
   });
-  await sql`UPDATE github_apps SET installation_id = ${installationId} WHERE user_id = ${userId}`;
+  await sql`UPDATE github_apps SET installation_id = ${installationId}, statuses = ${maySetStatuses(installation)} WHERE user_id = ${userId}`;
 }
 
 export function verifySignature(secret: string, body: string, signature: string | null): boolean {

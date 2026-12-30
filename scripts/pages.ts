@@ -153,11 +153,13 @@ test('Webhook: nur mit Signatur, nur der Standard-Branch, nur Projekte des Users
   const appId = 1_000_000 + randomBytes(3).readUIntBE(0, 3);
   await sql`INSERT INTO github_apps (user_id, app_id, slug, html_url, pem, webhook_secret)
     VALUES (${anna.id}, ${appId}, 'x', 'https://github.com/apps/x', ${seal('x', githubAt(anna.id, 'pem'))}, ${seal('geheim', githubAt(anna.id, 'webhook_secret'))})`;
-  const push = (branch: string, secret = 'geheim') => {
-    const body = JSON.stringify({ ref: `refs/heads/${branch}`, after: 'b'.repeat(40), repository: { full_name: `shipli-test/${suffix}`, default_branch: 'main' } });
+  const hook = (event: string, payload: unknown, secret = 'geheim') => {
+    const body = JSON.stringify(payload);
     const signature = `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
-    return fetch(`${base}/api/github/webhook`, { method: 'POST', body, headers: { 'x-github-event': 'push', 'x-github-hook-installation-target-id': String(appId), 'x-hub-signature-256': signature } });
+    return fetch(`${base}/api/github/webhook`, { method: 'POST', body, headers: { 'x-github-event': event, 'x-github-hook-installation-target-id': String(appId), 'x-hub-signature-256': signature } });
   };
+  const push = (branch: string, secret?: string) =>
+    hook('push', { ref: `refs/heads/${branch}`, after: 'b'.repeat(40), repository: { full_name: `shipli-test/${suffix}`, default_branch: 'main' } }, secret);
   const deploys = async (a: Account) => (await sql`SELECT count(*)::int AS n FROM deployments WHERE project_id = ${a.project}`)[0].n;
   assert.equal((await push('main', 'falsch')).status, 401);
   assert.deepEqual((await (await push('anderer')).json()).deployments, []);
@@ -166,4 +168,11 @@ test('Webhook: nur mit Signatur, nur der Standard-Branch, nur Projekte des Users
   assert.equal(res.status, 202);
   assert.equal((await res.json()).deployments.length, 1);
   assert.deepEqual([await deploys(anna), await deploys(bruno)], [2, 1]);
+
+  // „Konto“ nennt das fehlende Recht, bis der User es auf GitHub angenommen hat
+  await sql`UPDATE github_apps SET installation_id = 7 WHERE app_id = ${appId}`;
+  const hint = async () => (await (await get('/konto', anna)).text()).includes('https://github.com/settings/installations/7');
+  assert.equal(await hint(), true);
+  assert.equal((await hook('installation', { action: 'new_permissions_accepted', installation: { permissions: { statuses: 'write' } } })).status, 204);
+  assert.equal(await hint(), false);
 });

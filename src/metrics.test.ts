@@ -179,3 +179,30 @@ test('User sieht nur die eigenen Messwerte', db, async () => {
   assert.equal((await userSeries(b.id, undefined, 50)).length, 0);
   assert.equal((await userSeries(a.id, 'blog', 50))[0].cpu, 25); // 250m von 1000m garantiert
 });
+
+test('Diagramm: die letzten Punkte, auch wenn alle Apps seit Tagen stehen', db, async () => {
+  const [a, b] = [await newUser('sa'), await newUser('sb')];
+  const at = (min: number) => new Date(Date.now() - min * 60_000);
+  const row = (min: number, user: number, project: string, cpu: number) => ({ at: at(min), user_id: user, project, pod: `${project}-1-2`, cpu, memory: 0, disk: 0, rx: 0, tx: 0 });
+  const t0 = 3 * 1440; // a steht seit drei Tagen, b läuft noch
+  const rows = Array.from({ length: 12 }, (_, i) => [row(t0 + i, a.id, 'eins', 10 * i), row(i, b.id, 'eins', 500)]).flat();
+  // dieselbe Messrunde in zwei Projekten zählt zusammen
+  rows.push({ ...rows[0], project: 'zwei', cpu: 1000 });
+  await sql`INSERT INTO pod_metrics ${sql(rows)}`;
+  const cpu = async (...q: Parameters<typeof userSeries>) => (await userSeries(...q)).map((p) => p.cpu);
+  // die zehn jüngsten, älteste zuerst; 1000 Millicores garantiert
+  assert.deepEqual(await cpu(a.id, undefined, 10), [9, 8, 7, 6, 5, 4, 3, 2, 1, 100]);
+  assert.deepEqual(await cpu(a.id, 'eins', 10), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+  assert.deepEqual(await cpu(a.id, 'zwei', 10), [100]);
+  assert.deepEqual(await cpu(a.id, 'nie', 10), []);
+  // mit und ohne Einstieg beim letzten Messwert dasselbe
+  assert.deepEqual(await userSeries(a.id, undefined, 2880), await userSeries(a.id, undefined, 20160));
+  assert.equal((await userSeries(a.id, undefined, 2880)).length, 12);
+});
+
+// ohne sie stimmen die Diagramme auch, lesen aber alle Messwerte
+test('Indizes der Messwerte: ein Projekt, ein User, alle Nodes', db, async () => {
+  const defs = (await sql<{ indexdef: string }[]>`SELECT indexdef FROM pg_indexes WHERE tablename IN ('pod_metrics', 'node_metrics')`).map((r) => r.indexdef.replace(/.* USING /, ''));
+  for (const d of ['btree (user_id, project, at)', 'btree (user_id, at)', 'btree (at)']) assert.ok(defs.includes(d), d);
+  assert.equal(defs.filter((d) => d === 'btree (at)').length, 2); // pod_metrics (usage) und node_metrics („Alle Nodes“)
+});

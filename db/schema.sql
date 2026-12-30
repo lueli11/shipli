@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS pod_metrics (
 );
 CREATE INDEX IF NOT EXISTS pod_metrics_user ON pod_metrics (user_id, at);
 CREATE INDEX IF NOT EXISTS pod_metrics_at ON pod_metrics (at);
+-- node_metrics_at und pod_metrics_project legt scripts/db-init.ts danach an, dort sperrt es nur die Messwerte
 -- dauerhafter Ordner: belegt und Grösse in Bytes, NULL ohne Ordner
 ALTER TABLE pod_metrics ADD COLUMN IF NOT EXISTS folder bigint;
 ALTER TABLE pod_metrics ADD COLUMN IF NOT EXISTS folder_total bigint;

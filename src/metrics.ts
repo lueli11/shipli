@@ -260,10 +260,16 @@ export async function userSeries(userId: number, project: string | undefined, n:
     SELECT cpu_limit, memory_limit, storage_limit FROM users WHERE id = ${userId}`;
   if (!u) return [];
   const images = await imageBytesOf(userId, project);
+  const limit = points(n);
+  // stehen alle Apps eines Users seit Tagen, läse Postgres von jetzt an rückwärts die Zeilen aller anderen; darum beim
+  // letzten eigenen Messwert anfangen. Nicht bei 7 Tagen: dort liest es damit je nach Bestand mehr statt weniger
+  const fromLast = limit <= 2880 ? sql`AND at <= (SELECT max(at) FROM pod_metrics WHERE user_id = ${userId})` : sql``;
+  // 7 Tage fest im Text: bei einem Parameter rechnet Postgres nach ein paar Aufrufen mit 10 % der Zeilen, falscher Index
+  const top = limit === 20_160 ? sql`20160` : sql`${limit}`;
   const rows = await sql<{ at: Date; cpu: string; memory: string; disk: string; rx: string; tx: string }[]>`
     SELECT at, sum(cpu) AS cpu, sum(memory) AS memory, sum(disk) AS disk, sum(rx) AS rx, sum(tx) AS tx
-    FROM pod_metrics WHERE user_id = ${userId} ${project ? sql`AND project = ${project}` : sql``}
-    GROUP BY at ORDER BY at DESC LIMIT ${points(n)}`;
+    FROM pod_metrics WHERE user_id = ${userId} ${project ? sql`AND project = ${project}` : fromLast}
+    GROUP BY at ORDER BY at DESC LIMIT ${top}`;
   return rows.reverse().map((r) => ({
     timestamp: r.at.toISOString(),
     cpu: round((Number(r.cpu) / u.cpu_limit) * 100, 1),

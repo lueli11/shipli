@@ -1,0 +1,37 @@
+# Jede Nacht: das letzte Release frisch installieren, auf main updaten, App, Datenbank und Backup (scripts/install-test.sh).
+# Vor einem Release von Hand mit der Testversion: gh workflow run night.yml -f version=v0.4.5-rc.1
+# Scheitert er, schickt GitHub eine Mail
+name: night
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, auf die das Update geht (main oder ein Tag)
+        default: main
+      from:
+        description: Version, die zuerst installiert wird (leer = letztes Release)
+        default: ""
+permissions:
+  contents: read
+concurrency: night
+jobs:
+  install:
+    # in Forks läuft er nur von Hand
+    if: github.event_name != 'schedule' || github.repository == 'lueli11/shipli'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - name: Installieren, updaten, zurückholen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || 'main' }}
+          FROM: ${{ inputs.from }}
+          SHIPLI_REPO: ${{ github.repository }}
+        run: |
+          df -h / /mnt; free -g; nproc; ls -l /dev/kvm
+          [ -n "$FROM" ] || FROM=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          sudo SHIPLI_REPO="$SHIPLI_REPO" scripts/install-test.sh "$VERSION" "$FROM"

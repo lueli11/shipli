@@ -1,6 +1,6 @@
 # Testing a release on Proxmox
 
-Every release is tried on real Proxmox VE first (see [Versions](../CONTRIBUTING.md#versions)). You do not need spare servers for that: Proxmox runs inside a VM. This page describes the setup and lists what to check.
+The night test on GitHub covers one VM: install, update, app, database, restore and `shipli update-nodes`. When the installer, `infra/` or anything about several servers changed, a release is also tried on real Proxmox VE (see [Versions](../CONTRIBUTING.md#versions)). You do not need spare servers for that: Proxmox runs inside a VM. This page describes the setup and lists what to check.
 
 ## The test network
 

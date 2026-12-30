@@ -539,7 +539,7 @@ case $args in
     echo "pvc-1|attached|$(val volume || echo healthy)|zot/zot-pvc-zot-0"; echo "pvc-2|detached|unknown|shipli-u-anna/ordner" ;;
   *"get volumes.longhorn.io"*) val attached || echo detached ;;
   *"get replicas.longhorn.io"*) for n in 1 2 3; do echo "pvc-1|shipli-$n|2026-12-01|"; done; val replicas; true ;;
-  *"get clusters.postgresql.cnpg.io -A"*) echo "shipli-system/shipli-db|2|2"; echo "shipli-u-anna/blog-db|1|$(val blogdb || echo 1)" ;;
+  *"get clusters.postgresql.cnpg.io -A"*) echo "shipli-system/shipli-db|2|2"; echo "shipli-u-anna/blog-db|1|$(val blogdb || echo 1)"; echo "shipli-u-anna/shop-db|2|$(val shopdb || echo 2)" ;;
   *"get jobs"*) val jobs; true ;;
   "get deploy -A"*) echo "zot/zot-0|1|1"; echo "shipli-u-anna/kaputt|1|" ;;
   "get ds -A"*) echo "kube-system/traefik|3|3" ;;
@@ -551,6 +551,8 @@ case $args in
     [ "$(val fail)" = "ctrl-c $(node)" ] && kill -INT "$(val pid)"; true ;;
   *"delete pod"*|*"delete deploy"*) log "$args" ;;
   *"get pod -l cnpg.io/cluster=shipli-db"*) echo pod/shipli-db-1 ;;
+  *"get pod -l cnpg.io/cluster=shop-db,cnpg.io/instanceRole=primary"*) echo pod/shop-db-1 ;;
+  "-n shipli-u-anna exec pod/shop-db-1 "*pg_log_standby_snapshot*) log "wake shop-db"; echo 2 > "$C/shopdb" ;;
   *"exec"*"count(*) FROM deployments"*) echo 0 ;;
   *pg_dump*) log pg_dump; [ "$(val fail)" = pg_dump ] && exit 1; echo PGDMP ;;
   *pg_restore*) cat >/dev/null ;;
@@ -667,6 +669,23 @@ describe('Updates', { concurrency: 4 }, () => {
     const r = await c.update();
     assert.equal(r.status, 0, r.out);
     assert.match(r.out, /shipli-u-anna\/blog-db does not run already now/);
+  });
+
+  // ohne Schreibzugriffe kommt sie nach einem Neustart nie von selbst zurück
+  test('update-nodes: die hängende Replika einer unbenutzten Datenbank wird angestossen', async (t) => {
+    const c = cluster(t, 3);
+    c.set('shopdb', '1');
+    const r = await c.update();
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /waiting: database shipli-u-anna\/shop-db: 1 of 2 instances ready/);
+    assert.deepEqual(r.steps, ['wake shop-db', ...node(1, 2, singleDb), ...node(2, 3), ...node(3, 1)]);
+    // ohne Primary gibt es niemanden zum Anstossen
+    c.set('shopdb', '0');
+    for (const n of [1, 2, 3]) c.set(`packages.${n}`, '1');
+    const dead = await c.update();
+    assert.equal(dead.status, 1, dead.out);
+    assert.match(dead.out, /not healthy, shipli-1 was not touched/);
+    assert.deepEqual(dead.steps, []);
   });
 
   test('update-nodes: nach einem Abbruch ist keine Node gesperrt, der nächste Lauf macht dort weiter', async (t) => {

@@ -87,6 +87,17 @@ problems() {
   bad_system 2>/dev/null || echo "the workloads cannot be read"
   answers || echo "the interface answers $ui (expected 200), zot $zot (expected 401)"
 }
+# War eine Instanz vorher Primary, wartet sie nach pg_rewind auf einen Stand knapp nach dem Anfang eines neuen WAL-Segments.
+# Schreibt niemand in die Datenbank, kommt der nie, und sie nimmt keine Verbindung an (landingpage-db-2, 30.12.2026, über
+# 15 min). Darum schreibt hier der Primary einen Eintrag ohne Daten, wie ihn Postgres unter Last selbst alle 15 s schreibt
+wake_replicas() {
+  local db ns pod
+  for db in $(bad_databases | awk -F'|' '$2>1 && $3>0{print $1}'); do
+    ns=${db%%/*}
+    pod=$(k -n "$ns" get pod -l "cnpg.io/cluster=${db#*/},cnpg.io/instanceRole=primary" -o name </dev/null | head -1)
+    [ -z "$pod" ] || k -n "$ns" exec "$pod" -c postgres -- psql -tAc 'SELECT pg_log_standby_snapshot()' </dev/null || true
+  done
+}
 # wait_healthy <Sekunden> [Node IP]: bis problems nichts mehr meldet; was übrig bleibt, steht in trouble
 wait_healthy() {
   local i tries=$(($1 / 10)) end=$((SECONDS + $1)) last=""; shift
@@ -96,6 +107,7 @@ wait_healthy() {
     [ "$i" -lt "$tries" ] && [ $SECONDS -lt $end ] || return 1
     [ "$trouble" = "$last" ] || sed 's/^/  waiting: /' <<<"$trouble"
     last=$trouble
+    ! grep -q '^database ' <<<"$trouble" || wake_replicas >/dev/null 2>&1 || true
     sleep 10
   done
 }

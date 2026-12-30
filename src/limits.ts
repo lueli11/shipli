@@ -47,9 +47,9 @@ export function quotaManifests(user: string, l: Limits): KubernetesObject[] {
           'limits.cpu': `${cpuMax}m`,
           'limits.memory': `${l.memory_limit}Mi`,
           'limits.ephemeral-storage': `${l.storage_limit}Mi`,
-          // jedes Projekt im Cluster-Modus (2) samt Datenbank (2), plus Pods während eines Rollouts; RAM und CPU
+          // jedes Projekt mit drei Kopien samt Datenbank (2), plus Pods während eines Rollouts; RAM und CPU
           // begrenzen ohnehin, das hier ist nur die Bremse
-          pods: String(4 * l.max_projects + 2),
+          pods: String(5 * l.max_projects + 2),
           // dauerhafte Ordner und Datenbanken: pro Projekt ein Ordner und bis zu zwei Volumes der Datenbank
           'requests.storage': `${l.volume_limit}Mi`,
           persistentvolumeclaims: String(3 * l.max_projects),

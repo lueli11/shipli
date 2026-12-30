@@ -59,7 +59,7 @@ export type DeployInput = {
   env?: Record<string, string>;
   limits: Limits; // ResourceQuota und LimitRange des Namespace
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
-  replicas?: number; // 1 = einzeln (Standard), 2 = Cluster: zwei Pods auf verschiedenen Nodes
+  replicas?: number; // 1 = einzeln (Standard), 2 oder 3 = Cluster: Pods auf verschiedenen Nodes
   build?: Build; // ohne: Railpack
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
@@ -109,9 +109,13 @@ export function validateVolumePath(path: string): void {
   if (hit) throw new Error(`Pfad "${path}" geht nicht, ${hit === '/app' ? 'dort liegt der Code der App. Nimm z. B. /app/data' : `${hit} braucht der Container selbst`}`);
 }
 
+export function validateReplicas(n: number): void {
+  if (![1, 2, 3].includes(n)) throw new Error('Kopien: 1, 2 oder 3');
+}
+
 export function validate({ user, project, repo, branch, env = {}, build, replicas = 1, volume }: Omit<DeployInput, 'limits'>): void {
   validateName('User', user);
-  if (replicas !== 1 && replicas !== 2) throw new Error('Betriebsart: einzeln oder Cluster');
+  validateReplicas(replicas);
   if (replicas > 1 && volume) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht');
   validateName('Projekt', project);
   if (repo.length > 200 || !REPO.test(repo)) throw new Error(`Repo "${repo}": nur https://github.com/<owner>/<repo>`);
@@ -422,7 +426,8 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
             // fällt ein Node aus, nach 30 s statt 5 min auf einem anderen starten (Longhorn hängt den Ordner dann um)
             tolerations: ['not-ready', 'unreachable'].map((t) => ({ key: `node.kubernetes.io/${t}`, operator: 'Exists', effect: 'NoExecute', tolerationSeconds: 30 })),
             // ScheduleAnyway: mit DoNotSchedule fände der Ersatz-Pod keinen Platz, solange ein Node ausgefallen ist (oder es nur einen gibt)
-            ...(replicas > 1 && { topologySpreadConstraints: [{ maxSkew: 1, topologyKey: 'kubernetes.io/hostname', whenUnsatisfiable: 'ScheduleAnyway', labelSelector: { matchLabels: selector } }] }),
+            // auch bei einer Kopie: so ändert setReplicas nur die Anzahl, und laufende Pods bleiben
+            topologySpreadConstraints: [{ maxSkew: 1, topologyKey: 'kubernetes.io/hostname', whenUnsatisfiable: 'ScheduleAnyway', labelSelector: { matchLabels: selector } }],
             ...(volume && { volumes: [{ name: 'data', persistentVolumeClaim: { claimName: volumeOf(project) } }] }),
             containers: [{
               name: 'app',
@@ -745,7 +750,8 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
 
   const applied = Date.now();
-  await waitFor('Rollout', 180_000, async () => {
+  // die Kopien starten nacheinander
+  await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
     const d = await apps.readNamespacedDeployment({ name: input.project, namespace });
     const s = d.status;
     const ready = s?.observedGeneration === d.metadata?.generation && s?.updatedReplicas === (input.replicas ?? 1) && s?.availableReplicas === (input.replicas ?? 1) && !s?.unavailableReplicas;
@@ -777,7 +783,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   return { url, sha, digest };
 }
 
-/** Stoppen (0) oder wieder starten (1 oder 2 Pods); Service, Route, Ordner und Image bleiben. false: noch nie deployt. */
+/** Stoppen (0), wieder starten oder Anzahl Pods ändern (1 bis 3); Service, Route, Ordner und Image bleiben. false: noch nie deployt. */
 export async function scaleApp(user: string, project: string, replicas: number): Promise<boolean> {
   const kc = new KubeConfig();
   kc.loadFromDefault();

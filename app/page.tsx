@@ -73,7 +73,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
           </label>
           <Submit className="btn-primary" busy={t('Wird angelegt …')}>{t('Anlegen')}</Submit>
         </form>
-        <p className="mt-3 text-sm text-muted">{t('Cluster: zwei Kopien auf verschiedenen Servern, die App übersteht den Ausfall eines Servers und deployt ohne Unterbruch. Braucht doppelt so viel CPU und RAM, hat keinen dauerhaften Ordner, und die App darf nichts nur im Speicher halten (z. B. Sessions). Lässt sich später nicht ändern.')}</p>
+        <p className="mt-3 text-sm text-muted">{t('Cluster: zwei Kopien auf verschiedenen Servern, die App übersteht den Ausfall eines Servers und deployt ohne Unterbruch. Braucht doppelt so viel CPU und RAM, hat keinen dauerhaften Ordner, und die App darf nichts nur im Speicher halten (z. B. Sessions). Lässt sich später im Projekt unter „Kopien“ ändern, auch auf drei.')}</p>
         <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-[var(--hair)] pt-4 text-sm text-muted">
           {!app && <>
             <a className="btn" href="/api/github/create-app"><GithubIcon /> {t('GitHub App erstellen')}</a>

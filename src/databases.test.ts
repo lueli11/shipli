@@ -17,6 +17,7 @@ test('Datenbank: Cluster und Policy im Namespace des Users, Grösse, Ressourcen,
   for (const o of [policy, cluster]) assert.equal(o.metadata.namespace, 'shipli-u-nino');
   assert.equal(cluster.metadata.name, 'blog-db');
   assert.equal(cluster.spec.instances, 2);
+  assert.equal((dbManifests('nino', 'blog', 1024, 3, api)[1] as unknown as Obj).spec.instances, 2, 'drei Kopien der App, zwei der Datenbank');
   assert.equal(cluster.spec.storage.size, '1024Mi');
   assert.equal(cluster.spec.resources.limits.memory, '512Mi');
   assert.match(cluster.spec.imageName, /^ghcr\.io\/cloudnative-pg\/postgresql:\d+\.\d+-/);

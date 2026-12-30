@@ -25,7 +25,7 @@ Many self-hosted platforms run on Docker or Docker Swarm, with the dashboard on 
 | Shipli itself | two pods, its Postgres has a standby with automatic failover (CloudNativePG) |
 | Image registry | two zot instances that sync with each other |
 | Volumes | three copies (Longhorn) |
-| Apps in cluster mode | two pods on different nodes, their Postgres has a standby too |
+| Apps in cluster mode | two or three pods on different nodes, their Postgres has a standby too |
 
 We test this before releases by switching off the VM that runs the primary database. In the runs of December 2026 an app in cluster mode was disrupted for up to 53 seconds and the interface for up to 127 seconds, then everything recovered without anyone stepping in. An app with a single pod restarts on another node, which takes a minute or two.
 
@@ -48,7 +48,7 @@ What this does not cover: one VM has no failover (it can [grow to three](#after-
 - Invite-only sign-up by default; you can also let people request an invite and approve them one by one, each with their own limits. Every user works in their own isolated namespace
 - Connect a GitHub repo (private ones too), choose a branch per project or follow the default one, deploy on every push with the result shown next to the commit on GitHub, no Dockerfile needed (Railpack), or build your own Dockerfile with path, context and stage
 - Roll back to an earlier deploy within seconds, without a new build. The registry keeps the images of about the last five commits per project
-- Per project: run it single (one pod) or in cluster mode (two pods on different nodes, survives a node outage and redeploys without downtime, no persistent folder)
+- Per project: run it single (one pod) or in cluster mode (two or three pods on different nodes, you can switch at any time, survives a node outage and redeploys without downtime, no persistent folder)
 - A Postgres database per project with one click (CloudNativePG in the user's namespace, two instances with failover in cluster mode); its connection URL becomes an environment variable without Shipli ever showing or storing the password. Download all data as an SQL file whenever you like, or [import](#move-to-shipli) a dump or a database from another provider
 - With an S3 bucket, hourly and daily backups; owners restore the folder or database of a project themselves
 - Custom domains: Shipli shows the DNS records, checks them and gets the certificate itself, also behind the Cloudflare proxy (orange cloud, SSL mode "Full (strict)")

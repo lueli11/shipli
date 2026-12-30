@@ -2,7 +2,7 @@
 // So gelten NetworkPolicy, Quota und PSA des Users auch für die Datenbank, und fremde Apps erreichen sie nicht.
 import { AppsV1Api, CoreV1Api, CustomObjectsApi, DiscoveryV1Api, KubeConfig, KubernetesObjectApi, PatchStrategy, type KubernetesObject } from '@kubernetes/client-node';
 import { sql } from './db.ts';
-import { apply, appEnv, dbOf, defaultPod, deleteIfExists, labels, namespaceManifests, namespaceOf, quotaShortfall, validateEnvKey } from './deploy.ts';
+import { apply, appEnv, dbOf, defaultPod, deleteIfExists, labels, namespaceManifests, namespaceOf, quotaShortfall, scaleApp, validateEnvKey, volumeOf } from './deploy.ts';
 import { getLimits } from './limits.ts';
 import { getProject } from './projects.ts';
 import { refuseRestoring } from './restore-lock.ts';
@@ -24,6 +24,9 @@ const kube = () => {
   return kc;
 };
 
+/** Die zweite Instanz übernimmt bei einem Ausfall, eine dritte bräuchte nur mehr Platz. In SQL: least(p.replicas, 2). */
+export const dbInstances = (replicas: number) => Math.min(replicas, 2);
+
 /** Zwei Instanzen: ein Commit gilt erst, wenn ihn auch die Replika hat, sonst fehlen nach einem Umschalten die letzten
  *  Sekunden. preferred: fällt die Replika aus, schreibt der Primary allein weiter. Mit einer Instanz lehnt CNPG es ab. */
 const synchronous = (instances: number) => (instances > 1 ? { synchronous: { method: 'any', number: 1, dataDurability: 'preferred' } } : {});
@@ -31,7 +34,8 @@ const synchronous = (instances: number) => (instances > 1 ? { synchronous: { met
 const gb = (mib: number) => `${(mib / 1024).toLocaleString('de-CH', { maximumFractionDigits: 2 })} GB`;
 
 /** Cluster samt der NetworkPolicy, die CNPG zusätzlich zu shipli-default braucht. */
-export function dbManifests(user: string, project: string, sizeMib: number, instances: number, api: ApiServer): KubernetesObject[] {
+export function dbManifests(user: string, project: string, sizeMib: number, replicas: number, api: ApiServer): KubernetesObject[] {
+  const instances = dbInstances(replicas);
   const namespace = namespaceOf(user);
   const wal = `${Math.floor(sizeMib / 4)}MB`;
   return [
@@ -101,13 +105,13 @@ export async function getDatabase(userId: number, projectId: number): Promise<Da
   return d;
 }
 
-/** Legt den Cluster an; Betriebsart wie das Projekt (einzeln 1 Instanz, Cluster 2). */
+/** Legt den Cluster an; Betriebsart wie das Projekt (eine Kopie 1 Instanz, sonst 2). */
 export async function createDatabase(user: User, projectId: number, sizeMib: number, envName: string | null = null): Promise<void> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   if (!Number.isSafeInteger(sizeMib) || sizeMib < DB_MIN_MIB || sizeMib > DB_MAX_MIB) throw new Error(`Grösse: ${gb(DB_MIN_MIB)} bis ${gb(DB_MAX_MIB)}`);
   if (envName) validateEnvKey(envName);
-  const instances = project.replicas;
+  const instances = dbInstances(project.replicas);
   const kc = kube();
   const limits = await getLimits(user.id);
 
@@ -147,7 +151,7 @@ export async function createDatabase(user: User, projectId: number, sizeMib: num
 
 /** Zugeteilte MiB (Ordner plus Datenbanken mal Instanzen) eines Users; zählt gegen volume_limit. */
 export const allocatedMib = (userId: number) => sql`
-  SELECT (coalesce(sum(p.volume_mib), 0) + coalesce(sum(d.size_mib * p.replicas), 0))::int FROM projects p
+  SELECT (coalesce(sum(p.volume_mib), 0) + coalesce(sum(d.size_mib * least(p.replicas, 2)), 0))::int FROM projects p
   LEFT JOIN project_databases d ON d.project_id = p.id WHERE p.user_id = ${userId}`;
 
 /** Stand aus dem Cluster-Objekt; undefined, wenn es (noch) keines gibt. */
@@ -165,6 +169,39 @@ export async function databaseState(user: string, project: string): Promise<Data
 
 /** Bereit heisst: alle Instanzen laufen und CNPG meldet den Cluster gesund. */
 export const isReady = (s?: DatabaseState) => !!s && s.ready === s.instances && s.phase === 'Cluster in healthy state';
+
+/** Anzahl Kopien im Cluster ändern, ohne neuen Build: zuerst die Datenbank, dann die App. Prüft vorher, ob mehr Pods Platz haben. */
+export async function scaleCopies(user: User, project: { name: string; replicas: number; running: boolean; database: boolean }, replicas: number): Promise<void> {
+  const kc = kube();
+  const core = kc.makeApiClient(CoreV1Api);
+  const namespace = namespaceOf(user.name);
+  const missing = (err: unknown) => { if ((err as { code?: number }).code === 404) return undefined; throw err; };
+  const quota = await core.readNamespacedResourceQuota({ name: 'shipli-default', namespace }).catch(missing);
+  if (!quota) return; // noch nie etwas gestartet: der erste Deploy nimmt die neue Zahl
+  const objects = KubernetesObjectApi.makeApiClient(kc);
+  if (replicas > project.replicas) {
+    // removeVolume wirkt erst mit dem nächsten Deploy; bis dahin fände die zweite Kopie den Ordner belegt
+    if (await core.readNamespacedPersistentVolumeClaim({ name: volumeOf(project.name), namespace }).catch(missing)) throw new Error('Der entfernte Ordner hängt noch an der App. Zuerst deployen, dann die Kopien ändern.');
+    const limits = await getLimits(user.id);
+    const copies = project.running ? replicas - project.replicas : 0;
+    const db = dbPods(user.name, limits, project.database ? dbInstances(replicas) - dbInstances(project.replicas) : 0);
+    // beide rechnen in denselben Einheiten
+    const need = Object.fromEntries(Object.entries(defaultPod(user.name, limits)).map(([key, v]) => [key, v.replace(/^\d+/, (n) => String(Number(n) * copies + parseInt(db[key])))]));
+    const short = quotaShortfall(user.name, limits, quota.status, need);
+    if (short) throw new Error(`Für ${replicas} Kopien reicht dein ${QUOTA_NAMES[short.key] ?? short.key} nicht. Stoppe oder lösche etwas, oder frag den Admin nach mehr.`);
+    // die Quota im Cluster kann noch von einer älteren Version sein, mit weniger Pods
+    for (const obj of namespaceManifests(user.name, limits)) await apply(objects, obj);
+  }
+  if (project.database) {
+    const instances = dbInstances(replicas);
+    // in einem Patch: mit einer Instanz lehnt CNPG synchronous ab
+    const patch = { apiVersion: 'postgresql.cnpg.io/v1', kind: 'Cluster', metadata: { name: dbOf(project.name), namespace }, spec: { instances, postgresql: { synchronous: null, ...synchronous(instances) } } };
+    await objects.patch(patch as KubernetesObject, undefined, undefined, 'shipli', undefined, PatchStrategy.MergePatch).catch((err) => {
+      throw (err as { code?: number }).code === 404 ? new Error('Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen') : err;
+    });
+  }
+  if (project.running) await scaleApp(user.name, project.name, replicas);
+}
 
 /** Variable mit der Verbindungs-URL setzen oder entfernen (null); rollt die App ohne neuen Build neu aus. */
 export async function setDatabaseEnv(user: User, projectId: number, envName: string | null): Promise<void> {

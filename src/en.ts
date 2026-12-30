@@ -131,9 +131,10 @@ export const EN: Record<string, string> = {
   'Betriebsart': 'Mode',
   'Einzeln (1 Kopie)': 'Single (1 copy)',
   'Cluster (2 Kopien)': 'Cluster (2 copies)',
+  'Cluster (3 Kopien)': 'Cluster (3 copies)',
   'Anlegen': 'Create',
-  'Cluster: zwei Kopien auf verschiedenen Servern, die App übersteht den Ausfall eines Servers und deployt ohne Unterbruch. Braucht doppelt so viel CPU und RAM, hat keinen dauerhaften Ordner, und die App darf nichts nur im Speicher halten (z. B. Sessions). Lässt sich später nicht ändern.':
-    'Cluster: two copies on different servers. The app survives the loss of one server and deploys without downtime. It needs twice the CPU and RAM, has no persistent folder, and the app must not keep anything only in memory (e.g. sessions). This cannot be changed later.',
+  'Cluster: zwei Kopien auf verschiedenen Servern, die App übersteht den Ausfall eines Servers und deployt ohne Unterbruch. Braucht doppelt so viel CPU und RAM, hat keinen dauerhaften Ordner, und die App darf nichts nur im Speicher halten (z. B. Sessions). Lässt sich später im Projekt unter „Kopien“ ändern, auch auf drei.':
+    'Cluster: two copies on different servers. The app survives the loss of one server and deploys without downtime. It needs twice the CPU and RAM, has no persistent folder, and the app must not keep anything only in memory (e.g. sessions). You can change this later in the project under “Copies”, also to three.',
   'GitHub App erstellen': 'Create GitHub App',
   'für private Repos und Deploy bei jedem Push. Shipli legt sie bei GitHub für dich an, danach wählst du die Repos aus.':
     'for private repos and a deploy on every push. Shipli creates it on GitHub for you, then you choose the repos.',
@@ -352,7 +353,7 @@ export const EN: Record<string, string> = {
   'Übersicht': 'Overview',
   'Variablen': 'Variables',
   'Datenbank': 'Database',
-  'Cluster · 2 Kopien': 'Cluster · 2 copies',
+  'Cluster · {0} Kopien': 'Cluster · {0} copies',
   'Jetzt deployen': 'Deploy now',
   'Startet …': 'Starting …',
   'Starten': 'Start',
@@ -484,12 +485,25 @@ export const EN: Record<string, string> = {
   '{0} "{1}": Pfad im Repo, z. B. Dockerfile oder apps/web': '{0} "{1}": path in the repo, e.g. Dockerfile or apps/web',
   'Stage "{0}": nur Buchstaben, Ziffern, . _ -': 'Stage "{0}": only letters, digits, . _ -',
 
+  // Kopien
+  'Kopien': 'Copies',
+  'Anzahl Kopien': 'Number of copies',
+  'So viele Kopien der App laufen gleichzeitig, verteilt auf verschiedene Server. Ab zwei übersteht sie den Ausfall eines Servers und deployt ohne Unterbruch. Jede Kopie braucht eigene CPU und eigenen RAM aus deiner Grenze, und die App darf nichts nur im Speicher halten (z. B. Sessions). Wirkt sofort, ohne neuen Build.':
+    'This many copies of the app run at the same time, spread over different servers. From two on it survives the loss of one server and deploys without downtime. Each copy needs its own CPU and RAM from your limit, and the app must not keep anything only in memory (e.g. sessions). Takes effect right away, without a new build.',
+  'Die Datenbank läuft ab zwei Kopien mit zwei Instanzen, die zweite zählt mit RAM und Grösse zu deinen Grenzen. Zurück auf eine Kopie entfernt sie wieder, die Daten bleiben.':
+    'From two copies on the database runs with two instances, the second one counts towards your limits with its RAM and size. Going back to one copy removes it again, the data stays.',
+  'Dieses Projekt hat einen dauerhaften Ordner. Der hängt immer nur an einer Kopie, darum geht hier nur eine. Entferne ihn zuerst unter „Speicher“ und deploye, dann sind mehr möglich.':
+    'This project has a persistent folder. It can only be attached to one copy, so only one is possible here. Remove it under “Storage” and deploy first, then you can have more.',
+  'Der entfernte Ordner hängt noch an der App. Zuerst deployen, dann die Kopien ändern.': 'The removed folder is still attached to the app. Deploy first, then change the copies.',
+  'Für {0} Kopien reicht dein {1} nicht. Stoppe oder lösche etwas, oder frag den Admin nach mehr.': 'Your {1} is not enough for {0} copies. Stop or delete something, or ask the admin for more.',
+  'Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen': 'The database is being created or deleted, try again in a moment',
+
   // Dauerhafter Ordner
   'Dauerhafter Ordner': 'Persistent folder',
   'Was die App in diesen Ordner schreibt, bleibt bei Deploys und Neustarts erhalten und zieht beim Ausfall eines Servers mit um (drei Kopien auf drei Servern). Alles andere im Container ist nach jedem Deploy weg. Was im Image an diesem Pfad liegt, ist verdeckt. Wirkt ab dem nächsten Deploy, der dann kurz offline ist. Grösse lässt sich nur erhöhen.':
     'What the app writes to this folder survives deploys and restarts and moves along when a server fails (three copies on three servers). Everything else in the container is gone after each deploy. Whatever the image has at this path is hidden. Takes effect with the next deploy, which then causes a short downtime. The size can only be increased.',
-  'Dieses Projekt läuft im Cluster-Modus mit zwei Kopien. Ein dauerhafter Ordner hängt immer nur an einer, darum gibt es hier keinen. Speichere Daten in einer Datenbank ausserhalb.':
-    'This project runs in cluster mode with two copies. A persistent folder can only be attached to one of them, so there is none here. Store data in a database instead.',
+  'Dieses Projekt läuft mit mehreren Kopien. Ein dauerhafter Ordner hängt immer nur an einer, darum gibt es hier keinen. Speichere Daten in einer Datenbank, oder stell unter „Kopien“ auf eine um.':
+    'This project runs with several copies. A persistent folder can only be attached to one of them, so there is none here. Store data in a database, or switch to one copy under “Copies”.',
   'Pfad im Container': 'Path in the container',
   'Grösse (GB)': 'Size (GB)',
   'Ändern': 'Change',
@@ -706,7 +720,7 @@ export const EN: Record<string, string> = {
   'Das Projekt hat inzwischen einen anderen Branch': 'The project has a different branch by now',
   'Das Projekt wurde inzwischen auf einen anderen Branch umgestellt, darum geht dieser Stand nicht live. Einfach neu deployen.':
     'The project has been switched to another branch in the meantime, so this version does not go live. Just deploy again.',
-  'Betriebsart: einzeln oder Cluster': 'Mode: single or cluster',
+  'Kopien: 1, 2 oder 3': 'Copies: 1, 2 or 3',
   'Es läuft noch ein Build, bitte warten bis er fertig ist': 'A build is still running, please wait until it has finished',
   'Es läuft schon ein Build': 'A build is already running',
   'Das Projekt läuft noch nicht, zuerst deployen': 'The project is not running yet, deploy it first',

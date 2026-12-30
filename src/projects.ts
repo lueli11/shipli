@@ -1,13 +1,13 @@
 import { Writable } from 'node:stream';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
-import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { cloneToken, githubApp } from './github.ts';
 import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
-import { allocatedMib, getDatabase, refreshDbPolicy } from './databases.ts';
+import { allocatedMib, dbInstances, getDatabase, refreshDbPolicy, scaleCopies } from './databases.ts';
 import { mailFailedDeploy } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
 import { refuseRestoring } from './restore-lock.ts';
@@ -243,10 +243,11 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
   let id: number;
   let setting: string | null; // projects.branch, mit dem dieser Deploy baut
   let branch: string | null;
+  let replicas: number;
   try {
-    [id, setting, branch] = await sql.begin(async (tx) => {
-      // FOR UPDATE: ein Wechsel des Branches (setBranch) kommt ganz davor oder ganz danach
-      const [p] = await tx<{ branch: string | null }[]>`SELECT branch FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+    [id, setting, branch, replicas] = await sql.begin(async (tx) => {
+      // FOR UPDATE: ein Wechsel des Branches (setBranch) oder der Kopien (setReplicas) kommt ganz davor oder ganz danach
+      const [p] = await tx<{ branch: string | null; replicas: number }[]>`SELECT branch, replicas FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
       if (!p) throw new Error('Projekt nicht gefunden');
       // startRestore sperrt dieselbe Zeile; die Abfrage danach sieht dessen Eintrag
       await refuseRestoring(tx, user.id, projectId).catch((err) => { throw Object.assign(err as Error, { building: true }); });
@@ -256,7 +257,7 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
       // von Hand gestartet: nimmt den neuesten Commit, ein gemerkter Push ist darin schon enthalten. Zurückgerollt: der
       // gemerkte Push höbe das gleich wieder auf
       if (!sha || digest) await tx`UPDATE projects SET pending_sha = NULL, pending_branch = NULL WHERE id = ${projectId}`;
-      return [d.id, p.branch, name] as const;
+      return [d.id, p.branch, name, p.replicas] as const;
     });
   } catch (err) {
     if ((err as { code?: string }).code === '23505') throw Object.assign(new Error('Es läuft schon ein Build'), { building: true });
@@ -274,8 +275,8 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
     id,
     run: async () => {
       // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
-      if (db) await refreshDbPolicy(user.name, project.name, db, project.replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
-      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, volume, build, replicas: project.replicas, database }, setting);
+      if (db) await refreshDbPolicy(user.name, project.name, db, replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
+      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, volume, build, replicas, database }, setting);
       const next = await startPending(projectId, built).catch((err) => console.warn(`Gemerkter Push für Projekt ${projectId}: ${(err as Error).message}`));
       if (next) await next.run();
     },
@@ -318,6 +319,28 @@ export async function setStopped(user: User, projectId: number, stopped: boolean
   // zuerst im Cluster: schlägt das fehl, stimmt die Anzeige weiter
   if (!(await scaleApp(user.name, project.name, stopped ? 0 : project.replicas))) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
   await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+}
+
+/** Anzahl Kopien der App (1 bis 3), die Datenbank geht mit (dbInstances). Wirkt sofort, ohne neuen Build. */
+export async function setReplicas(user: User, projectId: number, replicas: number): Promise<void> {
+  validateReplicas(replicas);
+  const project = await getProject(user.id, projectId);
+  if (!project) throw new Error('Projekt nicht gefunden');
+  await sql.begin(async (tx) => {
+    // FOR UPDATE: users wie in setVolume (Grenze, Ordner), projects gegen einen Deploy, der gerade beginnt
+    const [u] = await tx<{ limit: number; used: number }[]>`SELECT u.volume_limit AS limit, (${allocatedMib(user.id)}) AS used FROM users u WHERE u.id = ${user.id} FOR UPDATE`;
+    const [p] = await tx<{ replicas: number; stopped: boolean; volume_mib: number | null; size_mib: number | null }[]>`
+      SELECT p.replicas, p.stopped, p.volume_mib, d.size_mib FROM projects p LEFT JOIN project_databases d ON d.project_id = p.id
+      WHERE p.id = ${projectId} AND p.user_id = ${user.id} FOR UPDATE OF p`;
+    if (!u || !p) throw new Error('Projekt nicht gefunden');
+    await refuseBuilding(tx, user.id, projectId);
+    if (replicas > 1 && p.volume_mib) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht');
+    const more = (p.size_mib ?? 0) * (dbInstances(replicas) - dbInstances(p.replicas));
+    if (more > 0 && u.used + more > u.limit) throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.used)}; im Cluster-Modus zählt die Datenbank doppelt (${gb(p.size_mib! * 2)}). Frag den Admin nach mehr.`);
+    // zuerst im Cluster: schlägt das fehl, bleibt die alte Zahl stehen und Speichern lässt sich wiederholen
+    await scaleCopies(user, { name: project.name, replicas: p.replicas, running: !!project.url && !p.stopped, database: !!p.size_mib }, replicas);
+    await tx`UPDATE projects SET replicas = ${replicas} WHERE id = ${projectId} AND user_id = ${user.id}`;
+  });
 }
 
 type Started = Awaited<ReturnType<typeof startDeploy>>;

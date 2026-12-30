@@ -93,7 +93,7 @@ test('belegter Ordner: letzte Messung, nur eigene Projekte, nur mit Ordner', db,
 test('Quota aus den Grenzen; Standard pro Container nie über dem Maximum', () => {
   const l: Limits = { cpu_limit: 1000, memory_limit: 2048, storage_limit: 5120, max_projects: 3, volume_limit: 1024 };
   const [quota, range] = quotaManifests('anna', l) as unknown as [{ spec: { hard: Record<string, string> } }, { spec: { limits: Record<string, Record<string, string>>[] } }];
-  assert.deepEqual(quota.spec.hard, { 'requests.cpu': '1000m', 'limits.cpu': '4000m', 'limits.memory': '2048Mi', 'limits.ephemeral-storage': '5120Mi', pods: '14', 'requests.storage': '1024Mi', persistentvolumeclaims: '9' });
+  assert.deepEqual(quota.spec.hard, { 'requests.cpu': '1000m', 'limits.cpu': '4000m', 'limits.memory': '2048Mi', 'limits.ephemeral-storage': '5120Mi', pods: '17', 'requests.storage': '1024Mi', persistentvolumeclaims: '9' });
   const small = (quotaManifests('anna', { ...l, memory_limit: 256, storage_limit: 256 })[1] as unknown as typeof range).spec.limits[0];
   assert.equal(small._default.memory, '256Mi');
   assert.equal(small.max.memory, '256Mi');

@@ -194,6 +194,13 @@ test('Startseite: die Projekte warten nicht auf GitHub, die Repos kommen nach', 
   github.status = 200;
 });
 
+test('die Karten gleiten nur beim ersten Besuch herein, nicht nach einem Klick in Shipli', async () => {
+  for (const [site, entrance] of [['none', true], ['cross-site', true], ['same-origin', false]] as const) {
+    const res = await fetch(`${base}/`, { headers: { cookie: anna.cookie, 'sec-fetch-site': site } });
+    assert.equal(/<body class="[^"]*\bentrance\b/.test(await res.text()), entrance, site);
+  }
+});
+
 test('Admin-Seiten gibt es für andere User nicht', async () => {
   for (const page of pages.filter((p) => p.startsWith('/admin'))) assert.equal((await get(page, anna)).status, 404, page);
   assert.equal((await get('/api/metrics/nodes', anna)).status, 404);

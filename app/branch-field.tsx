@@ -6,7 +6,8 @@ import { useT } from './lang.tsx';
 
 /**
  * Branch eines Repos, leer = Standard-Branch. Mit GitHub (connected) eine Auswahl, sonst oder wenn die Liste nicht kommt ein
- * Textfeld. Wer value oder repo ändert, gibt einen neuen key mit: React setzt Formulare nach dem Absenden auf den Anfang zurück.
+ * Textfeld; ohne repo bleibt es beim Laden (app/page.tsx). Wer value oder repo ändert, gibt einen neuen key mit: React setzt
+ * Formulare nach dem Absenden auf den Anfang zurück.
  */
 export function BranchField({ repo, value = '', connected }: { repo: string; value?: string; connected: boolean }) {
   const t = useT();
@@ -15,7 +16,7 @@ export function BranchField({ repo, value = '', connected }: { repo: string; val
   const [chosen, setChosen] = useState(value);
 
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || !repo) return;
     const stop = new AbortController();
     fetch(`/api/github/branches?repo=${encodeURIComponent(repo)}`, { signal: stop.signal })
       .then((res) => (res.ok ? res.json() : null))

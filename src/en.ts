@@ -128,6 +128,7 @@ export const EN: Record<string, string> = {
   'Meine Seite': 'My site',
   '(privat)': '(private)',
   'Öffentliches GitHub-Repo': 'Public GitHub repo',
+  'Ohne JavaScript weiter': 'Continue without JavaScript',
   'Betriebsart': 'Mode',
   'Einzeln (1 Kopie)': 'Single (1 copy)',
   'Cluster (2 Kopien)': 'Cluster (2 copies)',

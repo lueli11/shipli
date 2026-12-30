@@ -135,6 +135,14 @@ psql_in shipli-system shipli-db shipli "INSERT INTO api_tokens (user_id, name, t
   SELECT id, 'test', '$(printf %s "$token" | sha256sum | cut -d' ' -f1)', 'shipli_test', now() + interval '1 day' FROM users WHERE is_admin LIMIT 1"
 user=$(psql_in shipli-system shipli-db shipli "SELECT name FROM users WHERE is_admin LIMIT 1")
 project=$(mcp create_project '{"name":"web","repo":"https://github.com/heroku/node-js-getting-started"}' | jq .project_id)
+# gleich nach der Installation kennt die Registry das Konto des Admins noch nicht (scripts/zot-sync.ts, bis etwa 1 min)
+login() {
+  local a
+  a=$(k -n shipli-builds get secret "zot-push-$user" -o 'jsonpath={.data.\.dockerconfigjson}' </dev/null 2>/dev/null | base64 -d | jq -r '[.auths[].auth][0]') || return
+  curl -s -o /dev/null -m 10 -w '%{http_code}' -H @- "http://$vm:30500/v2/" <<<"Authorization: Basic $a"
+}
+for _ in {1..36}; do c=$(login) || true; [ "$c" = 200 ] && break; sleep 5; done
+[ "$c" = 200 ] || fail "die Registry nimmt das Konto von $user nach 3 min nicht an (${c:-kein Secret})"
 deploy "$project"
 app=$url
 answers "$app"

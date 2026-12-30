@@ -186,6 +186,9 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS docker_target text;
 
 -- Betriebsart: 1 = einzeln, 2 = Cluster (zwei Pods auf verschiedenen Nodes, übersteht den Ausfall eines Nodes)
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS replicas int NOT NULL DEFAULT 1 CHECK (replicas IN (1, 2));
+-- seit setReplicas auch 3; die Datenbank bleibt bei höchstens 2 Instanzen (dbInstances in src/databases.ts)
+ALTER TABLE projects DROP CONSTRAINT IF EXISTS projects_replicas_check;
+ALTER TABLE projects ADD CONSTRAINT projects_replicas_check CHECK (replicas BETWEEN 1 AND 3);
 
 -- HA (zwei Replikas): Fehlversuche beim Login gemeinsam zählen, sonst hätte ein Angreifer pro Replika eigene Versuche
 CREATE TABLE IF NOT EXISTS login_failures (

@@ -17,7 +17,7 @@ import {
   type KubeConfig, type V1PersistentVolume, type V1PersistentVolumeClaim,
 } from '@kubernetes/client-node';
 import { sql } from './db.ts';
-import { dbManifests } from './databases.ts';
+import { dbInstances, dbManifests } from './databases.ts';
 import { dbOf, labels, namespaceOf, volumeOf } from './deploy.ts';
 import { parseQuantity } from './metrics.ts';
 import { SYNCED, type Kind } from './restore.ts';
@@ -255,7 +255,7 @@ const STEPS: Record<Step, (k: Clients, job: Job, now: number) => Promise<Step | 
     }
     await start(k, job);
     // die zweite Instanz wird vom Primary geklont; gelingt das nicht, läuft die Datenbank trotzdem
-    return (c?.status?.readyInstances ?? 0) >= job.replicas || (s.spent ?? 0) > GIVE_UP_WAITING ? 'done' : undefined;
+    return (c?.status?.readyInstances ?? 0) >= dbInstances(job.replicas) || (s.spent ?? 0) > GIVE_UP_WAITING ? 'done' : undefined;
   },
 
   zurueck: async (k, job, now) => {
@@ -315,7 +315,7 @@ async function checkQuota(k: Clients, job: Job): Promise<void> {
   const quota = await find(k.core.readNamespacedResourceQuota({ name: 'shipli-default', namespace: namespaceOf(job.user) }));
   if (!quota) return;
   const now = job.kind === 'folder' ? [await folderPvc(k, job)].filter((p) => !!p) : await dbPvcs(k, job);
-  const count = job.kind === 'folder' ? 1 : job.replicas;
+  const count = job.kind === 'folder' ? 1 : dbInstances(job.replicas);
   const left = (key: string) => parseQuantity(quota.spec?.hard?.[key]) - parseQuantity(quota.status?.used?.[key]);
   const freed = now.reduce((n, p) => n + parseQuantity(p.spec?.resources?.requests?.storage), 0);
   if (left('requests.storage') < 0 || left('requests.storage') + freed < job.state.mib! * MIB * count || left('persistentvolumeclaims') + now.length < count) {

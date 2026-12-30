@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation';
 import { hideAppUrl, runtimeLog } from '../../../src/deploy.ts';
 import { getDeployment, getProject, listDeployments, listEnvKeys, rollbackTargets } from '../../../src/projects.ts';
-import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, rollbackAction, setBranchAction, setBuildAction, setDatabaseEnvAction, setEnvAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
+import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, rollbackAction, setBranchAction, setBuildAction, setDatabaseEnvAction, setEnvAction, setReplicasAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
 import { databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady } from '../../../src/databases.ts';
 import { requireUser } from '../../session.ts';
 import { ErrorBox } from '../../error-box.tsx';
@@ -25,7 +25,7 @@ import { backupsEnabled, lastRestore, listBackups } from '../../../src/restore.t
 
 type Search = { error?: string; in?: string; value?: string; deployment?: string; saved?: string; tab?: string; pod?: string };
 
-const TABS = ['uebersicht', 'deployments', 'logs', 'domains', 'env', 'build', 'ordner', 'datenbank', 'loeschen'] as const;
+const TABS = ['uebersicht', 'deployments', 'logs', 'domains', 'env', 'build', 'kopien', 'ordner', 'datenbank', 'loeschen'] as const;
 type Tab = (typeof TABS)[number];
 // Fehler (in=…) und Rückmeldungen (saved=…) der Formulare öffnen den Reiter, in dem das Formular steht
 const TAB_OF: Record<string, Tab> = { google: 'domains', 'google-weg': 'domains', branch: 'build', 'ordner-backup': 'ordner', 'datenbank-backup': 'datenbank' };
@@ -81,7 +81,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
       >
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5"><Status status={deployments[0]?.status ?? null} /></span>
-          {project.replicas > 1 && <span className="rounded-full border-2 border-line bg-surface text-ink px-3 py-0.5 text-sm">{t('Cluster · 2 Kopien')}</span>}
+          {project.replicas > 1 && <span className="rounded-full border-2 border-line bg-surface text-ink px-3 py-0.5 text-sm">{t('Cluster · {0} Kopien', project.replicas)}</span>}
           {project.stopped && <span className="rounded-full border-2 border-line bg-surface text-ink px-3 py-0.5 text-sm">{t('Gestoppt')}</span>}
           <form action={deployAction}>
             <input type="hidden" name="projectId" value={project.id} />
@@ -109,6 +109,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
           {tabLink('domains', 'Domains', domains.length)}
           {tabLink('env', 'Variablen', envKeys.length)}
           {tabLink('build', 'Build')}
+          {tabLink('kopien', 'Kopien', project.replicas)}
           {tabLink('ordner', 'Speicher')}
           {tabLink('datenbank', 'Datenbank', db ? 1 : 0)}
           <hr />
@@ -317,12 +318,33 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
             </section>
           )}
 
+          {tab === 'kopien' && (
+            <section id="kopien" {...card(1)}>
+              <h2 className="label mb-1">{t('Kopien')}</h2>
+              <p className="mb-4 text-sm text-muted">{t('So viele Kopien der App laufen gleichzeitig, verteilt auf verschiedene Server. Ab zwei übersteht sie den Ausfall eines Servers und deployt ohne Unterbruch. Jede Kopie braucht eigene CPU und eigenen RAM aus deiner Grenze, und die App darf nichts nur im Speicher halten (z. B. Sessions). Wirkt sofort, ohne neuen Build.')}{db && <> {t('Die Datenbank läuft ab zwei Kopien mit zwei Instanzen, die zweite zählt mit RAM und Grösse zu deinen Grenzen. Zurück auf eine Kopie entfernt sie wieder, die Daten bleiben.')}</>}{saved === 'kopien' && t(' Gespeichert.')}</p>
+              {errorIn('kopien')}
+              {project.volume_mib ? <p className="text-sm text-muted">{t('Dieses Projekt hat einen dauerhaften Ordner. Der hängt immer nur an einer Kopie, darum geht hier nur eine. Entferne ihn zuerst unter „Speicher“ und deploye, dann sind mehr möglich.')}</p> : (
+                <form action={setReplicasAction} className="flex flex-wrap items-end gap-3">
+                  <input type="hidden" name="projectId" value={project.id} />
+                  <label className="field w-48"><span>{t('Anzahl Kopien')}</span>
+                    <select key={project.replicas} name="replicas" defaultValue={project.replicas}>
+                      <option value="1">{t('Einzeln (1 Kopie)')}</option>
+                      <option value="2">{t('Cluster (2 Kopien)')}</option>
+                      <option value="3">{t('Cluster (3 Kopien)')}</option>
+                    </select>
+                  </label>
+                  <Submit className="btn-primary" busy={t('Speichert …')}>{t('Speichern')}</Submit>
+                </form>
+              )}
+            </section>
+          )}
+
           {tab === 'ordner' && (
             <section id="ordner" {...card(1)}>
               <h2 className="label mb-1">{t('Dauerhafter Ordner')}</h2>
               <p className="mb-4 text-sm text-muted">{t('Was die App in diesen Ordner schreibt, bleibt bei Deploys und Neustarts erhalten und zieht beim Ausfall eines Servers mit um (drei Kopien auf drei Servern). Alles andere im Container ist nach jedem Deploy weg. Was im Image an diesem Pfad liegt, ist verdeckt. Wirkt ab dem nächsten Deploy, der dann kurz offline ist. Grösse lässt sich nur erhöhen.')}{saved === 'ordner' && t(' Gespeichert.')}</p>
               {errorIn('ordner')}
-              {project.replicas > 1 ? <p className="text-sm text-muted">{t('Dieses Projekt läuft im Cluster-Modus mit zwei Kopien. Ein dauerhafter Ordner hängt immer nur an einer, darum gibt es hier keinen. Speichere Daten in einer Datenbank ausserhalb.')}</p> : <>
+              {project.replicas > 1 ? <p className="text-sm text-muted">{t('Dieses Projekt läuft mit mehreren Kopien. Ein dauerhafter Ordner hängt immer nur an einer, darum gibt es hier keinen. Speichere Daten in einer Datenbank, oder stell unter „Kopien“ auf eine um.')}</p> : <>
               <form action={setVolumeAction} className="flex flex-wrap items-end gap-3">
                 <input type="hidden" name="projectId" value={project.id} />
                 <label className="field min-w-48 flex-1"><span>{t('Pfad im Container')}</span><input name="path" defaultValue={project.volume_path ?? '/app/data'} required autoComplete="off" spellCheck={false} /></label>

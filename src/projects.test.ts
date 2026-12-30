@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
@@ -767,6 +767,68 @@ test('Beim Start: Datenbanken im Cluster-Modus stellen auf die synchrone Kopie u
   assert.deepEqual(clusterPatches.filter((p) => JSON.stringify(p).includes(`shipli-u-${u.name}/`)), [
     [`shipli-u-${u.name}/clusters/zwei-db`, 'application/merge-patch+json', { postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'preferred' } } }],
   ]);
+});
+
+test('Kopien ändern: App und Datenbank ohne neuen Build, höchstens zwei Instanzen, nichts über die Grenzen', db, async () => {
+  const u = await newUser('kopien');
+  const id = await createProject(u, 'kopien', 'https://github.com/lueli11/webseite');
+  const saved = async () => (await getProject(u.id, id))!.replicas;
+  const patches = () => clusterPatches.splice(0);
+  const two = { instances: 2, postgresql: { synchronous: { method: 'any', number: 1, dataDurability: 'preferred' } } };
+  const one = { instances: 1, postgresql: { synchronous: null } };
+  const change = (spec: object) => [[`shipli-u-${u.name}/clusters/kopien-db`, 'application/merge-patch+json', spec]];
+  patches();
+
+  // noch nie deployt: nur merken
+  await setReplicas(u, id, 2);
+  assert.deepEqual([await saved(), pods.has('kopien')], [2, false]);
+  await setReplicas(u, id, 1);
+
+  await deployed(u, id, 'c');
+  await sql`UPDATE users SET volume_limit = 1024 WHERE id = ${u.id}`;
+  await sql`INSERT INTO project_databases (project_id, size_mib) VALUES (${id}, 512)`;
+  namespaces.add('shipli-default'); // die Quota gibt es seit dem ersten Deploy
+  const before = jobs;
+  try {
+    for (const [n, spec] of [[3, two], [2, two], [1, one]] as const) {
+      await setReplicas(u, id, n);
+      assert.deepEqual([await saved(), pods.get('kopien'), patches()], [n, n, change(spec)]);
+    }
+    assert.equal(jobs, before, 'kein Build');
+    for (const bad of [0, 4, 1.5, NaN]) await assert.rejects(setReplicas(u, id, bad), /Kopien/);
+
+    const refused = async (why: RegExp) => {
+      await assert.rejects(setReplicas(u, id, 3), why);
+      assert.deepEqual([await saved(), pods.get('kopien'), patches()], [1, 1, []]);
+    };
+    await sql`UPDATE project_databases SET size_mib = 1024 WHERE project_id = ${id}`;
+    await refused(/zählt die Datenbank doppelt/);
+    await sql`UPDATE project_databases SET size_mib = 512 WHERE project_id = ${id}`;
+    // zwei Kopien mehr und eine Instanz mehr brauchen 3 × 512 MiB
+    await sql`UPDATE users SET memory_limit = 1500 WHERE id = ${u.id}`;
+    await refused(/Für 3 Kopien reicht dein RAM nicht/);
+    await sql`UPDATE users SET memory_limit = 2048 WHERE id = ${u.id}`;
+    await sql`UPDATE projects SET volume_path = '/app/data', volume_mib = 100 WHERE id = ${id}`;
+    await refused(/Ein dauerhafter Ordner/);
+    // entfernt, aber noch nicht deployt: der Pod hält ihn noch
+    await sql`UPDATE projects SET volume_path = NULL, volume_mib = NULL WHERE id = ${id}`;
+    namespaces.add('kopien-data');
+    await refused(/hängt noch an der App/);
+    namespaces.delete('kopien-data');
+    const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${id}) RETURNING id`;
+    await refused(/läuft noch ein Build/);
+    await sql`UPDATE deployments SET status = 'failed' WHERE id = ${d.id}`;
+
+    // gestoppt bleibt gestoppt, erst das Starten nimmt die neue Zahl
+    await setStopped(u, id, true);
+    await setReplicas(u, id, 3);
+    assert.equal(pods.get('kopien'), 0);
+    await setStopped(u, id, false);
+    assert.equal(pods.get('kopien'), 3);
+  } finally {
+    namespaces.delete('shipli-default');
+    namespaces.delete('kopien-data');
+  }
 });
 
 test('Datenbank-Download: nur für den Besitzer, einer aufs Mal, die Datei kommt aus dem Job', { skip: db.skip || (process.platform !== 'linux' && 'nur Linux') }, async () => {

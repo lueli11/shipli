@@ -4,7 +4,7 @@ import { createMcpHandler, isLegacyRequest, McpServer, WebStandardStreamableHTTP
 import { z } from 'zod';
 import { sql } from './db.ts';
 import { clientIp, userByApiToken, type TokenUser } from './auth.ts';
-import { createProject, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setStopped, startDeploy, startRollback, unsetEnv } from './projects.ts';
+import { createProject, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, startDeploy, startRollback, unsetEnv } from './projects.ts';
 import { runtimeLog, STEP } from './deploy.ts';
 import { createDatabase, databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady, setDatabaseEnv } from './databases.ts';
 import { addDomains, checkDomains, googleFileFromContent, listDomains, normalizeDomain, setGoogleVerification, setPrimaryDomain, withWww, type DomainState } from './domains.ts';
@@ -126,7 +126,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     return {
       id: p.id, name: p.name, repo: p.repo, branch: p.branch, url: live, stopped: p.stopped,
       last_deploy: deployment_id && { id: deployment_id, status },
-      mode: p.replicas > 1 ? 'cluster (two copies)' : 'single copy',
+      mode: p.replicas > 1 ? `cluster (${p.replicas} copies)` : 'single copy',
       build: buildView(p),
       folder: p.volume_path && { path: p.volume_path, size_mib: p.volume_mib },
       variables,
@@ -145,7 +145,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     name: z.string().describe('Project name, turned into a-z0-9 and hyphens'),
     repo: z.string().describe('https://github.com/<owner>/<repo>'),
     branch: z.string().optional().describe("Branch to deploy, e.g. release/1.0. Default: the repo's default branch"),
-    cluster: z.boolean().optional().describe('true: two copies on different servers, survives the loss of a server and deploys without downtime, needs twice the CPU/RAM, no persistent folder. Default: one copy'),
+    cluster: z.boolean().optional().describe('true: two copies on different servers, survives the loss of a server and deploys without downtime, needs twice the CPU/RAM, no persistent folder. Default: one copy. Change it later with set_copies'),
   }, async ({ name, repo, branch, cluster }) => ({ project_id: await createProject(user, name, repo, cluster ? 2 : 1, branch) }), ADD);
 
   tool('set_branch', "Sets the branch a project deploys from. Only pushes to it start a deploy. Takes effect with the next deploy; a build still running from the previous branch does not go live. Whether the branch exists shows with the next deploy.", {
@@ -267,6 +267,14 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     const path = (v: string) => v.trim().replace(/^\.\//, '');
     await setBuild(user.id, project_id, dockerfile ? { type: 'dockerfile', file: path(dockerfile), context: path(context ?? '.') || '.', target: target?.trim() } : { type: 'railpack' });
     return { project_id, build: buildView(await requireProject(user, project_id)) };
+  }, CHANGE);
+
+  tool('set_copies', 'Sets how many copies of the app run, on different servers. From two on it survives the loss of a server and deploys without downtime, but cannot have a persistent folder and must not keep state only in memory. Each copy uses CPU and RAM from the limit. A database runs with one instance for one copy, otherwise with two. Takes effect right away, without a new build.', {
+    project_id: projectId,
+    copies: z.number().int().min(1).max(3),
+  }, async ({ project_id, copies }) => {
+    await setReplicas(user, project_id, copies);
+    return { project_id, copies };
   }, CHANGE);
 
   tool('set_envs', 'Sets several environment variables at once, all or none; others stay as they are. Returns only the names of all variables, never values. Takes effect with the next deploy.', {

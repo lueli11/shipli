@@ -63,7 +63,7 @@ export async function watchCrashes(kc: KubeConfig): Promise<void> {
       UPDATE projects p SET crash_mailed_at = now() FROM users u
       WHERE u.id = p.user_id AND u.name = ${user} AND p.name = ${project} AND u.mails AND u.suspended_at IS NULL AND NOT p.stopped
         AND (p.crash_mailed_at IS NULL OR p.crash_mailed_at < now() - interval '1 day')
-        AND (SELECT status FROM deployments WHERE project_id = p.id ORDER BY id DESC LIMIT 1) = 'done'
+        AND (SELECT status FROM deployments WHERE project_id = p.id ORDER BY -id LIMIT 1) = 'done'
       RETURNING p.id, u.email, u.lang, u.mail_token, u.cpu_limit, u.memory_limit, u.storage_limit, u.max_projects, u.volume_limit`;
     if (!p) continue;
     const sent = await mail(p, (t) => [t('Shipli: {0} stürzt immer wieder ab', project),

@@ -309,7 +309,7 @@ export async function usage(userId?: number): Promise<Usage[]> {
     img AS (
       SELECT p.user_id, sum(d.image_bytes) AS bytes, count(*) AS projects,
         (coalesce(sum(p.volume_mib), 0) + coalesce(sum(db.size_mib * least(p.replicas, 2)), 0))::bigint * 1048576 AS volume FROM projects p
-      LEFT JOIN LATERAL (SELECT image_bytes FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) d ON true
+      LEFT JOIN LATERAL (SELECT image_bytes FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
       LEFT JOIN project_databases db ON db.project_id = p.id
       GROUP BY p.user_id
     ),

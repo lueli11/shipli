@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS deployments (
 -- höchstens ein laufender Build pro Projekt, auch bei zwei gleichzeitigen Klicks
 CREATE UNIQUE INDEX IF NOT EXISTS one_build_per_project ON deployments (project_id) WHERE status = 'building';
 
+-- der letzte Deploy eines Projekts: WHERE project_id = … ORDER BY -id LIMIT 1. Mit ORDER BY id DESC nimmt Postgres bei
+-- wenigen Projekten lieber den Primärschlüssel und liest für ein lange nicht deploytes Projekt fast die ganze Tabelle
+CREATE INDEX IF NOT EXISTS deployments_latest ON deployments (project_id, (-id));
+
 -- Log eines laufenden Deploys, ein Stück pro Sekunde; am Ende kommt es am Stück nach deployments.log (src/projects.ts).
 -- pos: Byte (UTF-8) im ganzen Log, bei dem das Stück beginnt
 CREATE TABLE IF NOT EXISTS deployment_log_chunks (

@@ -26,8 +26,8 @@ export async function listProjects(userId: number): Promise<(Project & { live: s
     SELECT p.id, p.name, p.repo, p.branch, p.stopped, d.status, d.url, d.id AS deployment_id,
       CASE WHEN ok.url IS NOT NULL THEN coalesce('https://' || dom.name, CASE WHEN ${!hideAppUrl()} THEN ok.url END) END AS live
     FROM projects p
-    LEFT JOIN LATERAL (SELECT id, status, url FROM deployments WHERE project_id = p.id ORDER BY id DESC LIMIT 1) d ON true
-    LEFT JOIN LATERAL (SELECT url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) ok ON true
+    LEFT JOIN LATERAL (SELECT id, status, url FROM deployments WHERE project_id = p.id ORDER BY -id LIMIT 1) d ON true
+    LEFT JOIN LATERAL (SELECT url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) ok ON true
     LEFT JOIN domains dom ON dom.project_id = p.id AND dom.is_primary AND dom.status = 'cert'
     WHERE p.user_id = ${userId} ORDER BY p.name`;
 }
@@ -42,7 +42,7 @@ export async function getProject(userId: number, projectId: number): Promise<Pro
   if (!isId(projectId)) return undefined;
   const [p] = await sql<ProjectDetails[]>`
     SELECT p.id, p.name, p.repo, p.branch, p.google_verification, p.volume_path, p.volume_mib, p.dockerfile, p.docker_context, p.docker_target, p.replicas, p.stopped, d.status, d.url FROM projects p
-    LEFT JOIN LATERAL (SELECT status, url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) d ON true
+    LEFT JOIN LATERAL (SELECT status, url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
     WHERE p.id = ${projectId} AND p.user_id = ${userId}`;
   return p;
 }
@@ -180,7 +180,7 @@ async function removeAccount(user: User, check?: (tx: TransactionSql) => Promise
 export async function listDeployments(userId: number, projectId: number): Promise<Omit<Deployment, 'log'>[]> {
   return sql<Omit<Deployment, 'log'>[]>`
     SELECT d.id, d.status, d.sha, d.branch, d.url, d.created_at FROM deployments d JOIN projects p ON p.id = d.project_id
-    WHERE d.project_id = ${projectId} AND p.user_id = ${userId} ORDER BY d.id DESC LIMIT 20`;
+    WHERE d.project_id = ${projectId} AND p.user_id = ${userId} ORDER BY -d.id LIMIT 20`;
 }
 
 export async function getDeployment(userId: number, deploymentId: number): Promise<Deployment | undefined> {
@@ -369,7 +369,7 @@ export async function rollbackTargets(user: User, projectId: number): Promise<nu
   const rows = await sql<{ id: number; name: string; sha: string; digest: string }[]>`
     SELECT max(d.id) AS id, p.name, d.sha, d.digest FROM deployments d JOIN projects p ON p.id = d.project_id
     WHERE p.id = ${projectId} AND p.user_id = ${user.id} AND d.status = 'done' AND d.digest IS NOT NULL
-    GROUP BY p.name, d.sha, d.digest HAVING max(d.id) < (SELECT max(id) FROM deployments WHERE project_id = ${projectId})
+    GROUP BY p.name, d.sha, d.digest HAVING max(d.id) < (SELECT id FROM deployments WHERE project_id = ${projectId} ORDER BY -id LIMIT 1)
     ORDER BY 1 DESC LIMIT 10`;
   const there = await Promise.all(rows.map((r) => hasImage(user.name, r.name, r.sha, r.digest)
     .catch((err) => (console.warn(`Zurückrollen, Projekt ${projectId}: ${(err as Error).message}`), false))));
@@ -687,7 +687,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   void reportDeploy(id);
   // ältere als die Liste zeigt (listDeployments): sonst wächst die Datenbank mit jedem Deploy weiter
   const old = () => sql`project_id = (SELECT project_id FROM deployments WHERE id = ${id})
-    AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY id DESC LIMIT 20) neu)`;
+    AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY -id LIMIT 20) neu)`;
   await sql`UPDATE deployments SET log = '' WHERE log <> '' AND ${old()}`;
   // Stücke bleiben nur liegen, wenn eine Replika mit altem Stand den Deploy abgebrochen hat
   await sql`DELETE FROM deployment_log_chunks WHERE deployment_id IN (SELECT id FROM deployments WHERE ${old()})`;

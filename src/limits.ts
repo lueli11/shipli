@@ -97,7 +97,7 @@ export async function setLimits(userId: number, l: Limits): Promise<void> {
 export async function imageBytesOf(userId: number, project?: string): Promise<number> {
   const [r] = await sql<{ bytes: string | null }[]>`
     SELECT sum(d.image_bytes) AS bytes FROM projects p
-    JOIN LATERAL (SELECT image_bytes FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) d ON true
+    JOIN LATERAL (SELECT image_bytes FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
     WHERE p.user_id = ${userId} ${project ? sql`AND p.name = ${project}` : sql``}`;
   return Number(r?.bytes ?? 0);
 }

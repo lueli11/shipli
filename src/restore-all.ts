@@ -38,7 +38,7 @@ export async function restoreAll(say: (line: string) => void, ms = 2000, only?: 
 
   const projects = await sql<Project[]>`
     SELECT p.id, p.name, p.volume_mib, p.replicas, p.stopped, u.id AS user_id, u.name AS "user", u.email,
-      (SELECT sha FROM deployments WHERE project_id = p.id AND status = 'done' AND sha IS NOT NULL ORDER BY id DESC LIMIT 1) AS sha
+      (SELECT sha FROM deployments WHERE project_id = p.id AND status = 'done' AND sha IS NOT NULL ORDER BY -id LIMIT 1) AS sha
     FROM projects p JOIN users u ON u.id = p.user_id ${only ? sql`WHERE u.id IN ${sql(only)}` : sql``} ORDER BY u.name, p.name`;
   let bad = 0;
   let synced: Promise<void> | undefined;

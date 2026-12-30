@@ -265,6 +265,27 @@ async function deployed(u: User, id: number, c: string, digest = c) {
   return d.id;
 }
 
+test('Der letzte Deploy ist der mit der höchsten Nummer, und der Index dafür passt zu ORDER BY -id', db, async () => {
+  const u = await newUser('neuester');
+  const [id, never] = [await createProject(u, 'alt', 'https://github.com/lueli11/webseite'), await createProject(u, 'nie', 'https://github.com/lueli11/webseite')];
+  // nach einem Failover kann die Uhr der Datenbank zurückspringen: created_at zählt nicht
+  const add = async (status: string, url: string | null, hour: number) => (await sql<{ id: number }[]>`
+    INSERT INTO deployments (project_id, status, url, created_at) VALUES (${id}, ${status}, ${url}, now() - ${hour} * interval '1 hour') RETURNING id`)[0].id;
+  const ids = [await add('done', 'https://eins.example.com', 1), await add('done', 'https://zwei.example.com', 3), await add('failed', null, 2)];
+  const seen = Object.fromEntries((await listProjects(u.id)).map((p) => [p.name, [p.deployment_id, p.status, p.live]]));
+  assert.deepEqual(seen, { alt: [ids[2], 'failed', 'https://zwei.example.com'], nie: [null, null, null] });
+  assert.equal((await getProject(u.id, id))!.url, 'https://zwei.example.com');
+  assert.equal((await getProject(u.id, never))!.url, null);
+  assert.deepEqual((await listDeployments(u.id, id)).map((d) => d.id), ids.toReversed());
+
+  // die Testtabelle ist klein, da läse Postgres sie auch mit passendem Index ganz
+  const plan = await sql.begin(async (tx) => {
+    await tx`SET LOCAL enable_seqscan = off`;
+    return tx<{ 'QUERY PLAN': string }[]>`EXPLAIN SELECT id FROM deployments WHERE project_id = ${id} ORDER BY -id LIMIT 1`;
+  });
+  assert.match(plan.map((r) => r['QUERY PLAN']).join('\n'), /^Limit.*\n +->  Index Scan using deployments_latest/);
+});
+
 test('Zurückrollen startet das Image von damals ohne Build, als eigener Eintrag', db, async () => {
   const u = await newUser('zurueck');
   const id = await createProject(u, 'zurueck', `https://github.com/lueli11/${u.name}`);

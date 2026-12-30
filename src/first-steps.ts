@@ -21,7 +21,7 @@ export async function firstSteps(user: User, dns: (host: string) => Promise<Ligh
   const [row] = await sql<{ steps_hidden: boolean; password_hash: string; installed: boolean | null; live: boolean; project: number | null; domain: boolean; outside: string | null; others: boolean }[]>`
     SELECT u.steps_hidden, u.password_hash,
       (SELECT installation_id IS NOT NULL FROM github_apps WHERE user_id = u.id) AS installed,
-      EXISTS (SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id WHERE p.user_id = u.id AND d.status = 'done') AS live,
+      EXISTS (SELECT 1 FROM projects p WHERE p.user_id = u.id AND (SELECT true FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1)) AS live,
       (SELECT min(id) FROM projects WHERE user_id = u.id) AS project,
       EXISTS (SELECT 1 FROM domains d JOIN projects p ON p.id = d.project_id WHERE p.user_id = u.id AND d.reached_at IS NOT NULL) AS domain,
       (SELECT value->>'host' FROM settings WHERE key = 'outside') AS outside,
@@ -77,7 +77,9 @@ export async function testStep(user: User, key: string, t: T, dns = checkDns, ou
     }
     case 'project': {
       const [last] = await sql<{ name: string; status: string | null }[]>`
-        SELECT p.name, d.status FROM projects p LEFT JOIN deployments d ON d.project_id = p.id WHERE p.user_id = ${user.id} ORDER BY d.id DESC NULLS LAST LIMIT 1`;
+        SELECT p.name, d.status FROM projects p
+        LEFT JOIN LATERAL (SELECT id, status FROM deployments WHERE project_id = p.id ORDER BY -id LIMIT 1) d ON true
+        WHERE p.user_id = ${user.id} ORDER BY d.id DESC NULLS LAST LIMIT 1`;
       if (step.done) return yes(t('Mindestens ein Projekt ist ausgerollt'));
       if (!last) return no(t('Noch kein Projekt angelegt'));
       if (last.status === 'building') return no(t('Der Deploy von {0} läuft noch', last.name));

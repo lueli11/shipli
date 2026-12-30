@@ -9,7 +9,7 @@ import { dumpDatabase } from './db-dump.ts';
 import { importState, lastImport, sendChunk, startImport } from './db-import.ts';
 import { addDomains, checkDomains, listDomains, removeDomain, setGoogleVerification, setPrimaryDomain, testDomain } from './domains.ts';
 import { translator } from './i18n.ts';
-import { createProject, deleteProject, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, removeVolume, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setVolume, startDeploy, startRollback, unsetEnv } from './projects.ts';
+import { createProject, deleteProject, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, removeVolume, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from './projects.ts';
 import { lastRestore, listBackups, startRestore } from './restore.ts';
 import { refuseRestoring } from './restore-lock.ts';
 import { sql } from './db.ts';
@@ -55,6 +55,7 @@ const CALLS: Record<string, (user: User, t: Target) => Promise<unknown>> = {
   // mit und ohne after sind es verschiedene Abfragen
   getLogSince: async (u, t) => await getLogSince(u.id, t.deployment, 1) ?? getLogSince(u.id, t.deployment),
   startDeploy: (u, t) => startDeploy(u, t.project),
+  startRestart: (u, t) => startRestart(u, t.project),
   startRollback: (u, t) => startRollback(u, t.project, t.deployment),
   rollbackTargets: (u, t) => rollbackTargets(u, t.project),
   setStopped: (u, t) => setStopped(u, t.project, true),

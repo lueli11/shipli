@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
@@ -38,12 +38,16 @@ let zotManifest: unknown = { layers: [{ size: 1000 }] };
 // Projekt → Pods und Image, wie es Shipli zuletzt verlangt hat
 const pods = new Map<string, number>();
 const images = new Map<string, string>();
+// Vorlage der Pods und Inhalt der Secrets, wie zuletzt angelegt
+const templates = new Map<string, { metadata: { annotations: Record<string, string> } }>();
+const secrets = new Map<string, Record<string, string>>();
 let jobs = 0;
 // clone scheitert: bei der ersten Abfrage läuft er noch, danach ist er gescheitert und nichts nach ihm startet
 let cloneFails: 'running' | 'terminated' | undefined;
 // was der nächste Build liefert, und Tag → Digest, wie zot es kennt
 let builtDigest = `sha256:${'a'.repeat(64)}`;
 const tags = new Map<string, string>();
+let onHead: (() => Promise<void>) | undefined;
 // Pods der App, und wie viele Abfragen lang der Controller die neue Vorlage noch nicht gesehen hat
 let appPods: unknown[] = [];
 let unobserved = 0;
@@ -66,7 +70,9 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
     const replicas = Array.isArray(patch) ? patch.find((p) => p.path === '/spec/replicas')?.value : patch.spec.replicas;
     if (replicas !== undefined) pods.set(pathname.split('/').at(-1)!, replicas);
     if (!Array.isArray(patch)) images.set(pathname.split('/').at(-1)!, patch.spec.template.spec.containers[0].image);
+    if (!Array.isArray(patch)) templates.set(pathname.split('/').at(-1)!, patch.spec.template);
   }
+  if (req.method === 'PATCH' && pathname.includes('/secrets/') && !body.startsWith('[')) secrets.set(pathname.split('/').at(-1)!, JSON.parse(body).stringData);
   if (req.method === 'PATCH' && pathname.includes('/networkpolicies/')) policies.push(JSON.parse(body));
   if (req.method === 'PATCH' && pathname.includes('/clusters/')) clusterPatches.push([pathname.split('/').slice(-3).join('/'), req.headers['content-type'], JSON.parse(body).spec]);
   const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
@@ -74,6 +80,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   if (pathname === '/metrics') return void res.end(zotMetrics);
   if (pathname === '/v2/') return json({}, 401); // zot ohne Anmeldung: lebt
   if (pathname.startsWith('/v2/') && req.method === 'HEAD') {
+    await onHead?.();
     const digest = tags.get(last);
     return void res.writeHead(digest ? 200 : 404, digest ? { 'Docker-Content-Digest': digest } : {}).end();
   }
@@ -541,6 +548,78 @@ test('Zurückrollen auf den Deploy eines anderen Branches: geht, das Projekt beh
   await sql`UPDATE deployments SET status = 'failed' WHERE project_id = ${id} AND status = 'building'`;
 });
 
+test('Neustart ohne Build: gleiches Image, neue Variablen, auch wenn sich Branch und Build-Art geändert haben', db, async () => {
+  const u = await newUser('restart');
+  const repo = `lueli11/${u.name}`;
+  const id = await createProject(u, 'restart', `https://github.com/${repo}`, 1, 'main');
+  await assert.rejects(startRestart(u, id), /läuft noch nicht, zuerst deployen/);
+  await setEnv(u.id, id, 'MODE', 'alt');
+  await deployed(u, id, '1');
+  const [image, before] = [images.get('restart'), jobs];
+  const restart = () => templates.get('restart')!.metadata.annotations['shipli/restart'];
+  assert.equal(restart(), undefined);
+
+  await setEnv(u.id, id, 'MODE', 'neu');
+  await setBranch(u.id, id, 'dev');
+  await setBuild(u.id, id, { type: 'dockerfile', file: 'Dockerfile', context: '.' });
+  // voller Speicher und ein gescheiterter Deploy dazwischen halten ihn nicht auf, und dessen Commit startet nicht
+  await sql`UPDATE deployments SET image_bytes = ${2 ** 50} WHERE project_id = ${id}`;
+  await sql`INSERT INTO deployments (project_id, status, sha) VALUES (${id}, 'failed', ${'2'.repeat(40)})`;
+  const r = await startRestart(u, id);
+  await assert.rejects(startRestart(u, id), /läuft schon ein Build/);
+  await setBranch(u.id, id, 'release/1.0');
+  await r.run();
+  const d = (await getDeployment(u.id, r.id))!;
+  assert.deepEqual([d.status, d.sha, d.branch], ['done', '1'.repeat(40), 'main'], d.log);
+  assert.match(d.log, /▸ Neustart ohne Build, App starten[\s\S]*Läuft nach/);
+  assert.doesNotMatch(d.log, /Zurück/);
+  assert.deepEqual([jobs, images.get('restart'), secrets.get('restart-env')], [before, image, { MODE: 'neu' }]);
+  assert.equal(restart(), String(r.id));
+  assert.equal((await getProject(u.id, id))!.branch, 'release/1.0');
+
+  // ohne geänderte Variablen ist nur diese Angabe anders, sonst liefen die Pods einfach weiter; ein Neustart startet ein gestopptes Projekt
+  await setStopped(u, id, true);
+  assert.equal(pods.get('restart'), 0);
+  const again = await startRestart(u, id);
+  await again.run();
+  assert.deepEqual([restart(), pods.get('restart'), (await getProject(u.id, id))!.stopped], [String(again.id), 1, false]);
+  await sql`UPDATE users SET suspended_at = now() WHERE id = ${u.id}`;
+  await assert.rejects(startRestart(u, id), /gesperrt/);
+});
+
+test('Neustart ohne Build: ein gemerkter Push geht nicht verloren', db, async () => {
+  const u = await newUser('gemerkt');
+  const id = await createProject(u, 'gemerkt', `https://github.com/lueli11/${u.name}`);
+  await deployed(u, id, '1');
+  const before = jobs;
+  // liegt hier, wenn die Replika mitten im Build davor starb
+  await sql`UPDATE projects SET pending_sha = ${'2'.repeat(40)}, pending_branch = 'main' WHERE id = ${id}`;
+  await (await startRestart(u, id)).run();
+  assert.deepEqual((await listDeployments(u.id, id)).map((d) => [d.sha![0], d.status]), [['2', 'done'], ['1', 'done'], ['1', 'done']]);
+  assert.equal(jobs, before + 1);
+});
+
+test('Neustart ohne Build: nur solange das Image da ist, und nie auf eine ältere Version', db, async () => {
+  const u = await newUser('image');
+  const id = await createProject(u, 'image', 'https://github.com/lueli11/webseite');
+  await deployed(u, id, '1');
+  // während der Prüfung des Images endet ein Build
+  onHead = async () => {
+    onHead = undefined;
+    await sql`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${id}, 'done', ${'2'.repeat(40)}, ${`sha256:${'2'.repeat(64)}`})`;
+  };
+  await assert.rejects(startRestart(u, id), /neuere Version/);
+  assert.equal((await listDeployments(u.id, id)).length, 2, 'kein Eintrag, der das Projekt sperrt');
+  tags.delete('2'.repeat(40));
+  await assert.rejects(startRestart(u, id), /gibt es nicht mehr.*Jetzt deployen/, 'aufgeräumt');
+  // derselbe Commit nochmals gebaut, aber nicht gestartet: der Tag zeigt auf das neue Image
+  tags.set('2'.repeat(40), `sha256:${'e'.repeat(64)}`);
+  await assert.rejects(startRestart(u, id), /gibt es nicht mehr/);
+  tags.set('2'.repeat(40), `sha256:${'2'.repeat(64)}`);
+  await sql`UPDATE deployments SET digest = NULL WHERE project_id = ${id}`; // aus der Zeit vor den Digests
+  await assert.rejects(startRestart(u, id), /gibt es nicht mehr/);
+});
+
 test('Zurückrollen nur auf eigene, geglückte Deploys, deren Image es noch gibt', db, async () => {
   const [u, other] = [await newUser('ziel'), await newUser('fremd')];
   const id = await createProject(u, 'ziel', 'https://github.com/lueli11/webseite');
@@ -595,6 +674,11 @@ test('Zurückrollen: ein früherer Neustart des laufenden Pods gilt nicht als Ab
       await d.run();
       assert.equal((await getDeployment(u.id, d.id))!.status, status);
     }
+    // Neustart, weil die App abstürzt: ihr alter Pod hat dasselbe Image und dieselben Variablen, zählt aber nicht
+    [appPods, unobserved] = [[pod(false)], 1];
+    const d = await startRestart(u, id);
+    await d.run();
+    assert.equal((await getDeployment(u.id, d.id))!.status, 'done');
   } finally {
     [appPods, unobserved] = [[], 0];
   }
@@ -729,6 +813,8 @@ test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine 
     }
 
     await (await startRollback(u, one, first.id)).run();
+    assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
+    await (await startRestart(u, one)).run();
     assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
     // ein später Versuch des ersten Deploys überschreibt den neueren desselben Commits nicht
     await reportDeploy(first.id);

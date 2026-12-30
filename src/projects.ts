@@ -298,9 +298,10 @@ async function waitForTurn(id: number, out: Writable): Promise<void> {
 /**
  * Legt den Deploy an und gibt eine Funktion zurück, die ihn ausführt (für after()). digest: dieses Image statt eines neuen Builds.
  * from.branch: Branch von sha, sofern bekannt. from.setting: was projects.branch war, als sha dazu passte; gilt inzwischen
- * ein anderer Branch, startet nichts (vom Standard-Branch auf dessen Namen ist kein Wechsel).
+ * ein anderer Branch, startet nichts (vom Standard-Branch auf dessen Namen ist kein Wechsel). from.restart: digest ist das
+ * Image dieses Deploys, und er ist noch der letzte geglückte (startRestart).
  */
-export async function startDeploy(user: User, projectId: number, sha?: string, digest?: string, from?: { branch: string | null; setting?: string | null }): Promise<{ id: number; run: () => Promise<void> }> {
+export async function startDeploy(user: User, projectId: number, sha?: string, digest?: string, from?: { branch: string | null; setting?: string | null; restart?: number }): Promise<{ id: number; run: () => Promise<void> }> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   if (await isSuspended(user.id)) throw new Error('Das Konto ist gesperrt');
@@ -320,9 +321,14 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
       if (from?.setting !== undefined && from.setting !== p.branch && from.branch !== p.branch) throw Object.assign(new Error('Das Projekt hat inzwischen einen anderen Branch'), { otherBranch: true });
       const name = from ? from.branch : p.branch;
       const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha) VALUES (${projectId}, ${name}, ${sha ?? null}) RETURNING id`;
+      if (from?.restart) {
+        // endete ein Build, während startRestart das Image prüfte, brächte der Neustart die Version davor zurück
+        const [{ id: latest }] = await tx<{ id: number }[]>`SELECT id FROM deployments WHERE project_id = ${projectId} AND status = 'done' ORDER BY -id LIMIT 1`;
+        if (latest !== from.restart) throw new Error('Inzwischen läuft eine neuere Version, bitte nochmals versuchen');
+      }
       // von Hand gestartet: nimmt den neuesten Commit, ein gemerkter Push ist darin schon enthalten. Zurückgerollt: der
-      // gemerkte Push höbe das gleich wieder auf
-      if (!sha || digest) await tx`UPDATE projects SET pending_sha = NULL, pending_branch = NULL WHERE id = ${projectId}`;
+      // gemerkte Push höbe das gleich wieder auf. Neu gestartet: er bleibt und deployt gleich danach (startPending)
+      if (!sha || (digest && !from?.restart)) await tx`UPDATE projects SET pending_sha = NULL, pending_branch = NULL WHERE id = ${projectId}`;
       return [d.id, p.branch, name, p.replicas] as const;
     });
   } catch (err) {
@@ -342,7 +348,7 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
     run: async () => {
       // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
       if (db) await refreshDbPolicy(user.name, project.name, db, replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
-      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, volume, build, replicas, database }, setting);
+      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, database }, setting);
       const next = await startPending(projectId, built).catch((err) => console.warn(`Gemerkter Push für Projekt ${projectId}: ${(err as Error).message}`));
       if (next) await next.run();
     },
@@ -362,6 +368,21 @@ export async function startRollback(user: User, projectId: number, deploymentId:
     throw new Error(`Das Image von Deploy #${deploymentId} gibt es nicht mehr. Mach den Commit auf GitHub rückgängig, dann baut Shipli den alten Stand neu.`);
   }
   return startDeploy(user, projectId, d.sha, d.digest, { branch: d.branch });
+}
+
+/**
+ * Startet die Version, die gerade läuft, ohne Build neu, mit den Variablen, dem Ordner und der Datenbank von jetzt. Was der
+ * Build schon gelesen hat (buildTimeKeys), ein anderer Branch und die Build-Art gelten erst ab dem nächsten Deploy.
+ */
+export async function startRestart(user: User, projectId: number): Promise<Started> {
+  const [d] = isId(projectId) ? await sql<{ name: string; id: number | null; sha: string; digest: string | null; branch: string | null }[]>`
+    SELECT p.name, d.id, d.sha, d.digest, d.branch FROM projects p
+    LEFT JOIN LATERAL (SELECT id, sha, digest, branch FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
+    WHERE p.id = ${projectId} AND p.user_id = ${user.id}` : [];
+  if (!d) throw new Error('Projekt nicht gefunden');
+  if (!d.id) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
+  if (!d.digest || !(await hasImage(user.name, d.name, d.sha, d.digest))) throw new Error('Das Image der laufenden Version gibt es nicht mehr. „Jetzt deployen“ baut es neu.');
+  return startDeploy(user, projectId, d.sha, d.digest, { branch: d.branch, restart: d.id });
 }
 
 /** Deploys, auf die startRollback jetzt zurückkann; ohne den, der gerade läuft. */

@@ -365,6 +365,15 @@ export const EN: Record<string, string> = {
   'Noch nie deployt. „Jetzt deployen“ baut die App aus dem Repo.': 'Never deployed. “Deploy now” builds the app from the repo.',
   'Verlauf': 'History',
   'Noch keine Deployments.': 'No deployments yet.',
+  'Ohne Build neu starten': 'Restart without a build',
+  'Das Projekt ist gestoppt, der Neustart startet es wieder.': 'The project is stopped, the restart starts it again.',
+  'Liest nur die laufende App eine Variable, braucht es keinen neuen Build: Shipli startet die laufende Version in Sekunden neu, mit den Variablen, dem Ordner und der Datenbank von jetzt. Neuer Code, ein anderer Branch und was der Build aus den Variablen gemacht hat, kommen erst mit „Jetzt deployen“.':
+    'If only the running app reads a variable, no new build is needed: Shipli restarts the running version within seconds, with the variables, folder and database as they are now. New code, another branch and whatever the build made of the variables only come with “Deploy now”.',
+  'Dieses Projekt baut mit einem Dockerfile, und der Build bekommt alle Variablen als ARG. Was er damit gebaut hat, ändert ein Neustart nicht.':
+    'This project builds with a Dockerfile, and the build gets all variables as ARG. A restart does not change what it built with them.',
+  'Diese Variablen liest schon der Build, eine Änderung daran wendet ein Neustart nicht an: {0}': 'The build already reads these variables, a restart does not apply a change to them: {0}',
+  'Der Ordner braucht keinen neuen Build: Shipli startet die laufende Version in Sekunden neu, mit dem Ordner, den Variablen und der Datenbank von jetzt. Ein entfernter Ordner wird dabei samt Daten gelöscht.':
+    'The folder needs no new build: Shipli restarts the running version within seconds, with the folder, variables and database as they are now. A removed folder is deleted together with its data.',
   'Zurückrollen': 'Roll back',
   'Auf Deploy #{0} zurückrollen': 'Roll back to deployment #{0}',
   'Zurückrollen startet das Image von damals in Sekunden, ohne neuen Build. Variablen, Ordner und Datenbank bleiben, wie sie jetzt sind; was eine Migration an der Datenbank geändert hat, macht es nicht rückgängig. Das geht auch auf den Stand eines anderen Branches: Der Branch des Projekts bleibt eingestellt, und sein nächster Push deployt wieder normal.':
@@ -508,7 +517,7 @@ export const EN: Record<string, string> = {
   'Grösse (GB)': 'Size (GB)',
   'Ändern': 'Change',
   'Ordner anlegen': 'Create folder',
-  'Ordner entfernen, die Daten löscht der nächste Deploy. Zum Bestätigen': 'Remove the folder, the next deploy deletes the data. Type',
+  'Ordner entfernen, die Daten löscht der nächste Deploy oder Neustart ohne Build. Zum Bestätigen': 'Remove the folder, the next deploy or restart without a build deletes the data. Type',
   'Ordner entfernen': 'Remove folder',
   'Pfad "{0}": absolut, z. B. /app/data, nur Buchstaben, Ziffern, . _ -': 'Path "{0}": absolute, e.g. /app/data, only letters, digits, . _ -',
   'Pfad "{0}" geht nicht, {1}': 'Path "{0}" is not allowed, {1}',
@@ -724,6 +733,8 @@ export const EN: Record<string, string> = {
   'Es läuft noch ein Build, bitte warten bis er fertig ist': 'A build is still running, please wait until it has finished',
   'Es läuft schon ein Build': 'A build is already running',
   'Das Projekt läuft noch nicht, zuerst deployen': 'The project is not running yet, deploy it first',
+  'Das Image der laufenden Version gibt es nicht mehr. „Jetzt deployen“ baut es neu.': 'The image of the running version no longer exists. “Deploy now” builds it again.',
+  'Inzwischen läuft eine neuere Version, bitte nochmals versuchen': 'A newer version is running by now, please try again',
   'Dein Platz für Images ist voll ({0} von {1} GiB, samt alten Versionen und Build-Cache). Lösche ein Projekt, seine Images sind nach etwa einem Tag weg, oder frag den Admin nach mehr.': 'Your space for images is full ({0} of {1} GiB, including old versions and build cache). Delete a project, its images are gone after about a day, or ask the admin for more.',
   'Gespeicherter Wert lässt sich nicht entschlüsseln. Der Admin muss SHIPLI_DATA_KEY prüfen.': 'A stored value cannot be decrypted. The admin has to check SHIPLI_DATA_KEY.',
   'Dein Speicher ({0} GiB) ist voll. Lösche ein Projekt oder frag den Admin nach mehr.': 'Your storage ({0} GiB) is full. Delete a project or ask the admin for more.',
@@ -913,6 +924,7 @@ export const EN: Record<string, string> = {
   'Log gekürzt, {0} MB ausgelassen': 'Log shortened, {0} MB left out',
   'Image gebaut, App starten': 'Image built, starting the app',
   'Zurück auf das frühere Image, App starten': 'Back to the earlier image, starting the app',
+  'Neustart ohne Build, App starten': 'Restart without a build, starting the app',
   'Mit dauerhaftem Ordner {0}: die alte Version stoppt zuerst': 'With persistent folder {0}: the old version stops first',
   'Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst': 'No room for a second pod, the old version stops first',
   'Warten, bis ein Build fertig ist (höchstens {0} gleichzeitig)': 'Waiting for a build to finish (at most {0} at a time)',

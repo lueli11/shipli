@@ -54,7 +54,8 @@ export type DeployInput = {
   repo: string;
   sha?: string; // vom Webhook; sonst der aktuelle Stand des Branches
   branch?: string; // ohne: Standard-Branch
-  digest?: string; // fertiges Image dieses Commits starten statt neu bauen (Zurückrollen)
+  digest?: string; // fertiges Image dieses Commits starten statt neu bauen (Zurückrollen, Neustart)
+  restart?: string; // Neustart mit digest: eigener Wert pro Neustart, sonst liesse Kubernetes unveränderte Pods einfach laufen
   gitToken?: string; // Installation-Token der GitHub App, für private Repos
   env?: Record<string, string>;
   limits: Limits; // ResourceQuota und LimitRange des Namespace
@@ -415,7 +416,7 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
         selector: { matchLabels: selector },
         template: {
           // geänderte Variablen sollen auch ohne neuen Commit einen Neustart auslösen
-          metadata: { labels: labels(user, project), annotations: { 'shipli/env-hash': envHash(env) } },
+          metadata: { labels: labels(user, project), annotations: { 'shipli/env-hash': envHash(env), ...(input.restart && { 'shipli/restart': input.restart }) } },
           spec: {
             automountServiceAccountToken: false,
             // Railpack-Images laufen als root und Apps schreiben in /app (z. B. jass-app nach /app/data). Mit eigenem
@@ -730,7 +731,8 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   out.write(input.branch === undefined ? `${STEP}Commit ${sha.slice(0, 7)} von ${from}\n` : `${STEP}Commit ${sha.slice(0, 7)} von ${from}, Branch ${input.branch}\n`);
 
   const digest = input.digest ?? (await build(kc, input, sha, out));
-  out.write(input.digest ? `${STEP}Zurück auf das frühere Image, App starten\n` : `\n${STEP}Image gebaut, App starten\n`);
+  if (input.restart) out.write(`${STEP}Neustart ohne Build, App starten\n`);
+  else out.write(input.digest ? `${STEP}Zurück auf das frühere Image, App starten\n` : `\n${STEP}Image gebaut, App starten\n`);
 
   const objects = KubernetesObjectApi.makeApiClient(kc);
   const core = kc.makeApiClient(CoreV1Api);
@@ -761,7 +763,8 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     if (ready) return true;
     const pods = (await core.listNamespacedPod({ namespace, labelSelector: `shipli/project=${input.project}` })).items;
     // ein Pod, der gerade gestoppt wird (gleicher Commit nochmals deployt), ist nicht neu
-    const isNew = (p: V1Pod) => !p.metadata?.deletionTimestamp && p.spec?.containers[0]?.image === image && p.metadata?.annotations?.['shipli/env-hash'] === hash;
+    const isNew = (p: V1Pod) => !p.metadata?.deletionTimestamp && p.spec?.containers[0]?.image === image && p.metadata?.annotations?.['shipli/env-hash'] === hash
+      && p.metadata.annotations['shipli/restart'] === input.restart;
     // bereit heisst: der Absturz ist vorbei. Beim Zurückrollen kann der Pod der alten Version noch laufen, und der darf früher einmal neu gestartet sein
     const crash = pods.filter(isNew).flatMap((p) => p.status?.containerStatuses ?? []).find((c) => !c.ready && (c.state?.terminated || c.lastState?.terminated));
     if (crash) throw new Error(crashMessage(crash.state?.terminated ?? crash.lastState?.terminated, input.limits));

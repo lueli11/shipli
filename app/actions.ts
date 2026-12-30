@@ -9,7 +9,7 @@ import { acceptInvite, adminContacts, approveInviteRequest, changePassword, clie
 import { hideFirstSteps, testStep } from '../src/first-steps.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
-import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRollback, unsetEnv } from '../src/projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from '../src/projects.ts';
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, testDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
 import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
@@ -176,6 +176,20 @@ export async function rollbackAction(form: FormData) {
     deployment = await startRollback(user, projectId, Number(field(form, 'deploymentId')));
   } catch (err) {
     return withError(`/projects/${projectId}`, err, 'deployments');
+  }
+  after(deployment.run);
+  redirect(`/projects/${projectId}?tab=deployments&deployment=${deployment.id}`);
+}
+
+/** Neustart ohne Build, aus dem Reiter mit den Variablen oder dem Ordner */
+export async function restartAction(form: FormData) {
+  const user = await requireUser();
+  const projectId = Number(field(form, 'projectId'));
+  let deployment: Awaited<ReturnType<typeof startRestart>>;
+  try {
+    deployment = await startRestart(user, projectId);
+  } catch (err) {
+    return withError(`/projects/${projectId}`, err, field(form, 'tab') === 'ordner' ? 'ordner' : 'env');
   }
   after(deployment.run);
   redirect(`/projects/${projectId}?tab=deployments&deployment=${deployment.id}`);

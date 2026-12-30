@@ -21,6 +21,8 @@ import { LocalTime } from '../../lang.tsx';
 import { DownloadDatabase } from './download.tsx';
 import { ImportDatabase } from './import.tsx';
 import { EnvImport } from './env-import.tsx';
+import { Restart } from './restart.tsx';
+import { buildTimeKeys } from '../../../src/env-file.ts';
 import { lastImport } from '../../../src/db-import.ts';
 import { Backups } from './backups.tsx';
 import { backupsEnabled, lastRestore, listBackups } from '../../../src/restore.ts';
@@ -67,6 +69,8 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
   // nur diese zwei Reiter zeigen das Log
   const shown = tab === 'uebersicht' || tab === 'deployments' ? await getLogSince(user.id, Number(selected ?? deployments[0]?.id)) : undefined;
   const runtime = tab === 'logs' ? await runtimeLog(user.name, project.name, pod).catch(() => undefined) : undefined;
+
+  const buildKeys = buildTimeKeys(envKeys, !!project.dockerfile);
 
   const card = (i: number) => ({ className: 'card rise mb-6 p-5', style: { ['--i' as string]: i } });
   const tabLink = (to: Tab, label: string, count?: number) => (
@@ -300,6 +304,12 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
                 <Submit className="btn-primary" busy={t('Speichert …')}>{t('Speichern')}</Submit>
               </form>
               <EnvImport projectId={project.id} existing={envKeys} dbEnv={db?.env_name ?? null} />
+              <Restart project={project} tab="env">
+                {t('Liest nur die laufende App eine Variable, braucht es keinen neuen Build: Shipli startet die laufende Version in Sekunden neu, mit den Variablen, dem Ordner und der Datenbank von jetzt. Neuer Code, ein anderer Branch und was der Build aus den Variablen gemacht hat, kommen erst mit „Jetzt deployen“.')}
+                {buildKeys.length > 0 && <p className="notice-warn mt-3 text-ink [overflow-wrap:anywhere]">{project.dockerfile
+                  ? t('Dieses Projekt baut mit einem Dockerfile, und der Build bekommt alle Variablen als ARG. Was er damit gebaut hat, ändert ein Neustart nicht.')
+                  : t('Diese Variablen liest schon der Build, eine Änderung daran wendet ein Neustart nicht an: {0}', buildKeys.join(', '))}</p>}
+              </Restart>
             </section>
           )}
 
@@ -373,12 +383,15 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
               {project.volume_mib && (
                 <form action={removeVolumeAction} className="mt-4 flex flex-wrap items-end gap-3 border-t-2 border-line pt-4">
                   <input type="hidden" name="projectId" value={project.id} />
-                  <label className="field min-w-48 flex-1"><span>{t('Ordner entfernen, die Daten löscht der nächste Deploy. Zum Bestätigen')} <strong className="text-ink">{project.name}</strong> {t('eintippen')}</span>
+                  <label className="field min-w-48 flex-1"><span>{t('Ordner entfernen, die Daten löscht der nächste Deploy oder Neustart ohne Build. Zum Bestätigen')} <strong className="text-ink">{project.name}</strong> {t('eintippen')}</span>
                     <input name="confirm" required autoComplete="off" spellCheck={false} />
                   </label>
                   <Submit className="btn-primary danger" busy={t('Entfernt …')}>{t('Ordner entfernen')}</Submit>
                 </form>
               )}
+              <Restart project={project} tab="ordner">
+                {t('Der Ordner braucht keinen neuen Build: Shipli startet die laufende Version in Sekunden neu, mit dem Ordner, den Variablen und der Datenbank von jetzt. Ein entfernter Ordner wird dabei samt Daten gelöscht.')}
+              </Restart>
               </>}
             </section>
           )}

@@ -43,6 +43,15 @@ CREATE TABLE IF NOT EXISTS deployments (
 -- höchstens ein laufender Build pro Projekt, auch bei zwei gleichzeitigen Klicks
 CREATE UNIQUE INDEX IF NOT EXISTS one_build_per_project ON deployments (project_id) WHERE status = 'building';
 
+-- Log eines laufenden Deploys, ein Stück pro Sekunde; am Ende kommt es am Stück nach deployments.log (src/projects.ts).
+-- pos: Byte (UTF-8) im ganzen Log, bei dem das Stück beginnt
+CREATE TABLE IF NOT EXISTS deployment_log_chunks (
+  deployment_id int NOT NULL REFERENCES deployments ON DELETE CASCADE,
+  pos int NOT NULL,
+  text text NOT NULL,
+  PRIMARY KEY (deployment_id, pos)
+);
+
 -- Phase 2: GitHub App, Admin, Umgebungsvariablen
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin boolean NOT NULL DEFAULT false;
 

@@ -591,22 +591,25 @@ const LOG_TAIL = 2 ** 18;
 function clipLog(): Transform {
   let room = LOG_HEAD;
   let dropped = 0;
-  let tail = Buffer.alloc(0);
+  let tail: Buffer[] = [];
+  let size = 0; // von tail
   return new Transform({
     transform(chunk: Buffer, _enc, cb) {
       const head = chunk.subarray(0, room);
       room -= head.length;
-      if (head.length < chunk.length) tail = Buffer.concat([tail, chunk.subarray(head.length)]);
-      // erst ab dem Doppelten kürzen, sonst kopiert jedes Stück das ganze Ende
-      if (tail.length > 2 * LOG_TAIL) {
-        dropped += tail.length - LOG_TAIL;
-        tail = tail.subarray(-LOG_TAIL);
+      if (head.length < chunk.length) tail.push(chunk.subarray(head.length));
+      size += chunk.length - head.length;
+      // erst ab dem Doppelten zusammenfügen und kürzen, sonst kopiert jedes Stück das ganze Ende
+      if (size > 2 * LOG_TAIL) {
+        dropped += size - LOG_TAIL;
+        tail = [Buffer.concat(tail).subarray(-LOG_TAIL)];
+        size = LOG_TAIL;
       }
       cb(null, head);
     },
     flush(cb) {
       if (dropped) this.push(`\n${STEP}Log gekürzt, ${Math.ceil(dropped / 2 ** 20)} MB ausgelassen\n`);
-      cb(null, tail);
+      cb(null, Buffer.concat(tail));
     },
   });
 }

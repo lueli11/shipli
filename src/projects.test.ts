@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getLogFrom, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
@@ -942,14 +942,118 @@ test('Build-Log: Anfang und Ende bleiben, ein endloses Log füllt die Datenbank 
   assert.match(done.log, /letzte Zeile mit der Ursache\n[\s\S]*Läuft nach/);
 });
 
+/** Sperrt die Zeile dieses Deploys und trennt die erste Verbindung, die darauf wartet, wie beim Umschalten der Datenbank. */
+const cutOff = (id: number, ending = false) => sql.begin(async (tx) => {
+  // FOR KEY SHARE hält nur das Beenden auf, nicht die Stücke des Logs
+  const [{ pid }] = await tx<{ pid: number }[]>`SELECT pg_backend_pid() AS pid FROM deployments WHERE id = ${id} ${ending ? sql`FOR KEY SHARE` : sql`FOR UPDATE`}`;
+  for (const until = Date.now() + 10_000; Date.now() < until; await new Promise((r) => setTimeout(r, 20))) {
+    if ((await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`).length) return true;
+  }
+  return false;
+});
+
+// ein gescheitertes Anhängen beendete das Log und liess den Deploy auf „building“ stehen, obwohl die App lief
+test('Datenbank während des Builds und am Ende kurz weg: das Log bleibt ganz und der Deploy wird fertig', { ...db, timeout: 60_000 }, async () => {
+  const u = await newUser('ausfall');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const d = await startDeploy(u, id, sha);
+  const cut: Promise<boolean>[] = [];
+  buildLog = async (res) => {
+    res.write('eins\n');
+    cut.push(cutOff(d.id));
+    await cut[0];
+    res.end('zwei\n');
+    cut.push(cutOff(d.id, true));
+  };
+  try {
+    await d.run();
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+  }
+  assert.deepEqual(await Promise.all(cut), [true, true]);
+  const done = (await getDeployment(u.id, d.id))!;
+  assert.equal(done.status, 'done', done.log);
+  assert.match(done.log, /^▸ Commit [^]*geholt\n[^]*Image bauen\neins\nzwei\n[^]*Läuft nach/);
+  assert.equal(done.log.match(/^(eins|zwei|.*Läuft nach.*)$/gm)!.length, 3, done.log);
+  assert.equal((await sql`SELECT 1 FROM deployment_log_chunks WHERE deployment_id = ${d.id}`).length, 0);
+});
+
+test('Umlaute im Build-Log bleiben ganz, auch wenn ein Paket mitten im Zeichen endet', db, async () => {
+  const u = await newUser('umlaut');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  buildLog = async (res) => {
+    for (const byte of Buffer.from('Größe ✓\n')) {
+      res.write(Buffer.from([byte]));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    res.end();
+  };
+  const d = await startDeploy(u, id, sha);
+  try {
+    await d.run();
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+  }
+  assert.match((await getDeployment(u.id, d.id))!.log, /\nGröße ✓\n/);
+});
+
+test('Als abgebrochen markiert, obwohl der Deploy noch läuft: nichts vom Log fehlt, die Reihenfolge stimmt', db, async () => {
+  const u = await newUser('lebt');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const chunks = async (d: number) => (await sql`SELECT 1 FROM deployment_log_chunks WHERE deployment_id = ${d}`).length;
+  // so macht es eine Replika von vor deployment_log_chunks; die Stücke bleiben liegen
+  const old = (d: number) => sql`UPDATE deployments SET status = 'failed', finished_at = now(), log = log || ${'\nAbgebrochen: alt\n'} WHERE id = ${d}`;
+  for (const [mark, left] of [[failStaleDeploys, 0], [old, 1]] as const) {
+    const d = await startDeploy(u, id, sha);
+    let seen = '';
+    buildLog = async (res) => {
+      res.write('davor\n');
+      while (!(await getDeployment(u.id, d.id))!.log.includes('davor')) await new Promise((r) => setTimeout(r, 50));
+      await sql`UPDATE deployments SET alive_at = now() - interval '3 minutes' WHERE id = ${d.id}`;
+      await mark(d.id);
+      assert.equal(Math.min(1, await chunks(d.id)), left);
+      seen = (await getDeployment(u.id, d.id))!.log;
+      res.end('danach\n');
+    };
+    try {
+      await d.run();
+    } finally {
+      buildLog = (res) => void res.end('gebaut\n');
+    }
+    assert.match(seen, /^▸ Commit [^]*\ndavor\n\nAbgebrochen: .*\n$/);
+    const { status, log } = (await getDeployment(u.id, d.id))!;
+    assert.deepEqual([status, log.startsWith(seen), await chunks(d.id)], ['failed', true, 0], log);
+    assert.match(log.slice(seen.length), /^danach\n[^]*\n✖ Der Deploy wurde inzwischen abgebrochen\n$/);
+  }
+});
+
+test('Log ab einem Byte: aus den Stücken, am Stück und beides gemischt gleich', db, async () => {
+  const u = await newUser('byte');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const all = Buffer.from('▸ Größe\nzwei ✓\ndrei\n');
+  const parts = ['▸ Grö', 'ße\nzwei ', '✓\n', 'drei\n'];
+  for (const n of [0, 2, 4]) {
+    const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, log) VALUES (${id}, 'failed', ${parts.slice(n).join('')}) RETURNING id`;
+    for (let i = 0; i < n; i++) await sql`INSERT INTO deployment_log_chunks VALUES (${d.id}, ${Buffer.byteLength(parts.slice(0, i).join(''))}, ${parts[i]})`;
+    assert.equal((await getDeployment(u.id, d.id))!.log, all.toString());
+    for (let from = 0; from <= all.length + 1; from++) {
+      const { bytes, tail } = (await getLogFrom(u.id, d.id, from))!;
+      assert.deepEqual([bytes, tail.toString('hex')], [all.length, all.subarray(from).toString('hex')], `${n} Stücke, ab ${from}`);
+    }
+  }
+});
+
 test('Logs alter Deploys werden geleert, die 20 neuesten bleiben', db, async () => {
   const u = await newUser('alt');
   const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
   buildLog = (res) => void res.end('gebaut\n');
-  await sql`INSERT INTO deployments (project_id, status, log) SELECT ${id}, 'done', 'altes Log' FROM generate_series(1, 22)`;
+  // Stücke eines fertigen Deploys gibt es nur, wenn eine Replika mit altem Stand ihn abgebrochen hat
+  await sql`WITH d AS (INSERT INTO deployments (project_id, status, log) SELECT ${id}, 'done', 'altes Log' FROM generate_series(1, 22) RETURNING id)
+    INSERT INTO deployment_log_chunks SELECT id, 0, 'Stück' FROM d`;
   await (await startDeploy(u, id, sha)).run();
-  const logs = await sql<{ log: string }[]>`SELECT log FROM deployments WHERE project_id = ${id} ORDER BY id DESC`;
+  const logs = await sql<{ log: string; chunks: number }[]>`SELECT log, (SELECT count(*)::int FROM deployment_log_chunks WHERE deployment_id = d.id) AS chunks FROM deployments d WHERE project_id = ${id} ORDER BY id DESC`;
   assert.deepEqual(logs.map((l) => l.log.length > 0), logs.map((_, i) => i < 20));
+  assert.deepEqual(logs.map((l) => l.chunks), logs.map((_, i) => (i > 0 && i < 20 ? 1 : 0)));
 });
 
 test('Variablen eines Projekts: zusammen höchstens 1 MiB, auch bei gleichzeitigen Anfragen', db, async () => {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
-import { Transform } from 'node:stream';
+import { Transform, Writable } from 'node:stream';
 import {
   BatchV1Api,
   CoreV1Api,
@@ -622,6 +622,53 @@ async function volumeFaulted(objects: KubernetesObjectApi, name?: string): Promi
   return (v as { status?: { robustness?: string } } | undefined)?.status?.robustness === 'faulted';
 }
 
+/**
+ * Liest das Log eines Containers mit, bis er fertig ist. Reisst die Verbindung ab (API-Server neu gestartet, Node
+ * ausgefallen) oder kommt lange nichts, öffnet es das Log neu und überspringt, was schon in out steht. client-node
+ * meldet einen Abbruch nicht: bis 31.12.2026 blieb der Deploy dann für immer auf „building“ und hielt die Warteschlange auf.
+ */
+export async function followLog(open: (to: Writable) => Promise<AbortController>, ended: () => Promise<boolean>, out: Writable, quietMs = 60_000, pauseMs = 1000): Promise<void> {
+  let seen = 0; // Bytes in out
+  const read = () => new Promise<boolean>((resolve) => {
+    let skip = seen;
+    let request: AbortController | undefined;
+    let reading = true;
+    const close = (whole: boolean) => {
+      reading = false;
+      clearTimeout(quiet);
+      request?.abort();
+      resolve(whole);
+    };
+    const quiet = setTimeout(() => close(false), quietMs);
+    const to = new Writable({
+      write(chunk: Buffer, _enc, cb) {
+        if (!reading) return cb();
+        quiet.refresh();
+        const fresh = chunk.subarray(skip);
+        skip -= chunk.length - fresh.length;
+        seen += fresh.length;
+        if (fresh.length) out.write(fresh, cb);
+        else cb();
+      },
+      final(cb) { close(true); cb(); },
+    });
+    // pipe() gibt einen Abbruch nicht weiter, darum an der Quelle horchen
+    to.on('pipe', (source) => source.on('error', () => close(false)));
+    open(to).then((r) => { request = r; if (!reading) r.abort(); }, () => close(false));
+  });
+  for (let lost = 0, answered = Date.now(); ;) {
+    const whole = await read();
+    const over = await ended().then((x) => { answered = Date.now(); return x; }, (err) => {
+      // aufgeben statt ewig warten, aber nicht schon, weil ein API-Server gerade neu startet
+      if (Date.now() - answered > quietMs * 10) throw err;
+      return false;
+    });
+    // Container fertig, sein Log aber nicht mehr zu bekommen (Node weg): ob der Build geglückt ist, sagt der Job
+    if (over && (whole || ++lost === 3)) return;
+    await sleep(pauseMs);
+  }
+}
+
 /** Baut das Image und gibt seinen Digest zurück. Den Namespace shipli-builds legt deploy/shipli.yaml an. */
 async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJS.WritableStream): Promise<string> {
   const core = kc.makeApiClient(CoreV1Api);
@@ -667,7 +714,10 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     const stream = clipLog();
     stream.pipe(out, { end: false });
     const done = new Promise((r) => stream.on('end', r));
-    await new Log(kc).log(ns, podName, container, stream, { follow: true });
+    // zuerst der Job: ist der Node des Builds ausgefallen, gilt sein Pod noch lange als laufend oder ist schon gelöscht
+    const ended = async () => !!(await batch.readNamespacedJob({ name: jobName, namespace: ns })).status?.failed || !!(await stateOf(container))?.terminated;
+    await followLog((to) => new Log(kc).log(ns, podName, container, to, { follow: true }), ended, stream);
+    stream.end();
     await done;
     if (container === 'build') break;
     // erst nach dem Log fragen, vorher lief der Schritt noch. Scheitert er, startet auch der Wächter nie: ohne dessen Log

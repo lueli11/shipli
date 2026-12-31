@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { headSha, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, hostOf, appManifests, buildJob, digestOf } from './deploy.ts';
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Writable } from 'node:stream';
+import { KubeConfig, Log } from '@kubernetes/client-node';
+import { followLog, headSha, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, hostOf, appManifests, buildJob, digestOf } from './deploy.ts';
 import { parseQuantity } from './metrics.ts';
 
 const ok = { user: 'nino', project: 'blog', repo: 'https://github.com/lueli11/webseite', limits: { cpu_limit: 1000, memory_limit: 2048, storage_limit: 5120, max_projects: 3, volume_limit: 1024 } };
@@ -236,4 +240,45 @@ test('Cluster-Modus: zwei Pods auf verschiedene Nodes verteilt, ohne Ordner', ()
   assert.throws(() => validate({ ...ok, replicas: 2, volume: { path: '/app/data', mib: 1024 } }), /Cluster/);
   validate({ ...ok, replicas: 3 });
   for (const bad of [0, 4, 1.5, NaN]) assert.throws(() => validate({ ...ok, replicas: bad }), /Kopien/);
+});
+
+test('Build-Log: reisst die Verbindung ab oder bleibt sie still, geht es an derselben Stelle weiter', async () => {
+  const lines = ['Zeile 1\n', 'Zeile 2 mit ä\n', 'Zeile 3\n'];
+  // wie der API-Server: jede Anfrage bekommt das Log von vorn
+  const follow = async (answers: ((res: ServerResponse) => void)[], over = (n: number) => n >= answers.length) => {
+    let n = 0;
+    const server = createServer((_req, res) => { res.writeHead(200); answers[Math.min(n++, answers.length - 1)](res); });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const kc = new KubeConfig();
+    kc.loadFromOptions({
+      clusters: [{ name: 'c', server: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, skipTLSVerify: true }],
+      users: [{ name: 'u' }], contexts: [{ name: 'x', cluster: 'c', user: 'u' }], currentContext: 'x',
+    });
+    let text = Buffer.alloc(0);
+    const out = new Writable({ write(chunk, _enc, cb) { text = Buffer.concat([text, chunk]); cb(); } });
+    try {
+      await followLog((to) => new Log(kc).log('ns', 'pod', 'build', to, { follow: true }), async () => over(n), out, 200, 5);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+    return { text: text.toString(), n };
+  };
+  const whole = (res: ServerResponse) => void res.end(lines.join(''));
+  const half = Buffer.from(lines.join('')).subarray(0, 21); // mitten im ä
+  const cut = (res: ServerResponse) => void res.write(half, () => setTimeout(() => res.destroy(), 20));
+  const still = (res: ServerResponse) => void res.write(lines[0]);
+
+  assert.deepEqual(await follow([whole]), { text: lines.join(''), n: 1 });
+  assert.deepEqual(await follow([cut, whole]), { text: lines.join(''), n: 2 });
+  assert.deepEqual(await follow([still, cut, whole]), { text: lines.join(''), n: 3 });
+  // Log sauber zu Ende, aber der Container läuft noch: nichts doppelt, nichts fehlt
+  assert.deepEqual(await follow([(res) => void res.end(lines[0]), whole]), { text: lines.join(''), n: 2 });
+  // Container fertig, sein Log nicht mehr zu bekommen: nicht ewig warten
+  assert.deepEqual(await follow([cut], () => true), { text: half.toString(), n: 3 });
+});
+
+test('Build-Log: antwortet Kubernetes lange nicht, scheitert der Deploy, statt zu hängen', async () => {
+  const none = async () => { throw new Error('API weg'); };
+  await assert.rejects(followLog(none, none, new Writable(), 10, 5), /API weg/);
 });

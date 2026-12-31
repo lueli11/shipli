@@ -224,6 +224,17 @@ test('Dockerfile-Pfade bleiben im Repo', () => {
   }
 });
 
+test('Gestoppter Pod antwortet noch, bis Traefik ihn nicht mehr benutzt, aber nur wenn der neue schon läuft', () => {
+  const lifecycle = (input: Parameters<typeof appManifests>[0], surge?: boolean) => (appManifests(input, 'f'.repeat(40), undefined, surge) as unknown as { kind: string; spec: any }[])
+    .find((o) => o.kind === 'Deployment')!.spec.template.spec.containers[0].lifecycle;
+  const waits = { preStop: { sleep: { seconds: 5 } } };
+  assert.deepEqual(lifecycle(ok), waits);
+  assert.deepEqual(lifecycle({ ...ok, replicas: 2 }), waits);
+  // hier stoppt die alte Version zuerst, Warten hiesse nur länger offline
+  assert.equal(lifecycle(ok, false), undefined);
+  assert.equal(lifecycle({ ...ok, volume: { path: '/app/data', mib: 1024 } }), undefined);
+});
+
 test('Cluster-Modus: zwei Pods auf verschiedene Nodes verteilt, ohne Ordner', () => {
   const deployment = (o: unknown[]) => (o as { kind: string; spec: any }[]).find((x) => x.kind === 'Deployment')!.spec;
   const single = deployment(appManifests(ok, 'f'.repeat(40)));

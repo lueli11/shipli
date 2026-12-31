@@ -437,6 +437,9 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
               env: appEnv(project, input.database?.env),
               ports: [{ containerPort: PORT }],
               readinessProbe: { tcpSocket: { port: PORT }, periodSeconds: 2 },
+              // Traefik schickt dem alten Pod noch 1 bis 2 s Anfragen; ist er schon weg, hängen sie (gemessen 31.12.2026).
+              // Nur wenn der neue zuerst startet: sonst wäre die App bloss so viel länger offline
+              ...(!volume && surge && { lifecycle: { preStop: { sleep: { seconds: 5 } } } }),
               securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ['ALL'] } },
               ...(volume && { volumeMounts: [{ name: 'data', mountPath: volume.path }] }),
             }],

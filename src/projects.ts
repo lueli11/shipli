@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
 import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
@@ -24,8 +26,8 @@ export async function listProjects(userId: number): Promise<(Project & { live: s
     SELECT p.id, p.name, p.repo, p.branch, p.stopped, d.status, d.url, d.id AS deployment_id,
       CASE WHEN ok.url IS NOT NULL THEN coalesce('https://' || dom.name, CASE WHEN ${!hideAppUrl()} THEN ok.url END) END AS live
     FROM projects p
-    LEFT JOIN LATERAL (SELECT id, status, url FROM deployments WHERE project_id = p.id ORDER BY id DESC LIMIT 1) d ON true
-    LEFT JOIN LATERAL (SELECT url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) ok ON true
+    LEFT JOIN LATERAL (SELECT id, status, url FROM deployments WHERE project_id = p.id ORDER BY -id LIMIT 1) d ON true
+    LEFT JOIN LATERAL (SELECT url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) ok ON true
     LEFT JOIN domains dom ON dom.project_id = p.id AND dom.is_primary AND dom.status = 'cert'
     WHERE p.user_id = ${userId} ORDER BY p.name`;
 }
@@ -40,7 +42,7 @@ export async function getProject(userId: number, projectId: number): Promise<Pro
   if (!isId(projectId)) return undefined;
   const [p] = await sql<ProjectDetails[]>`
     SELECT p.id, p.name, p.repo, p.branch, p.google_verification, p.volume_path, p.volume_mib, p.dockerfile, p.docker_context, p.docker_target, p.replicas, p.stopped, d.status, d.url FROM projects p
-    LEFT JOIN LATERAL (SELECT status, url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) d ON true
+    LEFT JOIN LATERAL (SELECT status, url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
     WHERE p.id = ${projectId} AND p.user_id = ${userId}`;
   return p;
 }
@@ -178,26 +180,90 @@ async function removeAccount(user: User, check?: (tx: TransactionSql) => Promise
 export async function listDeployments(userId: number, projectId: number): Promise<Omit<Deployment, 'log'>[]> {
   return sql<Omit<Deployment, 'log'>[]>`
     SELECT d.id, d.status, d.sha, d.branch, d.url, d.created_at FROM deployments d JOIN projects p ON p.id = d.project_id
-    WHERE d.project_id = ${projectId} AND p.user_id = ${userId} ORDER BY d.id DESC LIMIT 20`;
+    WHERE d.project_id = ${projectId} AND p.user_id = ${userId} ORDER BY -d.id LIMIT 20`;
 }
 
 export async function getDeployment(userId: number, deploymentId: number): Promise<Deployment | undefined> {
   if (!isId(deploymentId)) return undefined;
   const [d] = await sql<Deployment[]>`
-    SELECT d.id, d.status, d.sha, d.branch, d.url, d.log, d.created_at FROM deployments d JOIN projects p ON p.id = d.project_id
+    SELECT d.id, d.status, d.sha, d.branch, d.url, d.created_at,
+      coalesce((SELECT string_agg(text, '' ORDER BY pos) FROM deployment_log_chunks WHERE deployment_id = d.id), '') || d.log AS log
+    FROM deployments d JOIN projects p ON p.id = d.project_id
     WHERE d.id = ${deploymentId} AND p.user_id = ${userId}`;
   return d && { ...d, url: hideAppUrl() ? null : d.url };
 }
+
+/** getDeployment ohne das Log, für alle, die nur auf den Status warten: das Log wird über 1 MB gross. */
+export async function getDeploymentState(userId: number, deploymentId: number): Promise<Omit<Deployment, 'log'> | undefined> {
+  if (!isId(deploymentId)) return undefined;
+  const [d] = await sql<Omit<Deployment, 'log'>[]>`
+    SELECT d.id, d.status, d.sha, d.branch, d.url, d.created_at FROM deployments d JOIN projects p ON p.id = d.project_id
+    WHERE d.id = ${deploymentId} AND p.user_id = ${userId}`;
+  return d && { ...d, url: hideAppUrl() ? null : d.url };
+}
+
+const MARK_BYTES = 64;
+const markOf = (log: Buffer) => createHash('sha256').update(log.subarray(-MARK_BYTES)).digest('base64url').slice(0, 12);
+
+/**
+ * Was seit Byte after ans Log kam. Bytes, weil Postgres und JS Zeichen verschieden zählen. Während des Builds liest das nur
+ * die Stücke ab dort, nicht das ganze Log. mark kommt aus der Antwort davor und steht für die letzten Bytes vor after.
+ * Stimmt es nicht mehr (gekürzt, oder das Umschalten der Datenbank verlor das letzte Stück), kommt das ganze Log, mit from 0.
+ */
+export async function getLogSince(userId: number, deploymentId: number, after = 0, mark = ''): Promise<{ id: number; status: string; url: string | null; from: number; bytes: number; mark: string; log: string } | undefined> {
+  if (isId(deploymentId) && isId(after) && after < 2 ** 31) {
+    const start = Math.max(0, after - MARK_BYTES);
+    const [d] = await sql<{ id: number; status: string; url: string | null; bytes: number; tail: Buffer }[]>`
+      SELECT d.id, d.status, d.url, l.bytes, l.tail FROM deployments d JOIN projects p ON p.id = d.project_id, LATERAL (
+        SELECT coalesce(max(pos + octet_length(text)), 0) + octet_length(d.log) AS bytes,
+          substring(convert_to(coalesce(string_agg(text, '' ORDER BY pos), '') || d.log, 'UTF8') FROM ${start}::int - coalesce(min(pos), 0) + 1) AS tail
+        FROM deployment_log_chunks WHERE deployment_id = d.id
+          -- ab dem Stück, in dem start liegt
+          AND pos >= coalesce((SELECT max(pos) FROM deployment_log_chunks WHERE deployment_id = d.id AND pos <= ${start}::int), 0)) l
+      WHERE d.id = ${deploymentId} AND p.user_id = ${userId}`;
+    if (!d) return undefined;
+    const { tail, ...state } = { ...d, url: hideAppUrl() ? null : d.url, from: after };
+    if (d.bytes === after) return { ...state, mark, log: '' };
+    const log = tail.subarray(after - start);
+    // ohne mark wenigstens nicht mitten in einem Zeichen anfangen
+    if (d.bytes > after && (mark ? mark === markOf(tail.subarray(0, after - start)) : (log[0] & 0xc0) !== 0x80)) {
+      return { ...state, mark: markOf(tail), log: log.toString() };
+    }
+  }
+  const d = await getDeployment(userId, deploymentId);
+  if (!d) return undefined;
+  const log = Buffer.from(d.log);
+  return { id: d.id, status: d.status, url: d.url, from: 0, bytes: log.length, mark: markOf(log), log: d.log };
+}
+
+/** Die Replika, die den Deploy ausführt, schickt kein Lebenszeichen mehr. */
+const STALE = () => sql`status = 'building' AND alive_at < now() - interval '2 minutes'`;
+
+type DeployResult = { status: 'done' | 'failed'; sha?: string; url?: string; digest?: string };
+
+/**
+ * Beendet einen Deploy, legt sein Log am Stück in deployments.log ab und gibt zurück, was der Status vorher war. rest: was
+ * nach den Stücken kommt. Zuerst die Zeile sperren, dann die Stücke nehmen: andersherum warteten zwei, die denselben
+ * Deploy beenden, aufeinander.
+ */
+const endDeploy = (id: number, result: DeployResult, rest: string, onlyStale = false): Promise<string | undefined> =>
+  sql.begin(async (tx) => {
+    const [d] = await tx<{ status: string }[]>`SELECT status FROM deployments WHERE id = ${id} ${onlyStale ? sql`AND ${STALE()}` : sql``} FOR UPDATE`;
+    // d.log ist hier leer, ausser eine Replika mit altem Stand hat den Deploy abgebrochen; ihr Satz gehört hinter die Stücke
+    if (d) await tx`WITH c AS (DELETE FROM deployment_log_chunks WHERE deployment_id = ${id} RETURNING pos, text)
+      UPDATE deployments SET status = ${result.status}, digest = ${result.digest ?? null}, url = ${result.url ?? null}, finished_at = now(),
+        log = coalesce((SELECT string_agg(text, '' ORDER BY pos) FROM c), '') || log || ${rest} WHERE id = ${id}`;
+    return d?.status;
+  });
 
 /**
  * Deploys, deren Replika kein Lebenszeichen mehr schickt (Node ausgefallen, Pod hart beendet), als abgebrochen
  * markieren; sonst sperrt der Eintrag "building" das Projekt. Der Build-Job im Cluster läuft eventuell noch fertig.
  */
 export async function failStaleDeploys(): Promise<void> {
-  const rows = await sql<{ id: number }[]>`UPDATE deployments SET status = 'failed', finished_at = now(),
-    log = log || ${'\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n'}
-    WHERE status = 'building' AND alive_at < now() - interval '2 minutes' RETURNING id`;
-  for (const { id } of rows) {
+  for (const { id } of await sql<{ id: number }[]>`SELECT id FROM deployments WHERE ${STALE()}`) {
+    // eine andere Replika war schneller, oder das Lebenszeichen kam doch noch
+    if (!(await endDeploy(id, { status: 'failed' }, '\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n', true))) continue;
     void mailFailedDeploy(id);
     void reportDeploy(id);
   }
@@ -232,9 +298,10 @@ async function waitForTurn(id: number, out: Writable): Promise<void> {
 /**
  * Legt den Deploy an und gibt eine Funktion zurück, die ihn ausführt (für after()). digest: dieses Image statt eines neuen Builds.
  * from.branch: Branch von sha, sofern bekannt. from.setting: was projects.branch war, als sha dazu passte; gilt inzwischen
- * ein anderer Branch, startet nichts (vom Standard-Branch auf dessen Namen ist kein Wechsel).
+ * ein anderer Branch, startet nichts (vom Standard-Branch auf dessen Namen ist kein Wechsel). from.restart: digest ist das
+ * Image dieses Deploys, und er ist noch der letzte geglückte (startRestart).
  */
-export async function startDeploy(user: User, projectId: number, sha?: string, digest?: string, from?: { branch: string | null; setting?: string | null }): Promise<{ id: number; run: () => Promise<void> }> {
+export async function startDeploy(user: User, projectId: number, sha?: string, digest?: string, from?: { branch: string | null; setting?: string | null; restart?: number }): Promise<{ id: number; run: () => Promise<void> }> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   if (await isSuspended(user.id)) throw new Error('Das Konto ist gesperrt');
@@ -254,9 +321,14 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
       if (from?.setting !== undefined && from.setting !== p.branch && from.branch !== p.branch) throw Object.assign(new Error('Das Projekt hat inzwischen einen anderen Branch'), { otherBranch: true });
       const name = from ? from.branch : p.branch;
       const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha) VALUES (${projectId}, ${name}, ${sha ?? null}) RETURNING id`;
+      if (from?.restart) {
+        // endete ein Build, während startRestart das Image prüfte, brächte der Neustart die Version davor zurück
+        const [{ id: latest }] = await tx<{ id: number }[]>`SELECT id FROM deployments WHERE project_id = ${projectId} AND status = 'done' ORDER BY -id LIMIT 1`;
+        if (latest !== from.restart) throw new Error('Inzwischen läuft eine neuere Version, bitte nochmals versuchen');
+      }
       // von Hand gestartet: nimmt den neuesten Commit, ein gemerkter Push ist darin schon enthalten. Zurückgerollt: der
-      // gemerkte Push höbe das gleich wieder auf
-      if (!sha || digest) await tx`UPDATE projects SET pending_sha = NULL, pending_branch = NULL WHERE id = ${projectId}`;
+      // gemerkte Push höbe das gleich wieder auf. Neu gestartet: er bleibt und deployt gleich danach (startPending)
+      if (!sha || (digest && !from?.restart)) await tx`UPDATE projects SET pending_sha = NULL, pending_branch = NULL WHERE id = ${projectId}`;
       return [d.id, p.branch, name, p.replicas] as const;
     });
   } catch (err) {
@@ -276,7 +348,7 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
     run: async () => {
       // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
       if (db) await refreshDbPolicy(user.name, project.name, db, replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
-      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, volume, build, replicas, database }, setting);
+      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, database }, setting);
       const next = await startPending(projectId, built).catch((err) => console.warn(`Gemerkter Push für Projekt ${projectId}: ${(err as Error).message}`));
       if (next) await next.run();
     },
@@ -298,17 +370,39 @@ export async function startRollback(user: User, projectId: number, deploymentId:
   return startDeploy(user, projectId, d.sha, d.digest, { branch: d.branch });
 }
 
+/**
+ * Startet die Version, die gerade läuft, ohne Build neu, mit den Variablen, dem Ordner und der Datenbank von jetzt. Was der
+ * Build schon gelesen hat (buildTimeKeys), ein anderer Branch und die Build-Art gelten erst ab dem nächsten Deploy.
+ */
+export async function startRestart(user: User, projectId: number): Promise<Started> {
+  const [d] = isId(projectId) ? await sql<{ name: string; id: number | null; sha: string; digest: string | null; branch: string | null }[]>`
+    SELECT p.name, d.id, d.sha, d.digest, d.branch FROM projects p
+    LEFT JOIN LATERAL (SELECT id, sha, digest, branch FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
+    WHERE p.id = ${projectId} AND p.user_id = ${user.id}` : [];
+  if (!d) throw new Error('Projekt nicht gefunden');
+  if (!d.id) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
+  if (!d.digest || !(await hasImage(user.name, d.name, d.sha, d.digest))) throw new Error('Das Image der laufenden Version gibt es nicht mehr. „Jetzt deployen“ baut es neu.');
+  return startDeploy(user, projectId, d.sha, d.digest, { branch: d.branch, restart: d.id });
+}
+
 /** Deploys, auf die startRollback jetzt zurückkann; ohne den, der gerade läuft. */
 export async function rollbackTargets(user: User, projectId: number): Promise<number[]> {
   const rows = await sql<{ id: number; name: string; sha: string; digest: string }[]>`
     SELECT max(d.id) AS id, p.name, d.sha, d.digest FROM deployments d JOIN projects p ON p.id = d.project_id
     WHERE p.id = ${projectId} AND p.user_id = ${user.id} AND d.status = 'done' AND d.digest IS NOT NULL
-    GROUP BY p.name, d.sha, d.digest HAVING max(d.id) < (SELECT max(id) FROM deployments WHERE project_id = ${projectId})
+    GROUP BY p.name, d.sha, d.digest HAVING max(d.id) < (SELECT id FROM deployments WHERE project_id = ${projectId} ORDER BY -id LIMIT 1)
     ORDER BY 1 DESC LIMIT 10`;
   const there = await Promise.all(rows.map((r) => hasImage(user.name, r.name, r.sha, r.digest)
     .catch((err) => (console.warn(`Zurückrollen, Projekt ${projectId}: ${(err as Error).message}`), false))));
   return rows.filter((_, i) => there[i]).map((r) => r.id);
 }
+
+/**
+ * Die Zeilen aus listDeployments, auf die es zurückgehen kann, falls zot das Image noch hat (das weiss rollbackTargets).
+ * Pro Commit nur die neueste: das Tag in zot ist der Commit und zeigt auf das zuletzt gebaute Image.
+ */
+export const maybeTargets = (list: Pick<Deployment, 'id' | 'status' | 'sha'>[]): number[] =>
+  list.filter((d, i) => i > 0 && d.status === 'done' && list.findIndex((o) => o.status === 'done' && o.sha === d.sha) === i).map((d) => d.id);
 
 /** Stoppen: Deployment auf 0 Pods, ein Push startet es nicht wieder. Starten: so viele Pods wie die Betriebsart, ein
  * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). */
@@ -511,19 +605,56 @@ export async function unsetEnv(userId: number, projectId: number, key: string): 
   await sql`DELETE FROM project_env e USING projects p WHERE p.id = e.project_id AND p.user_id = ${userId} AND e.project_id = ${projectId} AND e.key = ${key}`;
 }
 
+/**
+ * Log eines laufenden Deploys, jede Sekunde ein Stück. An deployments.log angehängt, schriebe Postgres jedes Mal das ganze
+ * Log neu. Scheitert ein Stück (Datenbank kurz weg), kommt es mit derselben Stelle nochmals, so fehlt nichts und nichts
+ * steht doppelt da. Solange sammelt sich höchstens an, was clipLog (src/deploy.ts) durchlässt, gut 1 MiB pro Container.
+ */
+function deployLog(id: number) {
+  const decoder = new StringDecoder(); // ein Zeichen kann auf zwei Pakete verteilt ankommen
+  let pending = '';
+  let part = ''; // unterwegs oder gescheitert, beginnt bei Byte pos
+  let pos = 0;
+  let building = true;
+  let saving: Promise<void> | undefined;
+  const save = async () => {
+    if (!part) [part, pending] = [pending, ''];
+    if (!part) return;
+    // FOR KEY SHARE: endDeploy kommt ganz davor oder ganz danach, sonst bliebe ein Stück liegen
+    const [d] = await sql`WITH d AS (SELECT id FROM deployments WHERE id = ${id} AND status = 'building' FOR KEY SHARE),
+      neu AS (INSERT INTO deployment_log_chunks (deployment_id, pos, text) SELECT id, ${pos}, ${part} FROM d ON CONFLICT DO NOTHING)
+      SELECT id FROM d`;
+    // gilt schon als abgebrochen, sein Log liegt am Stück da: den Rest hängt end an
+    if (!d) return void (building = false);
+    pos += Buffer.byteLength(part);
+    part = '';
+  };
+  // nacheinander, sonst kann der Log durcheinander geraten
+  const flush = () => saving ??= save().finally(() => { saving = undefined; });
+  const timer = setInterval(() => { if (building) flush().catch(() => {}); }, 1000);
+  return {
+    // Nullzeichen nimmt Postgres nicht an, der Deploy bliebe ohne Ende stehen
+    out: new Writable({ write(chunk, _enc, cb) { pending += decoder.write(chunk).replaceAll('\0', ''); cb(); } }),
+    /** Wie endDeploy. Ist die Datenbank gerade weg, versucht es das weiter: sonst gälte der Deploy als abgebrochen, obwohl die App läuft. */
+    async end(result: DeployResult): Promise<string | undefined> {
+      clearInterval(timer);
+      for (let tries = 1; ; tries++) {
+        try {
+          while (building && (part || pending)) await flush();
+          return await endDeploy(id, result, part + pending);
+        } catch (err) {
+          if (tries === 600) throw err;
+          if (tries === 1) console.warn(`Ende von Deploy #${id} nicht gespeichert, neuer Versuch: ${(err as Error).message}`);
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+    },
+  };
+}
+
 /** Gibt den gebauten Commit zurück, bei einem Fehler nichts. setting: projects.branch beim Start, null = Standard-Branch. */
 async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'limits'>, setting: string | null): Promise<string | undefined> {
-  let pending = '';
-  let chain = Promise.resolve();
-  const flush = () => {
-    // Nullzeichen nimmt Postgres nicht an, der Deploy bliebe ohne Ende stehen
-    const text = pending.replaceAll('\0', '');
-    pending = '';
-    // nacheinander anhängen, sonst kann der Log durcheinander geraten
-    if (text) chain = chain.then(async () => { await sql`UPDATE deployments SET log = log || ${text} WHERE id = ${id}`; });
-  };
-  const out = new Writable({ write(chunk, _enc, cb) { pending += chunk.toString(); cb(); } });
-  const timer = setInterval(flush, 1000);
+  const { out, end } = deployLog(id);
   const beat = setInterval(() => void sql`UPDATE deployments SET alive_at = now() WHERE id = ${id}`.catch(() => {}), 20_000);
   // war die Datenbank länger weg, gilt der Deploy als abgebrochen, und das Projekt kann schon gelöscht sein
   const stillWanted = async () => {
@@ -532,7 +663,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
     // Zurückrollen hängt nicht am Branch
     if (!input.digest && p.branch !== setting && p.branch !== input.branch) throw new Error('Das Projekt wurde inzwischen auf einen anderen Branch umgestellt, darum geht dieser Stand nicht live. Einfach neu deployen.');
   };
-  let result: { status: 'done' | 'failed'; sha?: string; url?: string; digest?: string };
+  let result: DeployResult;
   let room: Awaited<ReturnType<typeof registryRoom>> | undefined;
   let uploaded = 0;
   try {
@@ -573,22 +704,21 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
       }, out)),
     };
   } catch (err) {
-    pending += `\n${FAIL}${(err as Error).message}\n`;
+    out.write(`\n${FAIL}${(err as Error).message}\n`);
     result = { status: 'failed' };
   }
   if (room) await countLostUploads(userId, input.user, room.stored, uploaded).catch((err) => console.error(`Upload von ${input.user} nicht gezählt: ${(err as Error).message}`));
-  clearInterval(timer);
   clearInterval(beat);
-  flush();
-  await chain;
-  const [d] = await sql<{ before: string }[]>`UPDATE deployments d SET status = ${result.status}, digest = ${result.digest ?? null}, url = ${result.url ?? null}, finished_at = now()
-    FROM (SELECT status FROM deployments WHERE id = ${id}) alt WHERE d.id = ${id} RETURNING alt.status AS before`;
+  const before = await end(result);
   // galt er schon als abgebrochen, hat failStaleDeploys gemailt
-  if (result.status === 'failed' && d?.before === 'building') void mailFailedDeploy(id);
+  if (result.status === 'failed' && before === 'building') void mailFailedDeploy(id);
   void reportDeploy(id);
   // ältere als die Liste zeigt (listDeployments): sonst wächst die Datenbank mit jedem Deploy weiter
-  await sql`UPDATE deployments SET log = '' WHERE log <> '' AND project_id = (SELECT project_id FROM deployments WHERE id = ${id})
-    AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY id DESC LIMIT 20) neu)`;
+  const old = () => sql`project_id = (SELECT project_id FROM deployments WHERE id = ${id})
+    AND id < (SELECT min(id) FROM (SELECT id FROM deployments WHERE project_id = (SELECT project_id FROM deployments WHERE id = ${id}) ORDER BY -id LIMIT 20) neu)`;
+  await sql`UPDATE deployments SET log = '' WHERE log <> '' AND ${old()}`;
+  // Stücke bleiben nur liegen, wenn eine Replika mit altem Stand den Deploy abgebrochen hat
+  await sql`DELETE FROM deployment_log_chunks WHERE deployment_id IN (SELECT id FROM deployments WHERE ${old()})`;
   // während des Builds gesperrt: die App ist trotzdem ausgerollt, auch wenn der Deploy scheiterte
   if (await isSuspended(userId)) await scaleApp(input.user, input.project, 0).catch((err) => console.error(`App von gesperrtem Konto ${input.user}/${input.project} läuft noch: ${(err as Error).message}`));
   // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder

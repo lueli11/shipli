@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { acceptInvite, createInvite, userBySession } from './auth.ts';
 import { createProject, removeVolume, setVolume } from './projects.ts';
-import { dailyUsage, delta, folders, parseQuantity, parseSummary, projectOfPod, usage, userSeries } from './metrics.ts';
+import { dailyUsage, delta, folders, parseQuantity, parseSummary, projectOfPod, thin, usage, userSeries, type Point } from './metrics.ts';
 import { quotaManifests, validateLimits, type Limits } from './limits.ts';
 import { crashMessage, quotaMessage, surgeFits } from './deploy.ts';
 import { sql } from './db.ts';
@@ -63,6 +63,53 @@ test('Summary: nur Pods von Usern, Netz als Zuwachs pro Pod', () => {
   const second = parseSummary(summary(250), cap, users, prev);
   assert.equal(second.node.rx, 150);
   assert.deepEqual([second.pods[0].rx, second.pods[0].tx], [150, 300]);
+});
+
+const START = Date.parse('2026-12-01T00:00:00Z');
+const point = (i: number, cpu = 5): Point => ({
+  timestamp: new Date(START + i * 30_000 + (i % 7) * 40).toISOString(), // der Takt der Messung schwankt etwas
+  cpu, memUsedGB: 1 + (i % 10) / 100, memTotalGB: i < 9000 ? 2 : 4, diskUsedGB: 1, diskTotalGB: 5, networkIn: i % 3, networkOut: 0,
+});
+const series = (n: number, cpu?: (i: number) => number) => Array.from({ length: n }, (_, i) => point(i, cpu?.(i)));
+const rising = (p: Point[]) => p.every((x, i) => !i || x.timestamp > p[i - 1].timestamp);
+
+test('Lange Reihen: rund 720 Punkte, jede Spitze und jedes Loch bleibt, der letzte Punkt ist roh', () => {
+  const all = series(20_160, (i) => (i % 1700 === 900 ? 90 : i % 1700 === 1300 ? 0 : 5));
+  const t = thin(all);
+  assert.ok(t.length > 700 && t.length <= 723, String(t.length));
+  assert.equal(t.filter((p) => p.cpu === 90).length, 12);
+  assert.equal(t.filter((p) => p.cpu === 0).length, 12);
+  assert.ok(t.filter((p) => p.cpu === 90).every((p) => p.edge === 'max'));
+  assert.ok(rising(t));
+  assert.deepEqual(t.at(-1), all.at(-1));
+  // die Grenze ändert sich mitten in der Reihe: jeder Punkt trägt die von seiner Zeit
+  const total = new Map(all.map((p) => [p.timestamp, p.memTotalGB]));
+  assert.ok(t.every((p) => p.memTotalGB === total.get(p.timestamp)));
+  assert.equal(thin(series(2880)).at(-1)!.edge, undefined);
+});
+
+test('Kurze Reihen bleiben, wie sie sind', () => {
+  for (const n of [0, 1, 720]) { const all = series(n); assert.equal(thin(all), all); }
+  assert.ok(thin(series(721)).length <= 721);
+});
+
+test('Lücken: nie mehr Punkte als gemessen, die Zeit läuft vorwärts', () => {
+  // App war zwischendurch aus; und eine, die nur alle 5 Minuten einen Wert hat
+  const stopped = series(20_160).filter((_, i) => i < 2000 || (i > 9000 && i < 9500) || i > 19_000);
+  const sparse = series(20_160).filter((_, i) => i % 10 === 0);
+  for (const all of [stopped, sparse]) {
+    const t = thin(all);
+    assert.ok(t.length <= all.length && rising(t), `${all.length} → ${t.length}`);
+    assert.deepEqual(t.at(-1), all.at(-1));
+  }
+  assert.ok(thin(stopped).length < 750);
+});
+
+test('Zusammengefasst wackelt nichts: eine neue Messung ändert nur die Ränder', () => {
+  const all = series(20_161, (i) => (i * 7919) % 100);
+  const [before, now] = [thin(all.slice(0, -1)), thin(all.slice(1))];
+  const old = new Set(before.map((p) => JSON.stringify(p)));
+  assert.ok(now.filter((p) => !old.has(JSON.stringify(p))).length <= 4);
 });
 
 test('Verbrauch pro Tag: CPU-Sekunden und RAM aller Pods eines Users', () => {
@@ -178,4 +225,31 @@ test('User sieht nur die eigenen Messwerte', db, async () => {
   assert.equal((await userSeries(a.id, undefined, 50)).length, 1);
   assert.equal((await userSeries(b.id, undefined, 50)).length, 0);
   assert.equal((await userSeries(a.id, 'blog', 50))[0].cpu, 25); // 250m von 1000m garantiert
+});
+
+test('Diagramm: die letzten Punkte, auch wenn alle Apps seit Tagen stehen', db, async () => {
+  const [a, b] = [await newUser('sa'), await newUser('sb')];
+  const at = (min: number) => new Date(Date.now() - min * 60_000);
+  const row = (min: number, user: number, project: string, cpu: number) => ({ at: at(min), user_id: user, project, pod: `${project}-1-2`, cpu, memory: 0, disk: 0, rx: 0, tx: 0 });
+  const t0 = 3 * 1440; // a steht seit drei Tagen, b läuft noch
+  const rows = Array.from({ length: 12 }, (_, i) => [row(t0 + i, a.id, 'eins', 10 * i), row(i, b.id, 'eins', 500)]).flat();
+  // dieselbe Messrunde in zwei Projekten zählt zusammen
+  rows.push({ ...rows[0], project: 'zwei', cpu: 1000 });
+  await sql`INSERT INTO pod_metrics ${sql(rows)}`;
+  const cpu = async (...q: Parameters<typeof userSeries>) => (await userSeries(...q)).map((p) => p.cpu);
+  // die zehn jüngsten, älteste zuerst; 1000 Millicores garantiert
+  assert.deepEqual(await cpu(a.id, undefined, 10), [9, 8, 7, 6, 5, 4, 3, 2, 1, 100]);
+  assert.deepEqual(await cpu(a.id, 'eins', 10), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+  assert.deepEqual(await cpu(a.id, 'zwei', 10), [100]);
+  assert.deepEqual(await cpu(a.id, 'nie', 10), []);
+  // mit und ohne Einstieg beim letzten Messwert dasselbe
+  assert.deepEqual(await userSeries(a.id, undefined, 2880), await userSeries(a.id, undefined, 20160));
+  assert.equal((await userSeries(a.id, undefined, 2880)).length, 12);
+});
+
+// ohne sie stimmen die Diagramme auch, lesen aber alle Messwerte
+test('Indizes der Messwerte: ein Projekt, ein User, alle Nodes', db, async () => {
+  const defs = (await sql<{ indexdef: string }[]>`SELECT indexdef FROM pg_indexes WHERE tablename IN ('pod_metrics', 'node_metrics')`).map((r) => r.indexdef.replace(/.* USING /, ''));
+  for (const d of ['btree (user_id, project, at)', 'btree (user_id, at)', 'btree (at)']) assert.ok(defs.includes(d), d);
+  assert.equal(defs.filter((d) => d === 'btree (at)').length, 2); // pod_metrics (usage) und node_metrics („Alle Nodes“)
 });

@@ -211,11 +211,34 @@ export function startCollector(): void {
 
 // ---- Abfragen für die Oberfläche. Werte pro Punkt: CPU in %, RAM/Platte in GB, Netz in kB/s (wie die Diagramme von Dokploy).
 
-export type Point = { timestamp: string; cpu: number; memUsedGB: number; memTotalGB: number; diskUsedGB: number; diskTotalGB: number; networkIn: number; networkOut: number };
+export type Point = { timestamp: string; cpu: number; memUsedGB: number; memTotalGB: number; diskUsedGB: number; diskTotalGB: number; networkIn: number; networkOut: number;
+  edge?: 'min' | 'max' }; // zusammengefasst (thin): kleinster oder grösster Wert eines Abschnitts, die Zeit stimmt nur ungefähr
 
 const GB = 2 ** 30;
 const round = (v: number, d = 2) => Math.round(v * 10 ** d) / 10 ** d;
 const points = (n: number) => Math.min(Math.max(Math.trunc(n) || 50, 10), 20_160); // 7 Tage à 30 s
+
+const BUCKETS = 360; // gibt rund 720 Punkte, etwa zwei pro Pixel der Diagramme
+const VALUES = ['cpu', 'memUsedGB', 'diskUsedGB', 'networkIn', 'networkOut'] as const;
+
+/**
+ * Fasst lange Reihen zusammen: pro Zeitabschnitt erst der kleinste, dann der grösste Wert, damit kurze Spitzen sichtbar
+ * bleiben. Die Abschnitte liegen fest auf der Uhr, sonst wackelt das Bild bei jeder Aktualisierung.
+ * Der letzte Punkt bleibt, wie er ist: die Karten zeigen ihn als aktuellen Stand.
+ */
+export function thin(all: Point[]): Point[] {
+  if (all.length <= 2 * BUCKETS) return all;
+  const width = Math.ceil(all.length / BUCKETS) * INTERVAL_MS;
+  const out: Point[] = [];
+  for (const b of Map.groupBy(all.slice(0, -1), (p) => Math.floor(Date.parse(p.timestamp) / width)).values()) {
+    if (b.length < 3) { out.push(...b); continue; } // neben Lücken: nichts zu sparen
+    const lo: Point = { ...b[0], edge: 'min' };
+    const hi: Point = { ...b.at(-1)!, edge: 'max' };
+    for (const p of b) for (const v of VALUES) { lo[v] = Math.min(lo[v], p[v]); hi[v] = Math.max(hi[v], p[v]); }
+    out.push(lo, hi);
+  }
+  return [...out, all.at(-1)!];
+}
 
 /** Admin: ein Node oder alle zusammen. */
 export async function nodeSeries(node: string | undefined, n: number): Promise<Point[]> {
@@ -224,7 +247,7 @@ export async function nodeSeries(node: string | undefined, n: number): Promise<P
       sum(disk) AS disk, sum(disk_total) AS disk_total, sum(rx) AS rx, sum(tx) AS tx
     FROM node_metrics ${node ? sql`WHERE node = ${node}` : sql``}
     GROUP BY at ORDER BY at DESC LIMIT ${points(n)}`;
-  return rows.reverse().map((r) => ({
+  return thin(rows.reverse().map((r) => ({
     timestamp: r.at.toISOString(),
     cpu: round((Number(r.cpu) / Number(r.cpu_total)) * 100, 1),
     memUsedGB: round(Number(r.memory) / GB),
@@ -233,7 +256,7 @@ export async function nodeSeries(node: string | undefined, n: number): Promise<P
     diskTotalGB: round(Number(r.disk_total) / GB),
     networkIn: round(Number(r.rx) / 1024 / (INTERVAL_MS / 1000), 1),
     networkOut: round(Number(r.tx) / 1024 / (INTERVAL_MS / 1000), 1),
-  }));
+  })));
 }
 
 export type NodeInfo = { name: string; cpus: number; memoryGB: number; os: string; kernel: string; arch: string; kubelet: string; ready: boolean; since: string | null };
@@ -260,11 +283,17 @@ export async function userSeries(userId: number, project: string | undefined, n:
     SELECT cpu_limit, memory_limit, storage_limit FROM users WHERE id = ${userId}`;
   if (!u) return [];
   const images = await imageBytesOf(userId, project);
+  const limit = points(n);
+  // stehen alle Apps eines Users seit Tagen, läse Postgres von jetzt an rückwärts die Zeilen aller anderen; darum beim
+  // letzten eigenen Messwert anfangen. Nicht bei 7 Tagen: dort liest es damit je nach Bestand mehr statt weniger
+  const fromLast = limit <= 2880 ? sql`AND at <= (SELECT max(at) FROM pod_metrics WHERE user_id = ${userId})` : sql``;
+  // 7 Tage fest im Text: bei einem Parameter rechnet Postgres nach ein paar Aufrufen mit 10 % der Zeilen, falscher Index
+  const top = limit === 20_160 ? sql`20160` : sql`${limit}`;
   const rows = await sql<{ at: Date; cpu: string; memory: string; disk: string; rx: string; tx: string }[]>`
     SELECT at, sum(cpu) AS cpu, sum(memory) AS memory, sum(disk) AS disk, sum(rx) AS rx, sum(tx) AS tx
-    FROM pod_metrics WHERE user_id = ${userId} ${project ? sql`AND project = ${project}` : sql``}
-    GROUP BY at ORDER BY at DESC LIMIT ${points(n)}`;
-  return rows.reverse().map((r) => ({
+    FROM pod_metrics WHERE user_id = ${userId} ${project ? sql`AND project = ${project}` : fromLast}
+    GROUP BY at ORDER BY at DESC LIMIT ${top}`;
+  return thin(rows.reverse().map((r) => ({
     timestamp: r.at.toISOString(),
     cpu: round((Number(r.cpu) / u.cpu_limit) * 100, 1),
     memUsedGB: round(Number(r.memory) / GB),
@@ -273,7 +302,7 @@ export async function userSeries(userId: number, project: string | undefined, n:
     diskTotalGB: round(u.storage_limit / 1024),
     networkIn: round(Number(r.rx) / 1024 / (INTERVAL_MS / 1000), 1),
     networkOut: round(Number(r.tx) / 1024 / (INTERVAL_MS / 1000), 1),
-  }));
+  })));
 }
 
 export type Folder = { user_id: number; project: string; path: string; used: number; total: number }; // Bytes
@@ -309,7 +338,7 @@ export async function usage(userId?: number): Promise<Usage[]> {
     img AS (
       SELECT p.user_id, sum(d.image_bytes) AS bytes, count(*) AS projects,
         (coalesce(sum(p.volume_mib), 0) + coalesce(sum(db.size_mib * least(p.replicas, 2)), 0))::bigint * 1048576 AS volume FROM projects p
-      LEFT JOIN LATERAL (SELECT image_bytes FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY id DESC LIMIT 1) d ON true
+      LEFT JOIN LATERAL (SELECT image_bytes FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
       LEFT JOIN project_databases db ON db.project_id = p.id
       GROUP BY p.user_id
     ),

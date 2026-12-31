@@ -10,10 +10,17 @@ export const pushSecret = (user: string) => `zot-push-${user}`;
 
 export type Accounts = { htpasswd: string; config: string; passwords: Map<string, string> };
 
+// bcrypt mit 2^4 statt 2^10 Runden, nur für Passwörter in genau der Form, die randomBytes(24) hier und openssl rand -hex 24
+// in infra/env.sh erzeugen. zot rechnet den Hash bei jeder einzelnen Anfrage nach (kein Cache), mit 2^10 sind das etwa
+// 50 ms CPU. Langsam muss ein Hash sein, wenn sich das Passwort erraten lässt; 192 zufällige Bits lassen sich auch mit
+// 2^4 Runden nicht durchprobieren. Alles andere hat jemand von Hand gesetzt (zot-release, zot-puller im Konfig-Ordner)
+// und behält 2^10. Die Passwörter der User sind nicht hier, sondern mit scrypt in src/auth.ts.
+const rounds = (pw: string) => (/^[0-9a-f]{48}$/.test(pw) ? 4 : 10);
+
 /**
  * Baut htpasswd und config.json. Bestehende Passwörter (aus den Push-Secrets) bleiben, und eine Zeile aus dem alten
- * htpasswd wird übernommen, solange sie zum Passwort passt: bcrypt salzt jedes Mal neu, sonst änderte sich das Secret
- * bei jedem Durchlauf und zot lüde jedes Mal neu. purge: gelöschte User, deren Images weg sollen; nur dort darf release löschen.
+ * htpasswd wird übernommen, solange sie zum Passwort und zu rounds() passt: bcrypt salzt jedes Mal neu, sonst änderte sich
+ * das Secret bei jedem Durchlauf und zot lüde jedes Mal neu. purge: gelöschte User, deren Images weg sollen; nur dort darf release löschen.
  */
 export async function buildAccounts(users: string[], known: Map<string, string>, system: { release: string; puller: string }, oldHtpasswd = '', purge: string[] = []): Promise<Accounts> {
   for (const u of users) {
@@ -25,8 +32,9 @@ export async function buildAccounts(users: string[], known: Map<string, string>,
   const all: [string, string][] = [['release', system.release], ['puller', system.puller], ...[...passwords].map(([u, pw]) => [`u-${u}`, pw] as [string, string])];
   const lines: string[] = [];
   for (const [account, pw] of all) {
-    const line = old.get(account);
-    lines.push(line && (await bcrypt.compare(pw, line.slice(account.length + 1))) ? line : `${account}:${await bcrypt.hash(pw, 10)}`);
+    const hash = old.get(account)?.slice(account.length + 1) ?? '';
+    const keep = bcrypt.getRounds(hash) === rounds(pw) && (await bcrypt.compare(pw, hash));
+    lines.push(`${account}:${keep ? hash : await bcrypt.hash(pw, rounds(pw))}`);
   }
   const config = structuredClone(base);
   const repos = config.http.accessControl.repositories as Record<string, { policies: { users: string[]; actions: string[] }[] }>;

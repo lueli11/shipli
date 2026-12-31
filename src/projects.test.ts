@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, resetUserPassword, setBranch, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
@@ -38,12 +38,16 @@ let zotManifest: unknown = { layers: [{ size: 1000 }] };
 // Projekt → Pods und Image, wie es Shipli zuletzt verlangt hat
 const pods = new Map<string, number>();
 const images = new Map<string, string>();
+// Vorlage der Pods und Inhalt der Secrets, wie zuletzt angelegt
+const templates = new Map<string, { metadata: { annotations: Record<string, string> } }>();
+const secrets = new Map<string, Record<string, string>>();
 let jobs = 0;
 // clone scheitert: bei der ersten Abfrage läuft er noch, danach ist er gescheitert und nichts nach ihm startet
 let cloneFails: 'running' | 'terminated' | undefined;
 // was der nächste Build liefert, und Tag → Digest, wie zot es kennt
 let builtDigest = `sha256:${'a'.repeat(64)}`;
 const tags = new Map<string, string>();
+let onHead: (() => Promise<void>) | undefined;
 // Pods der App, und wie viele Abfragen lang der Controller die neue Vorlage noch nicht gesehen hat
 let appPods: unknown[] = [];
 let unobserved = 0;
@@ -66,7 +70,9 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
     const replicas = Array.isArray(patch) ? patch.find((p) => p.path === '/spec/replicas')?.value : patch.spec.replicas;
     if (replicas !== undefined) pods.set(pathname.split('/').at(-1)!, replicas);
     if (!Array.isArray(patch)) images.set(pathname.split('/').at(-1)!, patch.spec.template.spec.containers[0].image);
+    if (!Array.isArray(patch)) templates.set(pathname.split('/').at(-1)!, patch.spec.template);
   }
+  if (req.method === 'PATCH' && pathname.includes('/secrets/') && !body.startsWith('[')) secrets.set(pathname.split('/').at(-1)!, JSON.parse(body).stringData);
   if (req.method === 'PATCH' && pathname.includes('/networkpolicies/')) policies.push(JSON.parse(body));
   if (req.method === 'PATCH' && pathname.includes('/clusters/')) clusterPatches.push([pathname.split('/').slice(-3).join('/'), req.headers['content-type'], JSON.parse(body).spec]);
   const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
@@ -74,6 +80,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   if (pathname === '/metrics') return void res.end(zotMetrics);
   if (pathname === '/v2/') return json({}, 401); // zot ohne Anmeldung: lebt
   if (pathname.startsWith('/v2/') && req.method === 'HEAD') {
+    await onHead?.();
     const digest = tags.get(last);
     return void res.writeHead(digest ? 200 : 404, digest ? { 'Docker-Content-Digest': digest } : {}).end();
   }
@@ -198,6 +205,43 @@ test('Deploy läuft durch, das ganze Log bleibt', db, async () => {
   assert.match(done.log, /geholt[\s\S]*gebaut[\s\S]*Läuft nach/);
 });
 
+test('Vom Log kommt nur, was neu ist; passt der Stand des Browsers nicht mehr, das ganze', db, async () => {
+  const u = await newUser('stueck');
+  const project = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const text = `${'x'.repeat(100)}\n▸ Zürich 🚀\nab`;
+  const all = Buffer.from(text);
+  const [{ id }] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, log) VALUES (${project}, ${text}) RETURNING id`;
+  const since = async (after?: number, mark?: string) => (await getLogSince(u.id, id, after, mark))!;
+  const set = (log: string) => sql`UPDATE deployments SET log = ${log} WHERE id = ${id}`;
+
+  const first = await since();
+  assert.deepEqual(first, { id, status: 'building', url: null, from: 0, bytes: all.length, mark: first.mark, log: text });
+  for (let after = 1; after <= all.length + 1; after++) {
+    const r = await since(after);
+    // hinter dem Ende oder mitten in ü oder 🚀: von vorne
+    const from = after > all.length || (all[after] & 0xc0) === 0x80 ? 0 : after;
+    assert.deepEqual([r.from, r.log, r.bytes], [from, all.subarray(from).toString(), all.length], `after=${after}`);
+  }
+  for (const bad of [NaN, -1, 1.5, 2 ** 31, 1e12, Infinity]) assert.equal((await since(bad)).log, text);
+
+  await sql`UPDATE deployments SET log = log || ' neu', status = 'failed' WHERE id = ${id}`;
+  const second = await since(first.bytes, first.mark);
+  assert.deepEqual([second.from, second.log, second.status], [first.bytes, ' neu', 'failed']);
+  assert.deepEqual(await since(second.bytes, second.mark), { ...second, from: second.bytes, log: '' });
+  // der Stand hängt nur am Log, egal ob er aus einem Stück oder aus dem ganzen Log kommt
+  assert.equal((await since()).mark, second.mark);
+
+  // das Umschalten der Datenbank verlor „ neu“, danach kam anderes dazu: gleich viele Bytes davor, anderer Inhalt
+  await set(`${text} und noch mehr`);
+  const healed = await since(second.bytes, second.mark);
+  assert.deepEqual([healed.from, healed.log], [0, `${text} und noch mehr`]);
+  await set('');
+  assert.deepEqual(await since(second.bytes, second.mark), { ...healed, bytes: 0, mark: (await since()).mark, log: '' });
+
+  assert.equal((await getDeploymentState(u.id, id))!.status, 'failed');
+  assert.ok(!('log' in (await getDeploymentState(u.id, id))!));
+});
+
 test('Scheitert schon das Holen (z. B. Dockerfile fehlt), endet der Deploy sofort und belegt keinen Platz', { ...db, timeout: 20_000 }, async () => {
   const u = await newUser('clone');
   const id = await createProject(u, 'clone', 'https://github.com/lueli11/webseite');
@@ -227,6 +271,27 @@ async function deployed(u: User, id: number, c: string, digest = c) {
   assert.equal(done.status, 'done', done.log);
   return d.id;
 }
+
+test('Der letzte Deploy ist der mit der höchsten Nummer, und der Index dafür passt zu ORDER BY -id', db, async () => {
+  const u = await newUser('neuester');
+  const [id, never] = [await createProject(u, 'alt', 'https://github.com/lueli11/webseite'), await createProject(u, 'nie', 'https://github.com/lueli11/webseite')];
+  // nach einem Failover kann die Uhr der Datenbank zurückspringen: created_at zählt nicht
+  const add = async (status: string, url: string | null, hour: number) => (await sql<{ id: number }[]>`
+    INSERT INTO deployments (project_id, status, url, created_at) VALUES (${id}, ${status}, ${url}, now() - ${hour} * interval '1 hour') RETURNING id`)[0].id;
+  const ids = [await add('done', 'https://eins.example.com', 1), await add('done', 'https://zwei.example.com', 3), await add('failed', null, 2)];
+  const seen = Object.fromEntries((await listProjects(u.id)).map((p) => [p.name, [p.deployment_id, p.status, p.live]]));
+  assert.deepEqual(seen, { alt: [ids[2], 'failed', 'https://zwei.example.com'], nie: [null, null, null] });
+  assert.equal((await getProject(u.id, id))!.url, 'https://zwei.example.com');
+  assert.equal((await getProject(u.id, never))!.url, null);
+  assert.deepEqual((await listDeployments(u.id, id)).map((d) => d.id), ids.toReversed());
+
+  // die Testtabelle ist klein, da läse Postgres sie auch mit passendem Index ganz
+  const plan = await sql.begin(async (tx) => {
+    await tx`SET LOCAL enable_seqscan = off`;
+    return tx<{ 'QUERY PLAN': string }[]>`EXPLAIN SELECT id FROM deployments WHERE project_id = ${id} ORDER BY -id LIMIT 1`;
+  });
+  assert.match(plan.map((r) => r['QUERY PLAN']).join('\n'), /^Limit.*\n +->  Index Scan using deployments_latest/);
+});
 
 test('Zurückrollen startet das Image von damals ohne Build, als eigener Eintrag', db, async () => {
   const u = await newUser('zurueck');
@@ -483,6 +548,78 @@ test('Zurückrollen auf den Deploy eines anderen Branches: geht, das Projekt beh
   await sql`UPDATE deployments SET status = 'failed' WHERE project_id = ${id} AND status = 'building'`;
 });
 
+test('Neustart ohne Build: gleiches Image, neue Variablen, auch wenn sich Branch und Build-Art geändert haben', db, async () => {
+  const u = await newUser('restart');
+  const repo = `lueli11/${u.name}`;
+  const id = await createProject(u, 'restart', `https://github.com/${repo}`, 1, 'main');
+  await assert.rejects(startRestart(u, id), /läuft noch nicht, zuerst deployen/);
+  await setEnv(u.id, id, 'MODE', 'alt');
+  await deployed(u, id, '1');
+  const [image, before] = [images.get('restart'), jobs];
+  const restart = () => templates.get('restart')!.metadata.annotations['shipli/restart'];
+  assert.equal(restart(), undefined);
+
+  await setEnv(u.id, id, 'MODE', 'neu');
+  await setBranch(u.id, id, 'dev');
+  await setBuild(u.id, id, { type: 'dockerfile', file: 'Dockerfile', context: '.' });
+  // voller Speicher und ein gescheiterter Deploy dazwischen halten ihn nicht auf, und dessen Commit startet nicht
+  await sql`UPDATE deployments SET image_bytes = ${2 ** 50} WHERE project_id = ${id}`;
+  await sql`INSERT INTO deployments (project_id, status, sha) VALUES (${id}, 'failed', ${'2'.repeat(40)})`;
+  const r = await startRestart(u, id);
+  await assert.rejects(startRestart(u, id), /läuft schon ein Build/);
+  await setBranch(u.id, id, 'release/1.0');
+  await r.run();
+  const d = (await getDeployment(u.id, r.id))!;
+  assert.deepEqual([d.status, d.sha, d.branch], ['done', '1'.repeat(40), 'main'], d.log);
+  assert.match(d.log, /▸ Neustart ohne Build, App starten[\s\S]*Läuft nach/);
+  assert.doesNotMatch(d.log, /Zurück/);
+  assert.deepEqual([jobs, images.get('restart'), secrets.get('restart-env')], [before, image, { MODE: 'neu' }]);
+  assert.equal(restart(), String(r.id));
+  assert.equal((await getProject(u.id, id))!.branch, 'release/1.0');
+
+  // ohne geänderte Variablen ist nur diese Angabe anders, sonst liefen die Pods einfach weiter; ein Neustart startet ein gestopptes Projekt
+  await setStopped(u, id, true);
+  assert.equal(pods.get('restart'), 0);
+  const again = await startRestart(u, id);
+  await again.run();
+  assert.deepEqual([restart(), pods.get('restart'), (await getProject(u.id, id))!.stopped], [String(again.id), 1, false]);
+  await sql`UPDATE users SET suspended_at = now() WHERE id = ${u.id}`;
+  await assert.rejects(startRestart(u, id), /gesperrt/);
+});
+
+test('Neustart ohne Build: ein gemerkter Push geht nicht verloren', db, async () => {
+  const u = await newUser('gemerkt');
+  const id = await createProject(u, 'gemerkt', `https://github.com/lueli11/${u.name}`);
+  await deployed(u, id, '1');
+  const before = jobs;
+  // liegt hier, wenn die Replika mitten im Build davor starb
+  await sql`UPDATE projects SET pending_sha = ${'2'.repeat(40)}, pending_branch = 'main' WHERE id = ${id}`;
+  await (await startRestart(u, id)).run();
+  assert.deepEqual((await listDeployments(u.id, id)).map((d) => [d.sha![0], d.status]), [['2', 'done'], ['1', 'done'], ['1', 'done']]);
+  assert.equal(jobs, before + 1);
+});
+
+test('Neustart ohne Build: nur solange das Image da ist, und nie auf eine ältere Version', db, async () => {
+  const u = await newUser('image');
+  const id = await createProject(u, 'image', 'https://github.com/lueli11/webseite');
+  await deployed(u, id, '1');
+  // während der Prüfung des Images endet ein Build
+  onHead = async () => {
+    onHead = undefined;
+    await sql`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${id}, 'done', ${'2'.repeat(40)}, ${`sha256:${'2'.repeat(64)}`})`;
+  };
+  await assert.rejects(startRestart(u, id), /neuere Version/);
+  assert.equal((await listDeployments(u.id, id)).length, 2, 'kein Eintrag, der das Projekt sperrt');
+  tags.delete('2'.repeat(40));
+  await assert.rejects(startRestart(u, id), /gibt es nicht mehr.*Jetzt deployen/, 'aufgeräumt');
+  // derselbe Commit nochmals gebaut, aber nicht gestartet: der Tag zeigt auf das neue Image
+  tags.set('2'.repeat(40), `sha256:${'e'.repeat(64)}`);
+  await assert.rejects(startRestart(u, id), /gibt es nicht mehr/);
+  tags.set('2'.repeat(40), `sha256:${'2'.repeat(64)}`);
+  await sql`UPDATE deployments SET digest = NULL WHERE project_id = ${id}`; // aus der Zeit vor den Digests
+  await assert.rejects(startRestart(u, id), /gibt es nicht mehr/);
+});
+
 test('Zurückrollen nur auf eigene, geglückte Deploys, deren Image es noch gibt', db, async () => {
   const [u, other] = [await newUser('ziel'), await newUser('fremd')];
   const id = await createProject(u, 'ziel', 'https://github.com/lueli11/webseite');
@@ -501,10 +638,22 @@ test('Zurückrollen nur auf eigene, geglückte Deploys, deren Image es noch gibt
   const [{ id: failed }] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${id}, 'failed', ${'6'.repeat(40)}, ${`sha256:${'6'.repeat(64)}`}) RETURNING id`;
   await assert.rejects(startRollback(u, id, failed), /nicht gefunden/);
   // der letzte Deploy ist gescheitert: dann geht es auch auf den davor zurück, der vielleicht noch läuft
-  assert.equal((await rollbackTargets(u, id)).length, 2);
+  const targets = await rollbackTargets(u, id);
+  assert.equal(targets.length, 2);
+  // die Seite hält den Knöpfen schon Platz frei, bevor zot antwortet: keiner darf fehlen
+  const maybe = maybeTargets(await listDeployments(u.id, id));
+  assert.ok(targets.every((d) => maybe.includes(d)), `${targets} in ${maybe}`);
 
   await sql`UPDATE users SET suspended_at = now() WHERE id = ${u.id}`;
   await assert.rejects(startRollback(u, id, da), /gesperrt/);
+});
+
+test('Platz für den Knopf hat pro Commit nur der neueste geglückte Deploy, nicht der letzte', () => {
+  const list = [['c', 'done'], ['b', 'failed'], ['c', 'done'], ['b', 'done'], ['a', 'done'], ['b', 'done'], [null, 'building']] as const;
+  const rows = list.map(([sha, status], i) => ({ id: 100 - i, sha, status }));
+  assert.deepEqual(maybeTargets(rows), [97, 96]);
+  assert.deepEqual(maybeTargets(rows.slice(1)), [98, 97, 96], 'der letzte ist gescheitert: auch zurück auf den davor');
+  assert.deepEqual(maybeTargets([]), []);
 });
 
 // nach einem gescheiterten Deploy läuft der Pod der alten Version oft noch, und Zurückrollen trifft genau auf ihn
@@ -525,6 +674,11 @@ test('Zurückrollen: ein früherer Neustart des laufenden Pods gilt nicht als Ab
       await d.run();
       assert.equal((await getDeployment(u.id, d.id))!.status, status);
     }
+    // Neustart, weil die App abstürzt: ihr alter Pod hat dasselbe Image und dieselben Variablen, zählt aber nicht
+    [appPods, unobserved] = [[pod(false)], 1];
+    const d = await startRestart(u, id);
+    await d.run();
+    assert.equal((await getDeployment(u.id, d.id))!.status, 'done');
   } finally {
     [appPods, unobserved] = [[], 0];
   }
@@ -659,6 +813,8 @@ test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine 
     }
 
     await (await startRollback(u, one, first.id)).run();
+    assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
+    await (await startRestart(u, one)).run();
     assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
     // ein später Versuch des ersten Deploys überschreibt den neueren desselben Commits nicht
     await reportDeploy(first.id);
@@ -942,14 +1098,153 @@ test('Build-Log: Anfang und Ende bleiben, ein endloses Log füllt die Datenbank 
   assert.match(done.log, /letzte Zeile mit der Ursache\n[\s\S]*Läuft nach/);
 });
 
+/** Sperrt die Zeile dieses Deploys und trennt die erste Verbindung, die darauf wartet, wie beim Umschalten der Datenbank. */
+const cutOff = (id: number, ending = false) => sql.begin(async (tx) => {
+  // FOR KEY SHARE hält nur das Beenden auf, nicht die Stücke des Logs
+  const [{ pid }] = await tx<{ pid: number }[]>`SELECT pg_backend_pid() AS pid FROM deployments WHERE id = ${id} ${ending ? sql`FOR KEY SHARE` : sql`FOR UPDATE`}`;
+  for (const until = Date.now() + 10_000; Date.now() < until; await new Promise((r) => setTimeout(r, 20))) {
+    if ((await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))`).length) return true;
+  }
+  return false;
+});
+
+// ein gescheitertes Anhängen beendete das Log und liess den Deploy auf „building“ stehen, obwohl die App lief
+test('Datenbank während des Builds und am Ende kurz weg: das Log bleibt ganz und der Deploy wird fertig', { ...db, timeout: 60_000 }, async () => {
+  const u = await newUser('ausfall');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const d = await startDeploy(u, id, sha);
+  const cut: Promise<boolean>[] = [];
+  buildLog = async (res) => {
+    res.write('eins\n');
+    cut.push(cutOff(d.id));
+    await cut[0];
+    res.end('zwei\n');
+    cut.push(cutOff(d.id, true));
+  };
+  try {
+    await d.run();
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+  }
+  assert.deepEqual(await Promise.all(cut), [true, true]);
+  const done = (await getDeployment(u.id, d.id))!;
+  assert.equal(done.status, 'done', done.log);
+  assert.match(done.log, /^▸ Commit [^]*geholt\n[^]*Image bauen\neins\nzwei\n[^]*Läuft nach/);
+  assert.equal(done.log.match(/^(eins|zwei|.*Läuft nach.*)$/gm)!.length, 3, done.log);
+  assert.equal((await sql`SELECT 1 FROM deployment_log_chunks WHERE deployment_id = ${d.id}`).length, 0);
+});
+
+test('Umlaute im Build-Log bleiben ganz, auch wenn ein Paket mitten im Zeichen endet', db, async () => {
+  const u = await newUser('umlaut');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  buildLog = async (res) => {
+    for (const byte of Buffer.from('Größe ✓\n')) {
+      res.write(Buffer.from([byte]));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    res.end();
+  };
+  const d = await startDeploy(u, id, sha);
+  try {
+    await d.run();
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+  }
+  assert.match((await getDeployment(u.id, d.id))!.log, /\nGröße ✓\n/);
+});
+
+test('Als abgebrochen markiert, obwohl der Deploy noch läuft: nichts vom Log fehlt, die Reihenfolge stimmt', db, async () => {
+  const u = await newUser('lebt');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const chunks = async (d: number) => (await sql`SELECT 1 FROM deployment_log_chunks WHERE deployment_id = ${d}`).length;
+  // so macht es eine Replika von vor deployment_log_chunks; die Stücke bleiben liegen
+  const old = (d: number) => sql`UPDATE deployments SET status = 'failed', finished_at = now(), log = log || ${'\nAbgebrochen: alt\n'} WHERE id = ${d}`;
+  for (const [mark, left] of [[failStaleDeploys, 0], [old, 1]] as const) {
+    const d = await startDeploy(u, id, sha);
+    let seen = '';
+    buildLog = async (res) => {
+      res.write('davor\n');
+      while (!(await getDeployment(u.id, d.id))!.log.includes('davor')) await new Promise((r) => setTimeout(r, 50));
+      await sql`UPDATE deployments SET alive_at = now() - interval '3 minutes' WHERE id = ${d.id}`;
+      await mark(d.id);
+      assert.equal(Math.min(1, await chunks(d.id)), left);
+      seen = (await getDeployment(u.id, d.id))!.log;
+      res.end('danach\n');
+    };
+    try {
+      await d.run();
+    } finally {
+      buildLog = (res) => void res.end('gebaut\n');
+    }
+    assert.match(seen, /^▸ Commit [^]*\ndavor\n\nAbgebrochen: .*\n$/);
+    const { status, log } = (await getDeployment(u.id, d.id))!;
+    assert.deepEqual([status, log.startsWith(seen), await chunks(d.id)], ['failed', true, 0], log);
+    assert.match(log.slice(seen.length), /^danach\n[^]*\n✖ Der Deploy wurde inzwischen abgebrochen\n$/);
+  }
+});
+
+test('Log ab einem Byte: aus den Stücken, am Stück und beides gemischt gleich', db, async () => {
+  const u = await newUser('byte');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const all = Buffer.from('▸ Größe\nzwei ✓\ndrei\n');
+  const parts = ['▸ Grö', 'ße\nzwei ', '✓\n', 'drei\n'];
+  for (const n of [0, 2, 4]) {
+    const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, log) VALUES (${id}, 'failed', ${parts.slice(n).join('')}) RETURNING id`;
+    for (let i = 0; i < n; i++) await sql`INSERT INTO deployment_log_chunks VALUES (${d.id}, ${Buffer.byteLength(parts.slice(0, i).join(''))}, ${parts[i]})`;
+    assert.equal((await getDeployment(u.id, d.id))!.log, all.toString());
+    for (let after = 0; after <= all.length + 1; after++) {
+      const r = (await getLogSince(u.id, d.id, after))!;
+      // hinter dem Ende oder mitten in einem Zeichen: von vorne
+      const from = after > all.length || (all[after] & 0xc0) === 0x80 ? 0 : after;
+      assert.deepEqual([r.from, r.bytes, r.log], [from, all.length, all.subarray(from).toString()], `${n} Stücke, ab ${after}`);
+    }
+  }
+});
+
+test('Live-Log eines laufenden Builds: jede Antwort bringt nur das Neue, auch wenn das Log am Ende umzieht', db, async () => {
+  const u = await newUser('live');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const d = await startDeploy(u, id, sha);
+  buildLog = async (res) => {
+    for (let i = 0; i < 4; i++) {
+      res.write(`Zeile ${i} mit Ü und 🚀, länger als die Marke von 64 Bytes: ${'ü'.repeat(60)}\n`);
+      await new Promise((r) => setTimeout(r, 1100)); // ein Stück pro Sekunde
+    }
+    res.end();
+  };
+  const run = d.run();
+  let seen = '';
+  const lengths: number[] = [];
+  try {
+    for (let last = { status: 'building', bytes: 0, mark: '' }; last.status === 'building'; await new Promise((r) => setTimeout(r, 100))) {
+      const r = (await getLogSince(u.id, d.id, last.bytes, last.mark))!;
+      assert.equal(r.from, last.bytes, 'das ganze Log kam nochmals');
+      seen += r.log;
+      if (r.log) lengths.push(r.log.length);
+      last = r;
+    }
+    await run;
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+  }
+  const { status, log } = (await getDeployment(u.id, d.id))!;
+  assert.equal(status, 'done', log);
+  assert.equal(seen, log);
+  assert.ok(lengths.length >= 4, `nur ${lengths.length} Stücke`);
+  assert.equal((await sql`SELECT 1 FROM deployment_log_chunks WHERE deployment_id = ${d.id}`).length, 0);
+});
+
 test('Logs alter Deploys werden geleert, die 20 neuesten bleiben', db, async () => {
   const u = await newUser('alt');
   const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
   buildLog = (res) => void res.end('gebaut\n');
-  await sql`INSERT INTO deployments (project_id, status, log) SELECT ${id}, 'done', 'altes Log' FROM generate_series(1, 22)`;
+  // Stücke eines fertigen Deploys gibt es nur, wenn eine Replika mit altem Stand ihn abgebrochen hat
+  await sql`WITH d AS (INSERT INTO deployments (project_id, status, log) SELECT ${id}, 'done', 'altes Log' FROM generate_series(1, 22) RETURNING id)
+    INSERT INTO deployment_log_chunks SELECT id, 0, 'Stück' FROM d`;
   await (await startDeploy(u, id, sha)).run();
-  const logs = await sql<{ log: string }[]>`SELECT log FROM deployments WHERE project_id = ${id} ORDER BY id DESC`;
+  const logs = await sql<{ log: string; chunks: number }[]>`SELECT log, (SELECT count(*)::int FROM deployment_log_chunks WHERE deployment_id = d.id) AS chunks FROM deployments d WHERE project_id = ${id} ORDER BY id DESC`;
   assert.deepEqual(logs.map((l) => l.log.length > 0), logs.map((_, i) => i < 20));
+  assert.deepEqual(logs.map((l) => l.chunks), logs.map((_, i) => (i > 0 && i < 20 ? 1 : 0)));
 });
 
 test('Variablen eines Projekts: zusammen höchstens 1 MiB, auch bei gleichzeitigen Anfragen', db, async () => {

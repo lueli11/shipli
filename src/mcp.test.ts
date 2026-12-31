@@ -138,7 +138,7 @@ test('Genau diese Tools, kein Löschen', db, async () => {
   const { tools } = JSON.parse((await rpc(token, 'tools/list')).body).result;
   assert.deepEqual(tools.map((t: { name: string }) => t.name).sort(), [
     'add_domain', 'create_database', 'create_project', 'deploy', 'get_build_log', 'get_database_status', 'get_deploy_status', 'get_domain_status', 'get_project', 'get_runtime_log',
-    'list_deploys', 'list_projects', 'list_repos', 'rollback', 'set_branch', 'set_build', 'set_copies', 'set_database_env', 'set_env', 'set_envs', 'set_google_verification', 'set_primary_domain', 'start_project', 'stop_project', 'unset_env',
+    'list_deploys', 'list_projects', 'list_repos', 'restart', 'rollback', 'set_branch', 'set_build', 'set_copies', 'set_database_env', 'set_env', 'set_envs', 'set_google_verification', 'set_primary_domain', 'start_project', 'stop_project', 'unset_env',
   ]);
   assert.ok(!tools.some((t: { name: string; description: string }) => /delete|remove/i.test(t.name)));
 });
@@ -150,7 +150,7 @@ test('Hinweise für den Client: was nur liest, was Laufendes ändert, was nach a
   for (const t of tools) assert.deepEqual(Object.keys(t.annotations).sort(), ['destructiveHint', 'openWorldHint', 'readOnlyHint'], t.name);
   assert.deepEqual(having('readOnlyHint'), ['get_build_log', 'get_database_status', 'get_deploy_status', 'get_project', 'get_runtime_log', 'list_deploys', 'list_projects', 'list_repos']);
   assert.deepEqual(having('destructiveHint'), [
-    'create_database', 'deploy', 'rollback', 'set_branch', 'set_build', 'set_copies', 'set_database_env', 'set_env', 'set_envs', 'set_google_verification', 'set_primary_domain', 'stop_project', 'unset_env',
+    'create_database', 'deploy', 'restart', 'rollback', 'set_branch', 'set_build', 'set_copies', 'set_database_env', 'set_env', 'set_envs', 'set_google_verification', 'set_primary_domain', 'stop_project', 'unset_env',
   ]);
   assert.deepEqual(having('openWorldHint'), [
     'add_domain', 'deploy', 'get_build_log', 'get_deploy_status', 'get_domain_status', 'get_runtime_log', 'list_repos', 'set_google_verification', 'set_primary_domain',
@@ -192,6 +192,7 @@ test('User A sieht und ändert keine Projekte von B', db, async () => {
     ['unset_env', { project_id: bProject, key: 'B_KEY' }],
     ['deploy', { project_id: bProject }],
     ['list_deploys', { project_id: bProject }],
+    ['restart', { project_id: bProject }],
     ['rollback', { project_id: bProject, deployment_id: bDeploy.id }],
     ['set_branch', { project_id: bProject, branch: 'main' }],
     ['stop_project', { project_id: bProject }],
@@ -341,7 +342,39 @@ test('Zurückrollen: die Liste zeigt, wohin es geht, und rollback startet genau 
     assert.ok(!r.error, r.text);
     assert.equal(started.length, before + 1);
     assert.ok(JSON.parse(r.text).deployment_id > now);
+    assert.match((await call(token, 'restart', { project_id })).text, /build is already running/);
   } finally {
+    delete process.env.SHIPLI_REGISTRY_API;
+    zot.close();
+  }
+});
+
+test('restart: startet das laufende Image und nennt die Variablen, die schon der Build liest', db, async () => {
+  const { user, token } = await newUser('neustart');
+  const project_id = await createProject(user, 'app', 'https://github.com/heroku/node-js-getting-started');
+  assert.match((await call(token, 'restart', { project_id })).text, /not running yet, deploy it first/);
+  const digest = `sha256:${'a'.repeat(64)}`;
+  const zot = createServer((_req, res) => void res.writeHead(200, { 'Docker-Content-Digest': digest }).end());
+  await new Promise<void>((r) => zot.listen(0, '127.0.0.1', r));
+  process.env.SHIPLI_REGISTRY_API = `http://127.0.0.1:${(zot.address() as AddressInfo).port}`;
+  const restart = async () => {
+    await sql`UPDATE deployments SET status = 'done', sha = ${'1'.repeat(40)}, digest = ${digest} WHERE project_id = ${project_id}`;
+    const before = started.length;
+    const r = await call(token, 'restart', { project_id });
+    assert.ok(!r.error, r.text);
+    assert.equal(started.length, before + 1);
+    return JSON.parse(r.text);
+  };
+  try {
+    await sql`INSERT INTO deployments (project_id) VALUES (${project_id})`;
+    assert.match((await call(token, 'set_env', { project_id, key: 'MODE', value: 'geheim' })).text, /or with restart/);
+    assert.deepEqual(Object.keys(await restart()), ['deployment_id', 'status']);
+    await call(token, 'set_env', { project_id, key: 'VITE_API', value: 'geheim' });
+    assert.match((await restart()).note, /use deploy: VITE_API$/);
+    await setBuild(user.id, project_id, { type: 'dockerfile', file: 'Dockerfile', context: '.' });
+    assert.match((await restart()).note, /Dockerfile.*use deploy: MODE, VITE_API$/);
+  } finally {
+    await sql`UPDATE deployments SET status = 'failed' WHERE project_id = ${project_id} AND status = 'building'`;
     delete process.env.SHIPLI_REGISTRY_API;
     zot.close();
   }

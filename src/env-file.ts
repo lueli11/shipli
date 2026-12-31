@@ -9,6 +9,12 @@ export function validateEnvKey(key: string): void {
   if (RESERVED_ENV.has(key)) throw new Error(`Variable "${key}" setzt Shipli selbst`);
 }
 
+// Railpack selbst und die Präfixe, deren Werte die Frameworks beim Build fest in den Code schreiben
+const BUILD_ENV = /^(RAILPACK|NEXT_PUBLIC|VITE|PUBLIC|REACT_APP|VUE_APP|GATSBY|EXPO_PUBLIC)_/;
+
+/** Variablen, die sicher schon der Build liest: ein Neustart ohne Build ändert an ihnen nichts. Ein Dockerfile bekommt alle als ARG. */
+export const buildTimeKeys = (keys: string[], dockerfile: boolean): string[] => (dockerfile ? keys : keys.filter((k) => BUILD_ENV.test(k)));
+
 const ESCAPES: Record<string, string> = { n: '\n', r: '\r', '"': '"', '\\': '\\' };
 
 /**

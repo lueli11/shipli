@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseEnvFile } from './env-file.ts';
+import { buildTimeKeys, parseEnvFile } from './env-file.ts';
 
 const env = (text: string) => parseEnvFile(text).env;
 
@@ -33,4 +33,10 @@ test('.env: präparierter Text hält den Server nicht an', () => {
     try { parseEnvFile(text); } catch { /* egal, nur schnell */ }
   }
   assert.ok(performance.now() - start < 1000, `${Math.round(performance.now() - start)} ms`);
+});
+
+test('Variablen für den Build: bekannte Präfixe, mit Dockerfile alle', () => {
+  const keys = ['API_KEY', 'MY_VITE_X', 'NEXT_PUBLIC_API', 'NEXT_TELEMETRY', 'PUBLIC_URL', 'RAILPACK_NODE_VERSION', 'VITE_API'];
+  assert.deepEqual(buildTimeKeys(keys, false), ['NEXT_PUBLIC_API', 'PUBLIC_URL', 'RAILPACK_NODE_VERSION', 'VITE_API']);
+  assert.deepEqual(buildTimeKeys(keys, true), keys);
 });

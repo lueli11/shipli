@@ -1,5 +1,5 @@
 import { Suspense } from 'react';
-import { githubApp, listRepos, type Repo } from '../src/github.ts';
+import { githubApp, listRepos, type GithubApp, type Repo } from '../src/github.ts';
 import { listProjects } from '../src/projects.ts';
 import { createProjectAction } from './actions.ts';
 import { requireUser } from './session.ts';
@@ -12,21 +12,33 @@ import { GithubIcon } from './github-icon.tsx';
 import { Submit } from './submit.tsx';
 import { getT } from './i18n.ts';
 
-
-export default async function Home({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
+/** Repo und Branch für ein neues Projekt. Mit GitHub wartet es auf die Liste (eine Anfrage je 100 Repos), ohne Liste tippt der User die Adresse. */
+async function Repos({ app }: { app?: GithubApp }) {
   const t = await getT();
-  const user = await requireUser();
-  const { error } = await searchParams;
-  const [projects, app] = await Promise.all([listProjects(user.id), githubApp(user.id)]);
   let repos: Repo[] = [];
-  let repoError = '';
+  let error = '';
   if (app?.installation_id) {
     try {
       repos = await listRepos(app);
     } catch (err) {
-      repoError = (err as Error).message;
+      error = (err as Error).message;
     }
   }
+  if (repos.length > 0) return <RepoFields repos={repos.map(({ url, fullName, private: isPrivate }) => ({ url, fullName, private: isPrivate }))} />;
+  return (
+    <>
+      {error && <div className="order-first -mb-3 w-full"><ErrorBox error={error} /></div>}
+      <label className="field min-w-56 flex-[2]"><span>{t('Öffentliches GitHub-Repo')}</span><input name="repo" type="url" placeholder="https://github.com/user/repo" required /></label>
+      <BranchField repo="" connected={false} />
+    </>
+  );
+}
+
+export default async function Home({ searchParams }: { searchParams: Promise<{ error?: string; nojs?: string }> }) {
+  const t = await getT();
+  const user = await requireUser();
+  const { error, nojs } = await searchParams;
+  const [projects, app] = await Promise.all([listProjects(user.id), githubApp(user.id)]);
   return (
     <main>
       <PageHead icon="projects" color="var(--t-projects)" title={t('Projekte')} question={t('Was läuft gerade?')} />
@@ -56,15 +68,21 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ e
 
       <section id="neu" className="card rise mt-8 p-5" style={{ ['--i' as string]: projects.length + 1 }}>
         <h2 className="label mb-4">{t('Neues Projekt')}</h2>
-        <ErrorBox error={error || repoError} />
+        <ErrorBox error={error} />
         <form action={createProjectAction} className="flex flex-wrap items-end gap-3">
           <label className="field min-w-44 flex-1"><span>Name</span><input name="name" placeholder={t('Meine Seite')} required /></label>
-          {repos.length > 0 ? (
-            <RepoFields repos={repos.map(({ url, fullName, private: isPrivate }) => ({ url, fullName, private: isPrivate }))} />
-          ) : <>
-            <label className="field min-w-56 flex-[2]"><span>{t('Öffentliches GitHub-Repo')}</span><input name="repo" type="url" placeholder="https://github.com/user/repo" required /></label>
-            <BranchField repo="" connected={false} />
-          </>}
+          {app?.installation_id && !nojs ? (
+            // Kein Adressfeld als Platzhalter: die Liste würde Getipptes durch ihr erstes Repo ersetzen. required ohne Auswahl
+            // hält das Absenden zurück. key: nach einem Fehler steht er sofort da, sonst wartete auch die Meldung auf GitHub
+            <Suspense key={error} fallback={<>
+              <label className="field min-w-56 flex-[2]"><span>Repo</span><select name="repo" required aria-busy><option value="">{t('Lädt …')}</option></select></label>
+              <BranchField repo="" connected />
+              {/* erst ein Skript setzt die Liste ein; ohne wartet die ganze Seite auf sie */}
+              <noscript><a className="link" href="/?nojs=1#neu">{t('Ohne JavaScript weiter')}</a></noscript>
+            </>}>
+              <Repos app={app} />
+            </Suspense>
+          ) : <Repos app={app} />}
           <label className="field w-48"><span>{t('Betriebsart')}</span>
             <select name="mode" defaultValue="single">
               <option value="single">{t('Einzeln (1 Kopie)')}</option>

@@ -23,6 +23,30 @@ test('zot-Konten: Rechte pro User, Passwörter bleiben, htpasswd stabil', async 
   assert.ok(!removed.htpasswd.includes('u-nino') && !JSON.parse(removed.config).http.accessControl.repositories['nino/**']);
 });
 
+test('zot-Konten: wenige bcrypt-Runden nur für zufällige Passwörter, alte Zeilen ziehen genau einmal um', async () => {
+  // release zufällig (openssl rand -hex 24), puller von Hand gesetzt
+  const system = { release: 'ab12'.repeat(12), puller: 'von-hand-gesetzt' };
+  const known = new Map([['nino', 'cd34'.repeat(12)]]);
+  const pws: Record<string, string> = { release: system.release, puller: system.puller, 'u-nino': known.get('nino')! };
+  const hashes = (htpasswd: string) => Object.fromEntries(htpasswd.trim().split('\n').map((l) => l.split(':') as [string, string]));
+  const costs = (htpasswd: string) => Object.fromEntries(Object.entries(hashes(htpasswd)).map(([a, h]) => [a, bcrypt.getRounds(h)]));
+
+  // so sieht es auf einem Server von vorher aus: überall 10
+  const old = Object.entries(pws).map(([a, pw]) => `${a}:${bcrypt.hashSync(pw, 10)}`).join('\n') + '\n';
+  const moved = await buildAccounts(['nino'], known, system, old);
+  assert.deepEqual(costs(moved.htpasswd), { release: 4, puller: 10, 'u-nino': 4 });
+  assert.equal(hashes(moved.htpasswd).puller, hashes(old).puller, 'was bleibt, wird nicht neu gesalzen');
+  for (const [a, h] of Object.entries(hashes(moved.htpasswd))) assert.ok(await bcrypt.compare(pws[a], h), `${a} meldet sich weiter mit demselben Passwort an`);
+  assert.equal(moved.passwords.get('nino'), known.get('nino'));
+  assert.equal((await buildAccounts(['nino'], known, system, moved.htpasswd)).htpasswd, moved.htpasswd, 'danach stabil, sonst lädt zot alle 15 s neu');
+
+  // neu erzeugte Passwörter haben die Form, die rounds() verlangt
+  assert.equal(costs((await buildAccounts(['lea'], new Map(), system)).htpasswd)['u-lea'], 4);
+  // von zufällig auf von Hand gewechselt, oder Müll in der Datei: neu mit 10
+  assert.equal(costs((await buildAccounts([], new Map(), { ...system, release: 'kurz' }, moved.htpasswd)).htpasswd).release, 10);
+  assert.equal(costs((await buildAccounts([], new Map(), system, 'release:kaputt\npuller\n')).htpasswd).release, 4);
+});
+
 test('Images gelöschter User: nur dort darf release löschen, nie bei einem lebenden User', async () => {
   const { config } = await buildAccounts(['nino'], new Map(), system, '', ['weg']);
   const repos = JSON.parse(config).http.accessControl.repositories;

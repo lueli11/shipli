@@ -4,8 +4,9 @@ import { createMcpHandler, isLegacyRequest, McpServer, WebStandardStreamableHTTP
 import { z } from 'zod';
 import { sql } from './db.ts';
 import { clientIp, userByApiToken, type TokenUser } from './auth.ts';
-import { createProject, getDeployment, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, startDeploy, startRollback, unsetEnv } from './projects.ts';
+import { createProject, getDeployment, getDeploymentState, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, startDeploy, startRestart, startRollback, unsetEnv } from './projects.ts';
 import { runtimeLog, STEP } from './deploy.ts';
+import { buildTimeKeys } from './env-file.ts';
 import { createDatabase, databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady, setDatabaseEnv } from './databases.ts';
 import { addDomains, checkDomains, googleFileFromContent, listDomains, normalizeDomain, setGoogleVerification, setPrimaryDomain, withWww, type DomainState } from './domains.ts';
 import { githubApp, listRepos } from './github.ts';
@@ -80,7 +81,7 @@ async function requireProject(user: TokenUser, project: number) {
 
 const envResult = async (user: TokenUser, project: number) => ({
   variables: await listEnvKeys(user.id, project),
-  note: 'Shipli never shows values. Changes take effect with the next deploy.',
+  note: 'Shipli never shows values. Changes take effect with the next deploy, or with restart if only the running app reads them.',
 });
 
 export function mcpServer(user: TokenUser, background: Background): McpServer {
@@ -182,6 +183,19 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     return { deployment_id: deployment.id, status: 'building' };
   }, CHANGE);
 
+  tool('restart', "Restarts the running version within seconds and without a build, with the variables, folder and database as they are now. After set_env, set_envs or unset_env this replaces deploy if only the running app reads the variable. What the build reads still needs deploy: new commits, another branch, build settings, build arguments of a Dockerfile, and variables like NEXT_PUBLIC_*, VITE_* or RAILPACK_*. As with deploy, a folder the user removed is deleted with its data, and a stopped app starts again. Returns a new deployment ID, check with get_deploy_status.", {
+    project_id: projectId,
+  }, async ({ project_id }) => {
+    const deployment = await startRestart(user, project_id);
+    background(deployment.run);
+    const { dockerfile } = await requireProject(user, project_id);
+    const keys = buildTimeKeys(await listEnvKeys(user.id, project_id), !!dockerfile);
+    return {
+      deployment_id: deployment.id, status: 'building',
+      ...(keys.length && { note: `The build reads these variables${dockerfile ? ' (Dockerfile, as build arguments)' : ''}. If you changed one of them, the restart does not apply what the build made of it, use deploy: ${keys.join(', ')}` }),
+    };
+  }, CHANGE);
+
   tool('stop_project', 'Stops the app (0 pods, its address answers with 503). Folder, domains and variables stay; a push to GitHub does not start it again, start_project or deploy does.', {
     project_id: projectId,
   }, async ({ project_id }) => {
@@ -207,12 +221,14 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
       if (!deployment_id) throw new Error('No deploy yet, start one with deploy');
     }
     if (!deployment_id) throw new Error('Pass deployment_id or project_id');
-    let d = await getDeployment(user.id, deployment_id);
+    let now = await getDeploymentState(user.id, deployment_id);
     // ohne Warten fragt ein Agent in einer Minute 40 Mal ab und gibt dann auf (Abnahme 26.11.2026)
-    for (const until = Date.now() + WAIT_MS; wait && d?.status === 'building' && Date.now() < until;) {
+    for (const until = Date.now() + WAIT_MS; wait && now?.status === 'building' && Date.now() < until;) {
       await new Promise((r) => setTimeout(r, 2000));
-      d = await getDeployment(user.id, deployment_id);
+      now = await getDeploymentState(user.id, deployment_id);
     }
+    // das Log erst am Schluss und nur, wenn die Antwort etwas daraus zeigt
+    const d = now?.status === 'done' ? { ...now, log: '' } : await getDeployment(user.id, deployment_id);
     if (!d) throw new Error('Deploy not found');
     const state = JSON.stringify({ id: d.id, status: d.status, commit: d.sha, branch: d.branch, url: d.url, started: d.created_at });
     // auch der Schritt steht im Block: ein Build kann selbst Zeilen mit „▸ “ ausgeben
@@ -248,7 +264,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     return `${pods}\n\nBefore the last restart (exit code ${exitCode}${oom ? ', out of memory' : ''}${at ? `, ${at.toISOString()}` : ''}):\n${block(log)}\n\nSince then:\n${block(r.log)}`;
   }, { ...READ, openWorldHint: true });
 
-  tool('set_env', 'Sets an environment variable. Returns only the names of all variables, never values. Takes effect with the next deploy.', {
+  tool('set_env', 'Sets an environment variable. Returns only the names of all variables, never values. Takes effect with the next deploy or restart.', {
     project_id: projectId,
     key: z.string(),
     value: z.string(),
@@ -277,7 +293,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     return { project_id, copies };
   }, CHANGE);
 
-  tool('set_envs', 'Sets several environment variables at once, all or none; others stay as they are. Returns only the names of all variables, never values. Takes effect with the next deploy.', {
+  tool('set_envs', 'Sets several environment variables at once, all or none; others stay as they are. Returns only the names of all variables, never values. Takes effect with the next deploy or restart.', {
     project_id: projectId,
     variables: z.record(z.string(), z.string()).describe('Name to value, e.g. {"API_KEY": "…", "NODE_ENV": "production"}'),
   }, async ({ project_id, variables }) => {
@@ -285,7 +301,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     return envResult(user, project_id);
   }, CHANGE);
 
-  tool('unset_env', 'Removes an environment variable. Returns only the names of the remaining ones. Takes effect with the next deploy.', {
+  tool('unset_env', 'Removes an environment variable. Returns only the names of the remaining ones. Takes effect with the next deploy or restart.', {
     project_id: projectId,
     key: z.string(),
   }, async ({ project_id, key }) => {

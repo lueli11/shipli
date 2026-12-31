@@ -10,8 +10,10 @@ import { useT } from '../lang.tsx';
 
 
 const C = { cpu: 'var(--t-projects)', memory: 'var(--t-project)', disk: 'var(--warn)', in: 'var(--t-login)', out: 'var(--accent)' };
-const time = (v: string) => new Date(v).toLocaleTimeString('de-CH', { hour: '2-digit', minute: '2-digit' });
-const fullTime = (v: string, locale: string) => new Date(v).toLocaleString(locale, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+// ein Formatierer für alle Achsen: toLocaleTimeString baut bei jedem Aufruf einen neuen
+const hhmm = new Intl.DateTimeFormat('de-CH', { hour: '2-digit', minute: '2-digit' });
+const time = (v: string) => hhmm.format(new Date(v));
+const fullTime = (v: string, locale: string, second?: '2-digit') => new Date(v).toLocaleString(locale, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second });
 
 function ChartCard({ title, sub, children }: { title: string; sub: ReactNode; children: ReactNode }) {
   return (
@@ -23,12 +25,13 @@ function ChartCard({ title, sub, children }: { title: string; sub: ReactNode; ch
   );
 }
 
-function Tip({ label, rows }: { label?: string | number; rows: [string, string][] }) {
+/** Zusammengefasste Punkte (thin in src/metrics.ts) sind ein Minimum oder Maximum, ihre Zeit stimmt nur ungefähr. */
+function Tip({ point: { timestamp, edge }, rows }: { point: Point; rows: [string, string][] }) {
   const t = useT();
   return (
     <div className="card grid grid-cols-2 gap-2 p-2 text-sm">
-      <div className="flex flex-col"><span className="text-[0.7rem] text-muted uppercase">{t('Zeit')}</span><span className="font-bold">{label ? fullTime(String(label), t.locale) : ''}</span></div>
-      {rows.map(([k, v]) => <div key={k} className="flex flex-col"><span className="text-[0.7rem] text-muted uppercase">{k}</span><span className="font-bold">{v}</span></div>)}
+      <div className="flex flex-col"><span className="text-[0.7rem] text-muted uppercase">{t('Zeit')}</span><span className="font-bold">{edge ? `${t('ca.')} ${fullTime(timestamp, t.locale)}` : fullTime(timestamp, t.locale, '2-digit')}</span></div>
+      {rows.map(([k, v]) => <div key={k} className="flex flex-col"><span className="text-[0.7rem] text-muted uppercase">{edge ? `${k} (${edge})` : k}</span><span className="font-bold">{v}</span></div>)}
     </div>
   );
 }
@@ -54,7 +57,7 @@ export function CPUChart({ data, cpuLabel = '' }: { data: Point[]; cpuLabel?: st
           <CartesianGrid vertical={false} stroke="var(--hair)" />
           <XAxis dataKey="timestamp" {...axis} tickMargin={8} minTickGap={32} tickFormatter={time} />
           <YAxis {...axis} tickFormatter={(v) => `${v}%`} domain={[0, (max: number) => Math.max(100, Math.ceil(max))]} width={48} />
-          <Tooltip cursor={false} content={({ active, payload, label }) => active && payload?.length ? <Tip label={label} rows={[['CPU', `${payload[0].payload.cpu} %`]]} /> : null} />
+          <Tooltip cursor={false} content={({ active, payload }) => active && payload?.length ? <Tip point={payload[0].payload} rows={[['CPU', `${payload[0].payload.cpu} %`]]} /> : null} />
           <Area name="CPU" dataKey="cpu" type="monotone" isAnimationActive={false} fill="url(#fillCPU)" stroke={C.cpu} strokeWidth={2} />
         </AreaChart>
       </ResponsiveContainer>
@@ -74,7 +77,7 @@ export function MemoryChart({ data }: { data: Point[] }) {
           <CartesianGrid vertical={false} stroke="var(--hair)" />
           <XAxis dataKey="timestamp" {...axis} tickMargin={8} minTickGap={32} tickFormatter={time} />
           <YAxis {...axis} tickFormatter={(v: number) => `${v < 10 ? +v.toFixed(1) : Math.round(v)} GB`} domain={[0, last?.memTotalGB || 'auto']} width={56} />
-          <Tooltip cursor={false} content={({ active, payload, label }) => active && payload?.length ? <Tip label={label} rows={[['RAM', `${payload[0].payload.memUsedGB} GB`]]} /> : null} />
+          <Tooltip cursor={false} content={({ active, payload }) => active && payload?.length ? <Tip point={payload[0].payload} rows={[['RAM', `${payload[0].payload.memUsedGB} GB`]]} /> : null} />
           <Area name="RAM" dataKey="memUsedGB" type="monotone" isAnimationActive={false} fill="url(#fillMemory)" stroke={C.memory} strokeWidth={2} />
         </AreaChart>
       </ResponsiveContainer>
@@ -119,8 +122,8 @@ export function NetworkChart({ data }: { data: Point[] }) {
           <CartesianGrid vertical={false} stroke="var(--hair)" />
           <XAxis dataKey="timestamp" {...axis} tickMargin={8} minTickGap={32} tickFormatter={time} />
           <YAxis {...axis} tickFormatter={(v) => `${v}`} width={56} />
-          <Tooltip cursor={false} content={({ active, payload, label }) => active && payload?.length ? (
-            <Tip label={label} rows={[[t('Netz'), `↓ ${payload[0].payload.networkIn} kB/s · ↑ ${payload[0].payload.networkOut} kB/s`]]} />
+          <Tooltip cursor={false} content={({ active, payload }) => active && payload?.length ? (
+            <Tip point={payload[0].payload} rows={[[t('Netz'), `↓ ${payload[0].payload.networkIn} kB/s · ↑ ${payload[0].payload.networkOut} kB/s`]]} />
           ) : null} />
           <Area name="rein" dataKey="networkIn" type="monotone" isAnimationActive={false} fill="url(#fillNetIn)" stroke={C.in} strokeWidth={2} />
           <Area name="raus" dataKey="networkOut" type="monotone" isAnimationActive={false} fill="url(#fillNetOut)" stroke={C.out} strokeWidth={2} />
@@ -130,8 +133,8 @@ export function NetworkChart({ data }: { data: Point[] }) {
   );
 }
 
-// Wie bei Dokploy: Anzahl Punkte und Intervall wählbar; gemessen wird alle 30 s
-const POINTS = { '50': '50 Punkte (25 min)', '120': '120 Punkte (1 h)', '720': '720 Punkte (6 h)', '2880': '2880 Punkte (1 Tag)', '20160': 'alle (7 Tage)' } as const;
+// Wie bei Dokploy: Zeitraum und Intervall wählbar. Der Schlüssel ist die Anzahl Messungen, gemessen wird alle 30 s
+const POINTS = { '50': '25 min', '120': '1 h', '720': '6 h', '2880': '1 Tag', '20160': '7 Tage' } as const;
 const REFRESH = { '10000': '10 s', '30000': '30 s', '60000': '1 min' } as const;
 
 /** Holt die Punkte von url (plus ?points=…&key=value) und zeigt die vier Diagramme. */
@@ -171,7 +174,7 @@ export function MetricsView({ url, select, cpuLabel, diskTitle }: {
             </select>
           </label>
         )}
-        <label className="field min-w-40"><span>{t('Datenpunkte')}</span>
+        <label className="field min-w-40"><span>{t('Zeitraum')}</span>
           <select value={points} onChange={(e) => setPoints(e.target.value as keyof typeof POINTS)}>
             {Object.entries(POINTS).map(([v, l]) => <option key={v} value={v}>{t(l)}</option>)}
           </select>

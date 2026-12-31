@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import type { Viewport } from 'next';
+import { headers } from 'next/headers';
 import { after } from 'next/server';
 import { Bricolage_Grotesque, Instrument_Sans } from 'next/font/google';
 import { setUserLang } from '../src/auth.ts';
@@ -25,9 +26,11 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const t = await getT();
   const user = await currentUser();
   if (user && user.lang !== t.lang) after(() => setUserLang(user.id, t.lang));
+  // Karten gleiten nur beim ersten Besuch herein (.rise): Links laden die Seite neu, jeder Klick würde sonst darauf warten
+  const entrance = (await headers()).get('sec-fetch-site') !== 'same-origin';
   return (
     <html lang={t.locale} className={`${display.variable} ${body.variable}`}>
-      <body className="min-h-dvh font-sans antialiased">
+      <body className={`min-h-dvh font-sans antialiased${entrance ? ' entrance' : ''}`}>
         <LangProvider lang={t.lang}>
         {user ? (
           <div className="mx-auto max-w-4xl px-4 pb-16">

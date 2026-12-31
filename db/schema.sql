@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS deployments (
 -- höchstens ein laufender Build pro Projekt, auch bei zwei gleichzeitigen Klicks
 CREATE UNIQUE INDEX IF NOT EXISTS one_build_per_project ON deployments (project_id) WHERE status = 'building';
 
+-- der letzte Deploy eines Projekts: WHERE project_id = … ORDER BY -id LIMIT 1. Mit ORDER BY id DESC nimmt Postgres bei
+-- wenigen Projekten lieber den Primärschlüssel und liest für ein lange nicht deploytes Projekt fast die ganze Tabelle
+CREATE INDEX IF NOT EXISTS deployments_latest ON deployments (project_id, (-id));
+
+-- Log eines laufenden Deploys, ein Stück pro Sekunde; am Ende kommt es am Stück nach deployments.log (src/projects.ts).
+-- pos: Byte (UTF-8) im ganzen Log, bei dem das Stück beginnt
+CREATE TABLE IF NOT EXISTS deployment_log_chunks (
+  deployment_id int NOT NULL REFERENCES deployments ON DELETE CASCADE,
+  pos int NOT NULL,
+  text text NOT NULL,
+  PRIMARY KEY (deployment_id, pos)
+);
+
 -- Phase 2: GitHub App, Admin, Umgebungsvariablen
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin boolean NOT NULL DEFAULT false;
 
@@ -130,6 +143,7 @@ CREATE TABLE IF NOT EXISTS pod_metrics (
 );
 CREATE INDEX IF NOT EXISTS pod_metrics_user ON pod_metrics (user_id, at);
 CREATE INDEX IF NOT EXISTS pod_metrics_at ON pod_metrics (at);
+-- node_metrics_at und pod_metrics_project legt scripts/db-init.ts danach an, dort sperrt es nur die Messwerte
 -- dauerhafter Ordner: belegt und Grösse in Bytes, NULL ohne Ordner
 ALTER TABLE pod_metrics ADD COLUMN IF NOT EXISTS folder bigint;
 ALTER TABLE pod_metrics ADD COLUMN IF NOT EXISTS folder_total bigint;

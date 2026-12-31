@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -28,6 +28,17 @@ const routes = urls('**/route.ts').flatMap((path) =>
 type Account = { id: number; cookie: string; project: number; deployment: number };
 // ein leerer Cluster: nie der, der auf diesem Rechner eingerichtet ist
 const cluster = createServer((_req, res) => void res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"items":[]}'));
+// zot antwortet erst, wenn der Test es sagt
+let answer: (digest: string) => void;
+const answered = new Promise<string>((r) => { answer = r; });
+const zot = createServer(async (_req, res) => void res.writeHead(200, { 'docker-content-digest': await answered }).end());
+// GitHub mit einem einzigen Repo; der Test bestimmt, wann und womit es antwortet
+const github = { ready: Promise.resolve(), status: 200 };
+const githubServer = createServer(async (req, res) => {
+  await github.ready;
+  res.writeHead(github.status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(req.url!.endsWith('/access_tokens') ? { token: 'x' } : { repositories: [{ full_name: 'shipli-test/privat', html_url: 'https://github.com/shipli-test/privat', private: true, default_branch: 'main' }] }));
+});
 const dir = mkdtempSync(join(tmpdir(), 'shipli-pages-'));
 let base = '';
 let server: ChildProcess;
@@ -68,9 +79,10 @@ before(async () => {
     apiVersion: 'v1', kind: 'Config', 'current-context': 'test', users: [{ name: 'test', user: {} }],
     clusters: [{ name: 'test', cluster: { server: `http://127.0.0.1:${await listen(cluster)}`, 'insecure-skip-tls-verify': true } }], contexts: [{ name: 'test', context: { cluster: 'test', user: 'test' } }],
   }));
+  const toFake = `const real = fetch; globalThis.fetch = (url, init) => real(typeof url === 'string' ? url.replace('https://api.github.com', 'http://127.0.0.1:${await listen(githubServer)}') : url, init);`;
   [anna, bruno, admin] = [await account('anna'), await account('bruno'), await account('chef', true)];
   server = spawn(process.execPath, ['.next/standalone/server.js'], {
-    env: { ...process.env, NODE_ENV: 'production', PORT: String(port), HOSTNAME: '127.0.0.1', SHIPLI_METRICS: 'off', KUBECONFIG, SHIPLI_SMTP_URL: '' },
+    env: { ...process.env, NODE_ENV: 'production', PORT: String(port), HOSTNAME: '127.0.0.1', SHIPLI_METRICS: 'off', KUBECONFIG, SHIPLI_SMTP_URL: '', SHIPLI_REGISTRY_API: `http://127.0.0.1:${await listen(zot)}`, NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(toFake)}` },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   for (const stream of [server.stdout!, server.stderr!]) stream.on('data', (chunk) => { output += chunk; });
@@ -83,8 +95,7 @@ before(async () => {
 
 after(async () => {
   server?.kill();
-  cluster.closeAllConnections();
-  cluster.close();
+  for (const s of [cluster, zot, githubServer]) { s.closeAllConnections(); s.close(); }
   rmSync(dir, { recursive: true });
   await sql`DELETE FROM users WHERE name LIKE ${`s${suffix}-%`}`;
   await sql`DELETE FROM invites WHERE name LIKE ${`s${suffix}-%`}`;
@@ -128,6 +139,68 @@ test('jeder Reiter eines Projekts lädt', async () => {
   }
 });
 
+test('Deployments: der Verlauf ist da, bevor zot antwortet, die Knöpfe zum Zurückrollen kommen nach', async () => {
+  const digest = `sha256:${'b'.repeat(64)}`;
+  const [old] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${anna.project}, 'done', ${'b'.repeat(40)}, ${digest}) RETURNING id`;
+  const [now] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id, status, sha, digest) VALUES (${anna.project}, 'done', ${'c'.repeat(40)}, ${digest}) RETURNING id`;
+  const button = (id: number) => `aria-label="Auf Deploy #${id} zurückrollen"`;
+  const res = await get(`/projects/${anna.project}?tab=deployments`, anna);
+  const [reader, decoder] = [res.body!.getReader(), new TextDecoder()];
+  let html = '';
+  const readUntil = async (text?: string) => {
+    for (;;) {
+      if (text && html.includes(text)) return;
+      const { done, value } = await reader.read();
+      if (done) return assert.ok(!text, `${text} fehlt`);
+      html += decoder.decode(value, { stream: true });
+    }
+  };
+  // zot schweigt noch. Wartete die Seite darauf, gäbe sie nach 10 s auf, und unten fehlten die Knöpfe
+  await readUntil('</main>');
+  assert.match(html, new RegExp(`deployment=${old.id}"`));
+  assert.ok(!html.includes(button(old.id)));
+  answer(digest);
+  await readUntil();
+  assert.ok(html.includes(button(old.id)) && !html.includes(button(now.id)), 'nur der frühere bekommt einen Knopf');
+  // der Test zum Webhook zählt die Deploys von anna
+  await sql`DELETE FROM deployments WHERE id IN (${old.id}, ${now.id})`;
+});
+
+test('Startseite: die Projekte warten nicht auf GitHub, die Repos kommen nach', async () => {
+  const dora = await account('dora');
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs1', format: 'pem' } }).privateKey;
+  await sql`INSERT INTO github_apps (user_id, app_id, slug, html_url, pem, webhook_secret, installation_id)
+    VALUES (${dora.id}, ${1_000_000 + randomBytes(3).readUIntBE(0, 3)}, 'x', 'https://github.com/apps/x', ${seal(pem, githubAt(dora.id, 'pem'))}, ${seal('geheim', githubAt(dora.id, 'webhook_secret'))}, 7)`;
+  const option = '<option value="https://github.com/shipli-test/privat"';
+  const { promise, resolve } = Promise.withResolvers<void>();
+  github.ready = promise;
+  let html = '';
+  for await (const part of (await get('/', dora)).body!.pipeThrough(new TextDecoderStream())) {
+    html += part;
+    // GitHub hat noch nicht geantwortet, und das Formular ist schon da
+    if (html.includes('app-dora') && html.includes('Lädt …') && html.includes('name="mode"')) resolve();
+    else assert.ok(!html.includes(option), 'die Liste kam vor den Projekten');
+  }
+  assert.ok(html.includes(option), 'die Repos kommen nach');
+
+  // ohne JavaScript setzt niemand die Liste ein: sie steht gleich im Formular
+  const nojs = await (await get('/?nojs=1', dora)).text();
+  assert.ok(nojs.includes(option) && nojs.indexOf(option) < nojs.indexOf('name="mode"') && !nojs.includes('Lädt …'));
+
+  github.status = 503;
+  const down = await (await get('/', dora)).text();
+  assert.match(down, /GitHub 503 bei/);
+  assert.match(down, /<input[^>]*name="repo"/, 'die Adresse lässt sich tippen');
+  github.status = 200;
+});
+
+test('die Karten gleiten nur beim ersten Besuch herein, nicht nach einem Klick in Shipli', async () => {
+  for (const [site, entrance] of [['none', true], ['cross-site', true], ['same-origin', false]] as const) {
+    const res = await fetch(`${base}/`, { headers: { cookie: anna.cookie, 'sec-fetch-site': site } });
+    assert.equal(/<body class="[^"]*\bentrance\b/.test(await res.text()), entrance, site);
+  }
+});
+
 test('Admin-Seiten gibt es für andere User nicht', async () => {
   for (const page of pages.filter((p) => p.startsWith('/admin'))) assert.equal((await get(page, anna)).status, 404, page);
   assert.equal((await get('/api/metrics/nodes', anna)).status, 404);
@@ -145,7 +218,10 @@ test('das Projekt eines anderen Users ist über keine Adresse zu sehen', async (
     assert.doesNotMatch(text + res.headers.get('location'), /bruno/i, path);
   }
   // Gegenprobe: dem Besitzer zeigen dieselben Adressen etwas
-  assert.match(await (await get(`/projects/${bruno.project}`, bruno)).text(), /app-bruno/);
+  const page = await (await get(`/projects/${bruno.project}`, bruno)).text();
+  assert.match(page, /app-bruno/);
+  // die Seite trägt nur Schritte und Fehler, das ganze Log holt erst Debug
+  assert.doesNotMatch(page, /log-von-bruno/);
   assert.match(await (await get(`/api/deployments/${bruno.deployment}`, bruno)).text(), /log-von-bruno/);
 });
 

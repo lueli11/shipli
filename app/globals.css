@@ -253,7 +253,8 @@ a:hover > .coin,
 
 /* ---------- Bewegung ---------- */
 
-.rise {
+/* nur beim ersten Besuch, layout.tsx setzt .entrance */
+.entrance .rise {
   animation: rise 0.65s var(--spring) both;
   animation-delay: calc(var(--i, 0) * 70ms);
 }
@@ -261,7 +262,8 @@ a:hover > .coin,
   from { opacity: 0; transform: translateY(18px) scale(0.98); }
 }
 
-/* Status-Punkt: atmet ruhig, schneller solange etwas läuft */
+/* Status-Punkt: atmet zweimal ruhig, dann steht er still; schneller und ohne Ende nur, solange etwas läuft.
+   Endlos zeichnet der Browser auch auf einer ruhenden Seite jedes Bild neu */
 .dot {
   position: relative;
   flex: none;
@@ -276,9 +278,9 @@ a:hover > .coin,
   inset: 0;
   border-radius: inherit;
   background: currentColor;
-  animation: breathe 3.2s ease-out infinite;
+  animation: breathe 3.2s ease-out 2;
 }
-.dot-busy::after { animation-duration: 1.4s; }
+.dot-busy::after { animation-duration: 1.4s; animation-iteration-count: infinite; }
 .dot-still::after { animation: none; }
 @keyframes breathe {
   0% { transform: scale(1); opacity: 0.6; }

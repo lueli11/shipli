@@ -1,4 +1,7 @@
-import { sql } from '../src/db.ts';
+import { openDb } from '../src/db.ts';
+
+// ohne Zeitgrenze: ein Index auf Millionen Messwerten oder das Warten auf die andere Replika darf dauern
+const sql = openDb(process.env.DATABASE_URL as string, 0);
 
 // zwei Replikas starten gleichzeitig: CREATE … IF NOT EXISTS ist nicht sicher gegen parallele Läufe
 await sql.begin(async (tx) => {

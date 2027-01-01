@@ -49,7 +49,13 @@ Every night, `scripts/install-test.sh` runs on GitHub: it installs the last rele
 
 ## AI tools
 
-They are welcome; parts of Shipli were written with Claude Code. [AGENTS.md](AGENTS.md) and the guides in [`.claude/skills`](.claude/skills) tell an agent how this repo works: starting it locally, adding a feature, writing a test, reviewing a change. They read well without an agent too. You are responsible for what you submit: read it, run it, and be able to explain it. PRs that nobody has tried out get closed.
+They are welcome; parts of Shipli were written with Claude Code. [AGENTS.md](AGENTS.md) and the guides in [`.claude/skills`](.claude/skills) tell an agent how this repo works: starting it locally, adding a feature, writing a test, reviewing a change. They read well without an agent too.
+
+If an agent did the work:
+
+- Name the model and the tool at the end of the PR.
+- Write what was tried out and what came of it, and also what could not be tested. "Tests pass" alone is not enough, and PRs that nobody has tried out get closed.
+- You do not have to have read every line yourself. Every change is reviewed before it is merged, and questions about it may be answered by the agent too.
 
 ## License
 

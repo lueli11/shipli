@@ -43,6 +43,8 @@ The same runs on every pull request, and the image is built, started and updated
 | `1.0.0` | Shipli has run stable for a longer time, also for other people. |
 | `0.4.1-rc.1` | A test version before a release. |
 
+Admins can also update with a button, and small releases (`0.4.1` to `0.4.2`) can arrive automatically. Both run the scripts of the new release. So if a release needs something done **before** the update, `infra/update-shipli.sh` has to check for it and stop with a message before it changes anything; the page shows that message.
+
 Changes are collected: at most one release a week, with everything merged by then. Only security holes and bugs that lose data or take apps down get a release of their own right away.
 
 Every night, `scripts/install-test.sh` runs on GitHub: it installs the last release in a real VM, updates it to `main`, deploys an app, restores a backup and updates the VM itself. Every release is first published as a test version and has to pass the same test (`gh workflow run night.yml -f version=<test version>`). If the installer, `infra/` or anything about several servers changed, it is also installed on real Proxmox hosts. [docs/testing-releases.md](docs/testing-releases.md) shows how to do that inside VMs, and what to check. Test versions are marked as "pre-release" on GitHub, so neither the install link nor `shipli update` picks them. To install one, name it: `SHIPLI_VERSION=v0.4.1-rc.1` before the install command, or `shipli update v0.4.1-rc.1`. Release tags are never moved; if a test version has a bug, the next one is `-rc.2`.

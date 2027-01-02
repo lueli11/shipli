@@ -55,6 +55,7 @@ What this does not cover: one VM has no failover (it can [grow to three](#after-
 - Redirect between `www` and the apex domain with one click
 - Google Search Console verification by uploading the HTML file
 - CPU, RAM, storage and project limits per user, monitoring for the admin, usage page for each user
+- Updates with a button, or small ones automatically
 - An MCP server, so Claude Code or Codex can create projects and databases, deploy, roll back and read logs with a user's token; claude.ai can connect too, best with a read-only token
 
 Not included on purpose: billing, CDN, teams, and databases that do the same as Postgres. What comes next is on the [roadmap](https://lueli11.github.io/shipli/roadmap.html).
@@ -129,6 +130,14 @@ Once you are logged in, go to "New project" and create your GitHub App (one per 
 If it stops, it opens the node again (or prints the command for it) and says why. Run it again and it continues there. k3s is never downgraded and never skips a minor version. Run it in `tmux` if your connection is shaky.
 
 Before each update, `shipli update` puts a database dump into `~/.config/shipli/dumps/` and an etcd snapshot named `pre-update-*` on the first node (the last five of each stay). `shipli update-nodes` adds etcd snapshots only. If the database is broken and only an update helps, `SHIPLI_SKIP_BACKUP=1 shipli update` goes ahead without a backup.
+
+### Update from the interface
+
+When a new release is out, admins get a button under "Updates" in the account menu. It asks for the password, runs the same steps as `shipli update` and shows the log; the page keeps working while Shipli restarts. "Update automatically" on the same page is off at first. Turned on, it installs small releases (0.5.1 → 0.5.2) within an hour and tries each of them once. Big ones (0.5 → 0.6) always wait for a click.
+
+The update does not run in the cluster. `shipli update` adds a line to the crontab of the machine where you ran the installer, and that machine asks Shipli every minute whether an update is wanted. So it has to be on, and its SSH key must work without a passphrase. If it does not answer, the page shows the command instead of the button. To turn this off, put a `#` in front of the line in `crontab -e`.
+
+`shipli update-nodes` stays on the command line. Only one of these commands runs at a time.
 
 ### Encrypt secrets
 
@@ -268,6 +277,7 @@ flowchart LR
 - **Builds** run as Kubernetes jobs in `shipli-builds` with rootless BuildKit and Railpack, and push to zot. Each user has their own zot account that can only write `<user>/**`. `scripts/zot-sync.ts` maintains these accounts under its own service account.
 - **Apps** run in `shipli-u-<user>` with Pod Security `restricted`, a ResourceQuota and a NetworkPolicy. Apps cannot reach other users, the nodes, the Kubernetes API or private networks. The cluster is IPv4 only; `infra/node-firewall.sh` blocks IPv6 between pods on every node, because network policies do not cover it there.
 - **Shipli itself** may only write into `shipli-u-*` and `shipli-builds`, enforced by a ValidatingAdmissionPolicy. It cannot read any secret. Restoring backups is the job of a separate service (`scripts/restore-service.ts`) with its own account and policy: it checks again that a backup belongs to the project, and the S3 keys never leave Longhorn's namespace. `infra/isolation-test.sh <user> <project>` checks all of this from inside a user's namespace.
+- **Updates from the interface** run on the machine with the installer (`install/check-update.sh`), which already has access to the VMs; the cluster gets no extra rights for them. Shipli only stores that an update is wanted, never a version, image or command. The machine asks GitHub itself, takes only an official release newer than the running one, and pins the image from `ghcr.io` by digest. Someone who takes over an admin login, or Shipli itself, can start such an update and nothing else.
 - **The UI** is Next.js with Postgres, both in `shipli-system`, stored on Longhorn.
 
 ## Development

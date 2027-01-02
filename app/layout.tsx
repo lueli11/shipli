@@ -45,6 +45,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
                 <p className="truncate px-5 pt-1.5 pb-2 text-sm text-muted" title={user.email}>{user.email}</p>
                 <div className="tabs border-t-2 border-line">
                   <a href="/konto">{t('Konto verwalten')}</a>
+                  {user.is_admin && <a href="/admin/update">{t('Updates')}</a>}
                   <form action={logoutAction}>
                     <Submit className="btn btn-sm mt-1.5 w-full" busy={t('Wird abgemeldet …')}>{t('Abmelden')}</Submit>
                   </form>

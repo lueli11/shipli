@@ -9,10 +9,11 @@ import { acceptInvite, adminContacts, approveInviteRequest, changePassword, clie
 import { hideFirstSteps, testStep } from '../src/first-steps.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
-import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, resetUserPassword, setBranch, setBuild, setChecks, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from '../src/projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from '../src/projects.ts';
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, testDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
 import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
+import { setChecks } from '../src/projects.ts';
 import { isKind, startRestore } from '../src/restore.ts';
 import { usage } from '../src/metrics.ts';
 import { sendTestAlarm } from '../src/cluster-alarm.ts';

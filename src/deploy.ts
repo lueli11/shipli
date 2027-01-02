@@ -35,7 +35,7 @@ const config = {
   buildkitImage: 'moby/buildkit:v0.35.0-rootless@sha256:5987568f92dafbfb679879de59c1cd8d26597f5f6635c314e166164e2615870c',
   alpineImage: 'alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f',
   // dasselbe wie im Dockerfile, die Nodes haben es meist schon
-  nodeImage: 'node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5',
+  nodeImage: 'node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f',
 };
 
 const NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/; // kein "--", damit "<projekt>--<user>" eindeutig bleibt

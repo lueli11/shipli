@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import { Transform, Writable } from 'node:stream';
 import {
@@ -10,6 +10,7 @@ import {
   Log,
   PatchStrategy,
   type KubernetesObject,
+  type V1Job,
   type V1Pod,
   type V1ResourceQuotaStatus,
 } from '@kubernetes/client-node';
@@ -202,7 +203,7 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
   return {
     apiVersion: 'batch/v1',
     kind: 'Job',
-    metadata: { generateName: `build-${project}--${user}-`, namespace: config.buildNamespace, labels: labels(user, project) },
+    metadata: { name: secrets.env, namespace: config.buildNamespace, labels: labels(user, project) },
     spec: {
       backoffLimit: 0,
       activeDeadlineSeconds: BUILD_SECONDS,
@@ -706,26 +707,32 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   // vor den Secrets: ohne Registry gibt es nichts aufzuräumen
   const targets = await pushTargets();
   if (targets.down.length) out.write(`${STEP}Registry-Instanz ${targets.down.join(', ')} nicht erreichbar, sie holt das Image später nach\n`);
-  const meta = { generateName: `build-${input.project}--${input.user}-`, namespace: ns, labels: labels(input.user, input.project) };
-  const envSecret = await core.createNamespacedSecret({ namespace: ns, body: { metadata: meta, stringData: input.env ?? {} } });
-  const gitSecret = input.gitToken
-    ? await core.createNamespacedSecret({ namespace: ns, body: { metadata: meta, stringData: { token: input.gitToken } } })
-    : undefined;
-  const job = await batch.createNamespacedJob({
-    namespace: ns,
-    body: buildJob(input, sha, { env: envSecret.metadata!.name!, git: gitSecret?.metadata?.name }, targets.up),
-  }).catch(async (err) => {
+  // der Name steht vor dem ersten Versuch fest, darum heisst 409: ein früherer kam an, nur seine Antwort nicht
+  const name = `build-${input.project}--${input.user}-${randomBytes(4).toString('hex')}`;
+  const secrets = Object.entries({ [name]: input.env ?? {}, ...(input.gitToken && { [`${name}-git`]: { token: input.gitToken } }) });
+  const made = (err: unknown) => { if ((err as { code?: number }).code !== 409) throw err; };
+  let job: V1Job;
+  try {
+    for (const [s, stringData] of secrets) {
+      await waitFor('Build-Secret', 60_000, async () => {
+        await core.createNamespacedSecret({ namespace: ns, body: { metadata: { name: s, namespace: ns, labels: labels(input.user, input.project) }, stringData } }).catch(made);
+        return true;
+      });
+    }
+    const body = buildJob(input, sha, { env: name, git: input.gitToken && `${name}-git` }, targets.up);
+    job = await waitFor('Build-Job', 60_000, async () =>
+      (await batch.createNamespacedJob({ namespace: ns, body }).catch(made)) ?? batch.readNamespacedJob({ name, namespace: ns }));
+  } catch (err) {
     // ohne Job räumt sie niemand weg
-    for (const s of [envSecret, gitSecret]) if (s) await core.deleteNamespacedSecret({ name: s.metadata!.name!, namespace: ns }).catch(() => {});
+    for (const [s] of secrets) await core.deleteNamespacedSecret({ name: s, namespace: ns }).catch(() => {});
     throw err;
-  });
+  }
   const jobName = job.metadata!.name!;
   // Secrets hängen am Job und verschwinden mit ihm (ttlSecondsAfterFinished)
   const owner = [{ apiVersion: 'batch/v1', kind: 'Job', name: jobName, uid: job.metadata!.uid! }];
-  for (const s of [envSecret, gitSecret]) {
+  for (const [s] of secrets) {
     // client-node schickt hier einen JSON-Patch (Liste von Operationen), kein Merge-Objekt
-    // wiederholen schadet nicht: add ersetzt, was schon da steht, und das Secret gehört nur diesem Build
-    if (s) await waitFor('Build-Secret', 60_000, () => core.patchNamespacedSecret({ name: s.metadata!.name!, namespace: ns, body: [{ op: 'add', path: '/metadata/ownerReferences', value: owner }] }));
+    await waitFor('Build-Secret', 60_000, () => core.patchNamespacedSecret({ name: s, namespace: ns, body: [{ op: 'add', path: '/metadata/ownerReferences', value: owner }] }));
   }
   out.write(`Build-Job ${ns}/${jobName}\n`);
 
@@ -826,10 +833,10 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   if (input.volume) {
     // rollingUpdate setzt Kubernetes bei älteren Deployments als Standard, Server-Side Apply entfernt es dann nicht,
     // und Recreate mit rollingUpdate lehnt die API ab (422); darum die Strategie vorher ganz ersetzen
-    await apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] })
+    await waitFor('App ausrollen', 60_000, () => apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] }))
       .catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
   }
-  for (const obj of manifests) await apply(objects, obj);
+  for (const obj of manifests) await waitFor('App ausrollen', 60_000, () => apply(objects, obj));
   const hash = envHash(input.env ?? {});
   const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
 
@@ -859,7 +866,13 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     return undefined;
   });
   // Ordner entfernt: erst jetzt löschen, vorher hing er noch an der alten Version
-  if (!input.volume) await deleteIfExists(objects, 'v1', 'PersistentVolumeClaim', volumeOf(input.project), namespace);
+  if (!input.volume) {
+    const name = volumeOf(input.project);
+    const gone = (err: unknown) => { if (![404, 409].includes((err as { code?: number }).code!)) throw err; };
+    const old = await waitFor('Ordner löschen', 60_000, () => core.readNamespacedPersistentVolumeClaim({ name, namespace })).catch(gone);
+    // uid: ein zweiter Versuch trifft nie einen Ordner, der erst danach entstand (dann 409)
+    if (old) await waitFor('Ordner löschen', 60_000, () => core.deleteNamespacedPersistentVolumeClaim({ name, namespace, body: { preconditions: { uid: old.metadata!.uid } } })).catch(gone);
+  }
 
   const port = process.env.SHIPLI_HTTP_PORT ? `:${process.env.SHIPLI_HTTP_PORT}` : '';
   const url = `${process.env.SHIPLI_DOMAIN_SCHEME ?? 'http'}://${hostOf(input.user, input.project)}${port}`;

@@ -2,7 +2,7 @@
 // läuft. Ohne ihn bliebe die kaputte Version im Deployment stehen: die alte liefe zwar weiter, aber der nächste Neustart
 // (Stoppen und Starten, geänderte Datenbank-Variable) brächte die kaputte hoch.
 import { AppsV1Api, BatchV1Api, CoreV1Api, KubeConfig, KubernetesObjectApi, type KubernetesObject, type V1Deployment, type V1DeploymentSpec, type V1Job, type V1PodTemplateSpec } from '@kubernetes/client-node';
-import { apply, containerState, copyLog, defaultPod, deleteIfExists, labels, namespaceOf, quotaShortfall, STEP, waitFor, type DeployInput } from './deploy.ts';
+import { apply, containerState, copyLog, defaultPod, deleteIfExists, labels, namespaceOf, quotaShortfall, STEP, syncDatabase, waitFor, type DeployInput } from './deploy.ts';
 
 export function validateHealthPath(v: string): void {
   if (v.length > 200 || !/^\/[!-~]*$/.test(v) || v.includes('#')) throw new Error(`Healthcheck "${v.slice(0, 100)}": ein Pfad mit / am Anfang, z. B. /health`);
@@ -172,10 +172,13 @@ export const recreate = (apps: AppsV1Api, at: { name: string; namespace: string 
   apps.patchNamespacedDeployment({ ...at, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] });
 
 /** Nach einem gescheiterten Rollout; wirft nie, im Log soll der Grund des Scheiterns stehen. */
-export async function goBack(kc: KubeConfig, { user, project }: DeployInput, deploy: number, out: NodeJS.WritableStream): Promise<void> {
+export async function goBack(kc: KubeConfig, input: DeployInput, deploy: number, out: NodeJS.WritableStream): Promise<void> {
+  const { user, project } = input;
   try {
     const replicas = await undoRollout(kc, user, project, deploy);
     if (replicas === undefined) return;
+    // die alte Vorlage kennt nur die Datenbank von damals
+    await syncDatabase(input);
     if (!replicas) return void out.write(`${STEP}Zurück auf die bisherige Version, die App bleibt gestoppt\n`);
     out.write(`${STEP}Zurück auf die bisherige Version\n`);
     const apps = kc.makeApiClient(AppsV1Api);

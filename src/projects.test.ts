@@ -808,7 +808,7 @@ test('Repo auf GitHub umbenannt: der Push deployt weiter, das Projekt bekommt de
     return r ? Response.json({ id: r.id, full_name: `${owner}-${r.now}` }) : Response.json({}, { status: 404 });
   });
   /** Projekte, die ein Push startet, und wonach GitHub dabei gefragt wurde. */
-  const starts = async (name: string, id: number, branch = 'main', ms?: number) => {
+  const starts = async (name: string, id: number, branch = 'main', ms = 60_000) => {
     asked.length = 0;
     const p = push(`${owner}-${name}`, branch, 'a');
     const ids = (await startDeploysForPush(u.id, { ...p, repository: { ...p.repository, id } }, ms)).map((d) => d.id);
@@ -858,10 +858,10 @@ test('Repo auf GitHub umbenannt: der Push deployt weiter, das Projekt bekommt de
   const late = await createProject(u, 'spaeter', url('vier'));
   repos.vier = repos.fuenf = { id: 4, now: 'fuenf' };
   assert.equal(warnings.mock.callCount(), 0);
-  for (const [state, text] of [['down', /fetch failed/], ['silent', /GitHub antwortet nicht/]] as const) {
+  for (const [state, text, ms] of [['down', /fetch failed/, undefined], ['silent', /GitHub antwortet nicht/, 200]] as const) {
     github = state;
-    assert.deepEqual(await starts('fuenf', 4, 'main', 200), [[], []], state);
-    assert.deepEqual(await starts('neu', 1, 'main', 200), [[main], []], state);
+    assert.deepEqual(await starts('fuenf', 4, 'main', ms), [[], []], state);
+    assert.deepEqual(await starts('neu', 1, 'main', ms), [[main], []], state);
     // der Commit-Status meldet sein Scheitern selbst
     assert.deepEqual(warnings.mock.calls.map((c) => String(c.arguments[0])).filter((w) => w.startsWith('Push von')).map((w) => text.test(w)), [true, true], state);
     warnings.mock.resetCalls();
@@ -871,10 +871,14 @@ test('Repo auf GitHub umbenannt: der Push deployt weiter, das Projekt bekommt de
   assert.deepEqual(await starts('fuenf', 4), [[late], ['vier']]);
   assert.equal(await repoOf(late), url('fuenf'));
 
-  // ein gelöschtes Repo hält die anderen nicht auf
-  await createProject(u, 'geloescht', url('geloescht'));
+  // ein gelöschtes Repo hält die anderen nicht auf und wird nur einmal gesucht; wieder angelegt, deployt es
+  const gone = await createProject(u, 'geloescht', url('geloescht'));
   repos.sechs = { id: 4, now: 'sechs' };
   assert.deepEqual(await starts('sechs', 4), [[late], ['geloescht', 'sechs']]);
+  assert.deepEqual(await starts('sechs', 4), [[late], []]);
+  assert.deepEqual(await starts('geloescht', 5), [[gone], []]);
+  repos.sieben = { id: 5, now: 'sieben' };
+  assert.deepEqual(await starts('sieben', 5), [[gone], ['sieben']]);
 });
 
 test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine Zeile, nie mit dem Grund', db, async () => {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
-import { setTimeout as sleep } from 'node:timers/promises';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
 import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, repoName, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
@@ -493,7 +493,7 @@ export type Push = { ref: string; after: string; deleted?: boolean; repository: 
 /**
  * Heisst das Repo eines Projekts auf GitHub inzwischen anders, trägt das den neuen Namen ein. Erkannt wird es an der Nummer:
  * Den alten Namen kann ein fremdes Repo übernommen haben, und der Name im Webhook kann veraltet sein. Nach einer Nummer
- * gefragt wird einmal pro Projekt (scheitert das, beim nächsten Push wieder), oder gar nicht, wenn vorher ein Push unter
+ * gefragt wird einmal pro Projekt (antwortet GitHub nicht, beim nächsten Push wieder), oder gar nicht, wenn vorher ein Push unter
  * dem eingetragenen Namen kam.
  */
 async function followRename(userId: number, { id, full_name }: Push['repository']): Promise<void> {
@@ -511,6 +511,8 @@ async function followRename(userId: number, { id, full_name }: Push['repository'
       if (now.id === id) await sql`UPDATE projects SET repo_id = ${id}, repo = ${`https://github.com/${now.full_name}`} WHERE id = ${p.id} AND user_id = ${userId}`;
       else if (!p.known) await sql`UPDATE projects SET repo_id = ${now.id} WHERE id = ${p.id} AND user_id = ${userId}`;
     } catch (err) {
+      // 0: GitHub findet es nicht (gelöscht oder nicht freigegeben). Ein Push unter dem eingetragenen Namen trägt die Nummer noch nach
+      if ((err as { status?: number }).status === 404) await sql`UPDATE projects SET repo_id = 0 WHERE id = ${p.id} AND user_id = ${userId} AND repo_id IS NULL`;
       console.warn(`Repo von Projekt ${p.id} nicht abgeglichen: ${(err as Error).message}`);
     }
   }));

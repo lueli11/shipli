@@ -390,6 +390,7 @@ export const EN: Record<string, string> = {
   'Seither': 'Since then',
   'Keine Ausgabe.': 'No output.',
   'Noch keine Ausgabe.': 'No output yet.',
+  'Die Kubernetes-API ist gerade nicht erreichbar. Versuch es gleich nochmals.': 'The Kubernetes API cannot be reached right now. Try again in a moment.',
   'Kein laufender Container gefunden.': 'No running container found.',
   'Verbindung zum Build-Log unterbrochen.': 'Connection to the build log lost.',
   'Warte auf den Build …': 'Waiting for the build …',

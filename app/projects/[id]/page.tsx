@@ -26,6 +26,7 @@ import { buildTimeKeys } from '../../../src/env-file.ts';
 import { lastImport } from '../../../src/db-import.ts';
 import { Backups } from './backups.tsx';
 import { backupsEnabled, lastRestore, listBackups } from '../../../src/restore.ts';
+import { deadline } from '../../../src/watch.ts';
 
 type Search = { error?: string; in?: string; value?: string; deployment?: string; saved?: string; tab?: string; pod?: string };
 
@@ -52,7 +53,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
   const tab: Tab = TAB_OF[pick] ?? (TABS.includes(pick as Tab) ? (pick as Tab) : 'uebersicht');
   const [deployments, envKeys, domains, db] = await Promise.all([listDeployments(user.id, project.id), listEnvKeys(user.id, project.id), listDomains(user.id, project.id), getDatabase(user.id, project.id)]);
   // Stand nur im Reiter abfragen, sonst kostet jede Seite einen Aufruf an die API
-  const dbState = tab === 'datenbank' && db ? await databaseState(user.name, project.name).catch(() => undefined) : undefined;
+  const dbState = tab === 'datenbank' && db ? await deadline(databaseState(user.name, project.name), 5000).catch(() => undefined) : undefined;
   const lastDbImport = tab === 'datenbank' && db ? await lastImport(user.id, project.id) : undefined;
   const kind = tab === 'datenbank' ? 'database' : tab === 'ordner' && project.replicas === 1 ? 'folder' : undefined;
   const [backups, restore] = kind ? await Promise.all([listBackups(user.id, project.id, kind), lastRestore(user.id, project.id, kind)]) : [[], undefined];
@@ -68,7 +69,8 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
     : [];
   // nur diese zwei Reiter zeigen das Log
   const shown = tab === 'uebersicht' || tab === 'deployments' ? await getLogSince(user.id, Number(selected ?? deployments[0]?.id)) : undefined;
-  const runtime = tab === 'logs' ? await runtimeLog(user.name, project.name, pod).catch(() => undefined) : undefined;
+  // null: die API antwortet nicht, z. B. kurz nach dem Ausfall eines Nodes
+  const runtime = tab === 'logs' ? await deadline(runtimeLog(user.name, project.name, pod), 5000).catch(() => null) : undefined;
 
   const buildKeys = buildTimeKeys(envKeys, !!project.dockerfile);
 
@@ -194,7 +196,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
             <section {...card(1)}>
               <h2 className="label mb-1">{t('Laufzeit-Log')}</h2>
               <p className="mb-3 text-sm text-muted">{t('Letzte 200 Zeilen.')} <a className="link" href={`?tab=logs${runtime ? `&pod=${runtime.pod}` : ''}`}>{t('Neu laden')}</a></p>
-              {!runtime ? <pre className="log">{t('Kein laufender Container gefunden.')}</pre> : (
+              {!runtime ? <pre className="log">{runtime === null ? t('Die Kubernetes-API ist gerade nicht erreichbar. Versuch es gleich nochmals.') : t('Kein laufender Container gefunden.')}</pre> : (
                 <>
                   <ul className="rows mb-4 rounded-2xl border-2 border-line px-4">
                     {runtime.pods.map((p) => (

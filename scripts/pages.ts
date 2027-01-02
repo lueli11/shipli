@@ -138,6 +138,7 @@ test('ohne Kubernetes-API laden alle Seiten und Reiter trotzdem', async () => {
   const project = `/projects/${admin.project}`;
   const tabs = new Set([...(await (await get(project, admin)).text()).matchAll(/[?&](?:amp;)?tab=(\w+)/g)].map((m) => `${project}?tab=${m[1]}`));
   const paths = [...pages.filter((p) => p !== '/github/erstellen').map((p) => fill(p, admin)), ...tabs];
+  await sql`INSERT INTO project_databases (project_id, size_mib) VALUES (${admin.project}, 512)`;
   try {
     for (const mode of ['error', 'silent'] as const) {
       down = mode;
@@ -153,6 +154,7 @@ test('ohne Kubernetes-API laden alle Seiten und Reiter trotzdem', async () => {
   } finally {
     down = undefined;
     cluster.closeAllConnections();
+    await sql`DELETE FROM project_databases WHERE project_id = ${admin.project}`;
   }
 });
 

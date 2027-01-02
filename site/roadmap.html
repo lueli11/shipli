@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roadmap: Shipli on the way to 1.0</title>
+<meta name="description" content="What is being built in Shipli, what comes after it, what has to be true before version 1.0, and what is not planned.">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#242933" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#e5e9f0" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Shipli">
+<meta property="og:title" content="Roadmap: Shipli on the way to 1.0">
+<meta property="og:description" content="What is being built, what comes next, and what has to be true before version 1.0.">
+<meta property="og:url" content="https://lueli11.github.io/shipli/roadmap.html">
+<meta property="og:image" content="https://lueli11.github.io/shipli/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Shipli logo next to the project list of the Shipli interface">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://lueli11.github.io/shipli/roadmap.html">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preload" href="fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/instrument-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="wrap nav">
+  <a class="brand" href="./" aria-label="Shipli, home page">
+    <img src="icon.svg" alt="" width="36" height="36">
+    <span>Shipli</span>
+  </a>
+  <nav aria-label="Sections">
+    <a class="navchip" style="--c:var(--t-projects)" href="#versions">Versions</a>
+    <a class="navchip" style="--c:var(--ok)" href="#stable">Before 1.0</a>
+    <a class="navchip" style="--c:var(--bad)" href="#not-planned">Not planned</a>
+  </nav>
+  <a class="btn" href="https://github.com/lueli11/shipli">GitHub</a>
+</header>
+
+<main id="main">
+
+<section class="wrap intro" aria-labelledby="h-road">
+  <div class="herotile">
+    <h1 id="h-road">The way to 1.0</h1>
+    <p class="lede">One theme per version, in this order. There are no dates: a version comes out when it is tested. Until 1.0 an update can need a step by hand, and its release notes say so.</p>
+    <p class="heroactions"><a class="btn" href="#next">Skip to what comes next</a> <span>A thumbs-up on an issue helps me decide what comes first. It is no promise.</span></p>
+  </div>
+</section>
+
+<section class="wrap" id="versions" aria-labelledby="h-ver">
+  <h2 id="h-ver" class="sr">Versions</h2>
+  <ol class="route">
+    <li class="stop past">
+      <p class="ver"><span class="num">0.1</span> <time datetime="2026-11-26">26 Nov 2026</time></p>
+      <p>First public release. One line on Proxmox sets up one VM or three. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.1.0" aria-label="Release v0.1.0 on GitHub">v0.1.0</a></p>
+    </li>
+    <li class="stop past">
+      <p class="ver"><span class="num">0.2</span> <time datetime="2026-12-11">11 Dec 2026</time></p>
+      <p>A Postgres per project, two copies of an app, failover for Shipli itself, and an interface in English. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.2.0" aria-label="Release v0.2.0 on GitHub">v0.2.0</a></p>
+    </li>
+    <li class="stop past">
+      <p class="ver"><span class="num">0.3</span> <time datetime="2026-12-27">27 Dec 2026</time></p>
+      <p>Mostly security: variables and keys are encrypted, admins can lock accounts. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.3.0" aria-label="Release v0.3.0 on GitHub">v0.3.0</a></p>
+    </li>
+    <li class="stop past">
+      <p class="ver"><span class="num">0.4</span> <time datetime="2026-12-28">28 Dec 2026</time></p>
+      <p>Roll back within seconds, reset a forgotten password, a mail when something breaks. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.4.0" aria-label="Release v0.4.0 on GitHub">v0.4.0</a></p>
+    </li>
+    <li class="stop past">
+      <p class="ver"><span class="num">0.4.1</span> <time datetime="2026-12-29">29 Dec 2026</time></p>
+      <p>The installer finds most settings itself. Backups to a NAS. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.4.1" aria-label="Release v0.4.1 on GitHub">v0.4.1</a></p>
+    </li>
+    <li class="stop past">
+      <p class="ver"><span class="num">0.4.2</span> <time datetime="2026-12-29">29 Dec 2026</time></p>
+      <p>Restore from a backup, update the servers with one command, alarms, move in from other providers. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.4.2" aria-label="Release v0.4.2 on GitHub">v0.4.2</a></p>
+    </li>
+    <li class="stop past">
+      <p class="ver"><span class="num">0.4.5</span> <time datetime="2026-12-30">30 Dec 2026</time></p>
+      <p>The result of a deploy shows next to the commit on GitHub. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.4.5" aria-label="Release v0.4.5 on GitHub">v0.4.5</a></p>
+    </li>
+    <li class="stop past">
+      <p class="ver"><span class="num">0.4.6</span> <time datetime="2027-01-02">2 Jan 2027</time></p>
+      <p>Faster to click through. One, two or three copies per app without a new build. <a class="link" href="https://github.com/lueli11/shipli/releases/tag/v0.4.6" aria-label="Release v0.4.6 on GitHub">v0.4.6</a></p>
+    </li>
+    <li class="stop now" id="next" style="--c:var(--t-projects)">
+      <p class="ver"><span class="num">0.5</span><span class="chip">Being built</span></p>
+      <div class="card stopcard">
+        <h3>Safer to run, safer to deploy</h3>
+        <ul class="plan">
+          <li><strong>Update button.</strong> Admins update Shipli from the interface, small releases on their own if they want. <a class="link" href="https://github.com/lueli11/shipli/issues/79">Issue 79</a></li>
+          <li><strong>HTTPS on every address.</strong> So far only custom domains have it, the addresses Shipli hands out do not.</li>
+          <li><strong>Second factor at login.</strong> Codes from an authenticator app. You can require it for admins.</li>
+          <li><strong>Health check and a command before the switch.</strong> If the new version answers with errors or its migration fails, the old one stays or comes back.</li>
+        </ul>
+        <p class="fine">Small additions after that, in 0.5.x: scheduled jobs per project (<a class="link" href="https://github.com/lueli11/shipli/issues/100" aria-label="Vote for scheduled jobs on GitHub">Vote</a>), and apps in a subfolder of a repo without a Dockerfile (<a class="link" href="https://github.com/lueli11/shipli/issues/101" aria-label="Vote for apps in a subfolder on GitHub">Vote</a>).</p>
+      </div>
+    </li>
+    <li class="stop" style="--c:var(--t-usage)">
+      <p class="ver"><span class="num">0.6</span><span class="chip">Next</span></p>
+      <div class="card stopcard">
+        <h3>Preview deployments</h3>
+        <ul class="plan">
+          <li><strong>An address for every pull request,</strong> linked on GitHub and removed when it is closed.</li>
+          <li><strong>Apart from the live app.</strong> Previews get their own variables and never the live database by default.</li>
+          <li><strong>Nothing from forks.</strong> Pull requests by strangers do not run on your servers.</li>
+        </ul>
+        <p><a class="link" href="https://github.com/lueli11/shipli/issues/99" aria-label="Vote for preview deployments on GitHub">Vote or say what you need</a></p>
+      </div>
+    </li>
+    <li class="stop" style="--c:var(--t-monitor)">
+      <p class="ver"><span class="num">0.7</span><span class="chip">Later</span></p>
+      <div class="card stopcard">
+        <h3>Find out what went wrong</h3>
+        <ul class="plan">
+          <li><strong>Logs with a history.</strong> Search the last days, also from pods that are gone. <a class="link" href="https://github.com/lueli11/shipli/issues/102" aria-label="Vote for logs with a history on GitHub">Vote</a></li>
+          <li><strong>A mail when an app stops answering,</strong> not only when it crashes. <a class="link" href="https://github.com/lueli11/shipli/issues/103" aria-label="Vote for a mail when an app stops answering on GitHub">Vote</a></li>
+        </ul>
+      </div>
+    </li>
+    <li class="stop" style="--c:var(--warn)">
+      <p class="ver"><span class="num">0.9</span><span class="chip">Later</span></p>
+      <div class="card stopcard">
+        <h3>No new features</h3>
+        <p>Only fixes, tests and documentation, until every point below is true.</p>
+      </div>
+    </li>
+  </ol>
+</section>
+
+<section class="wrap" id="stable" aria-labelledby="h-stable">
+  <div class="herotile goal">
+    <div class="head">
+      <h2 id="h-stable">1.0 when all of this is true</h2>
+      <p>1.0 is no feature. It means that other people can rely on Shipli.</p>
+    </div>
+    <ul class="checks">
+      <li>Two people who are not the author have run it for a week.</li>
+      <li>It was installed on three separate Proxmox hosts, and one of them was switched off.</li>
+      <li>A whole cluster was rebuilt from its backups by following the README.</li>
+      <li>Someone from outside has checked the isolation between users.</li>
+      <li>Every version since 0.5 updates to 1.0 with the button alone.</li>
+      <li>No open bug loses data or lets one user reach another.</li>
+    </ul>
+    <div class="promise">
+      <h3>What you can count on after that</h3>
+      <ul>
+        <li>An update within 1.x needs the button and nothing else.</li>
+        <li>Anything that goes away is announced at least one version before.</li>
+        <li>The tools of the MCP server keep working the same way within 1.x.</li>
+      </ul>
+    </div>
+    <p class="heroactions">
+      <a class="btn" href="https://github.com/lueli11/shipli#install-on-proxmox">Install it and help with the first point</a>
+    </p>
+  </div>
+</section>
+
+<section class="wrap" id="not-planned" aria-labelledby="h-not">
+  <div class="split">
+    <div class="head">
+      <h2 id="h-not">Not planned</h2>
+      <p>Shipli stays small enough for one person to look after. If you need one of these, tell me what for.</p>
+      <p><a class="link" href="https://github.com/lueli11/shipli/issues/new">Open an issue</a></p>
+    </div>
+    <ul class="card rows facts">
+      <li><strong>Teams.</strong> Only if people ask for them. Sharing projects touches the walls between users.</li>
+      <li><strong>GitLab and Gitea.</strong> Shipli works with GitHub.</li>
+      <li><strong>Databases other than Postgres.</strong></li>
+      <li><strong>Billing and a CDN.</strong></li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<footer class="wrap foot">
+  <p class="brand"><img src="icon.svg" alt="" width="28" height="28"><span>Shipli</span></p>
+  <p class="name">English <em>ship</em> plus the Swiss German <em>-li</em>, as in Müesli. Pronounced "Ship-lee".</p>
+  <ul>
+    <li><a class="link" href="./">Home</a></li>
+    <li><a class="link" href="https://github.com/lueli11/shipli">GitHub</a></li>
+    <li><a class="link" href="https://github.com/lueli11/shipli/blob/main/LICENSE">Licence: Apache-2.0</a></li>
+    <li><a class="link" href="fonts/OFL-Bricolage-Grotesque.txt">Font licences (OFL)</a></li>
+  </ul>
+</footer>
+</body>
+</html>

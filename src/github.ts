@@ -133,6 +133,10 @@ export async function listRepos(app: GithubApp): Promise<Repo[]> {
   return repos.sort((a, b) => a.fullName.localeCompare(b.fullName));
 }
 
+/** Nummer und heutiger Name eines Repos; unter seinem alten Namen findet GitHub es, bis ein neues Repo so heisst. repo: "owner/name". */
+export const findRepo = (repo: string, token: string): Promise<{ id: number; full_name: string }> =>
+  gh(`/repos/${repo}`, { auth: `Bearer ${token}` });
+
 /** Namen aller Branches; repo: "owner/name". Mehr als 1000 liefert es nicht, dann tippt der User den Namen ein. */
 export async function listBranches(app: GithubApp, repo: string): Promise<string[]> {
   const token = await installationToken(app);

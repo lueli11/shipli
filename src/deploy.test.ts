@@ -6,6 +6,7 @@ import { Writable } from 'node:stream';
 import { KubeConfig, Log } from '@kubernetes/client-node';
 import { followLog, waitFor, headSha, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, hostOf, appManifests, buildJob, digestOf } from './deploy.ts';
 import { parseQuantity } from './metrics.ts';
+import { commandJob } from './rollout.ts';
 
 const ok = { user: 'nino', project: 'blog', repo: 'https://github.com/lueli11/webseite', limits: { cpu_limit: 1000, memory_limit: 2048, storage_limit: 5120, max_projects: 3, volume_limit: 1024 } };
 
@@ -251,6 +252,31 @@ test('Cluster-Modus: zwei Pods auf verschiedene Nodes verteilt, ohne Ordner', ()
   assert.throws(() => validate({ ...ok, replicas: 2, volume: { path: '/app/data', mib: 1024 } }), /Cluster/);
   validate({ ...ok, replicas: 3 });
   for (const bad of [0, 4, 1.5, NaN]) assert.throws(() => validate({ ...ok, replicas: bad }), /Kopien/);
+});
+
+test('Healthcheck: nur mit Pfad, mit der Adresse der App als Host; ohne zählt wie bisher der Port', () => {
+  const spec = (health?: string) => (appManifests({ ...ok, health }, 'f'.repeat(40)) as unknown as { kind: string; spec: any }[]).find((o) => o.kind === 'Deployment')!.spec;
+  const plain = spec();
+  assert.deepEqual([plain.minReadySeconds, plain.template.spec.containers[0].readinessProbe], [undefined, { tcpSocket: { port: 3000 }, periodSeconds: 2 }]);
+  const { minReadySeconds, template } = spec('/health');
+  const { httpGet, tcpSocket } = template.spec.containers[0].readinessProbe;
+  assert.deepEqual([minReadySeconds, tcpSocket, httpGet.path, httpGet.port, httpGet.httpHeaders], [10, undefined, '/health', 3000, [{ name: 'Host', value: hostOf('nino', 'blog') }]]);
+});
+
+test('Befehl vor dem Umschalten: gleich abgeschottet wie die App, ohne Ordner, einmal und mit Frist', () => {
+  const input = { ...ok, env: { A: '1' }, volume: { path: '/app/data', mib: 256 }, database: { env: 'DATABASE_URL' }, health: '/health' };
+  const app = (appManifests(input, 'f'.repeat(40)) as unknown as { kind: string; spec: any }[]).find((o) => o.kind === 'Deployment')!.spec.template;
+  const job = commandJob(input, 'echo $(date) $$ "$A"', app, 'geheim');
+  const pod = job.spec!.template.spec!;
+  const [c] = pod.containers;
+  assert.deepEqual([pod.hostUsers, pod.automountServiceAccountToken, pod.securityContext, c.securityContext, c.resources], [false, false, app.spec.securityContext, app.spec.containers[0].securityContext, app.spec.containers[0].resources]);
+  assert.deepEqual([c.image, c.env, c.envFrom], [app.spec.containers[0].image, app.spec.containers[0].env, [{ secretRef: { name: 'geheim' } }]]);
+  assert.deepEqual([pod.volumes, c.volumeMounts, c.readinessProbe, c.ports, pod.restartPolicy, job.spec!.backoffLimit], [undefined, undefined, undefined, undefined, 'Never', 0]);
+  assert.ok(job.spec!.activeDeadlineSeconds && job.spec!.ttlSecondsAfterFinished);
+  // Kubernetes macht aus $$ ein $, sonst ersetzte es $(NAME) selbst
+  assert.equal(c.command!.at(-1)!.replaceAll('$$', () => '$'), 'echo $(date) $$ "$A"');
+  assert.match(c.command![2], /^sleep \d+; /, 'sonst weist die NetworkPolicy die erste Verbindung zur Datenbank ab');
+  for (const key of ['shipli/project', 'cnpg.io/cluster']) assert.equal(job.spec!.template.metadata!.labels![key], undefined);
 });
 
 test('Build-Log: reisst die Verbindung ab oder bleibt sie still, geht es an derselben Stelle weiter', async () => {

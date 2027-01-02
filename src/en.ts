@@ -497,6 +497,27 @@ export const EN: Record<string, string> = {
   '{0} "{1}": Pfad im Repo, z. B. Dockerfile oder apps/web': '{0} "{1}": path in the repo, e.g. Dockerfile or apps/web',
   'Stage "{0}": nur Buchstaben, Ziffern, . _ -': 'Stage "{0}": only letters, digits, . _ -',
 
+  // Sicher umschalten (src/rollout.ts)
+  'Sicher umschalten': 'Safe switch',
+  'Shipli schaltet erst auf die neue Version um, wenn sie läuft. Scheitert das, bleibt oder kommt die bisherige zurück. Hat die App einen dauerhaften Ordner oder passt keine zweite Kopie in deine Grenze, stoppt die bisherige zuerst: Dann ist die App offline, bis die neue läuft oder die bisherige wieder da ist, nach einem Fehler bis etwa vier Minuten. Beide Felder sind freiwillig und gelten ab dem nächsten Deploy.':
+    'Shipli switches to the new version only once it runs. If that fails, the previous one stays or comes back. If the app has a persistent folder, or a second copy does not fit into your limit, the previous version stops first: the app is then offline until the new one runs or the previous one is back, after a failure for up to about four minutes. Both fields are optional and take effect with the next deploy.',
+  'Healthcheck-Pfad': 'Health check path',
+  'Gesund heisst Status 2xx oder 3xx. Leer: Es reicht, dass die App auf ihrem Port lauscht. Shipli fragt auch nach dem Deploy weiter: Eine Kopie, die 30 Sekunden lang nicht gesund antwortet, bekommt keine Besucher mehr, bis es wieder geht. Prüft der Pfad die Datenbank, sind bei deren Ausfall alle Kopien weg, also besser nur die App selbst prüfen.':
+    'Healthy means status 2xx or 3xx. Empty: it is enough that the app listens on its port. Shipli keeps asking after the deploy: a copy that gives no healthy answer for 30 seconds gets no more visitors until it does. If the path checks the database, all copies are gone when the database fails, so better check only the app itself.',
+  'Befehl vor dem Umschalten': 'Command before the switch',
+  'Läuft nach jedem Build einmal, mit dem neuen Image, den Variablen und der Datenbank, höchstens 10 Minuten, und braucht so lange Platz für eine Kopie der App. Scheitert er, bleibt die bisherige Version. Der dauerhafte Ordner fehlt ihm, der hängt noch an der laufenden App. Beim Zurückrollen und beim Neustart ohne Build läuft er nicht. Eine Migration macht Shipli nie rückgängig, und die bisherige Version läuft kurz mit dem neuen Schema, nach einem Fehler auch länger: Sie muss damit umgehen können.':
+    'Runs once after each build, with the new image, the variables and the database, for at most 10 minutes, and needs room for one copy of the app in the meantime. If it fails, the previous version stays. It does not see the persistent folder, which is still attached to the running app. It does not run for a rollback or a restart without a build. Shipli never undoes a migration, and the previous version runs on the new schema for a moment, after a failure for longer: it has to cope with that.',
+  'Healthcheck "{0}": ein Pfad mit / am Anfang, z. B. /health': 'Health check "{0}": a path starting with /, e.g. /health',
+  'Befehl vor dem Umschalten: eine Zeile, höchstens 500 Zeichen': 'Command before the switch: one line, at most 500 characters',
+  'Für den Befehl vor dem Umschalten ist in deiner Grenze kein Platz: er braucht kurz so viel wie eine Kopie der App ({0} MiB RAM). Stoppe etwas, oder frag den Admin nach mehr.':
+    'There is no room in your limit for the command before the switch: it briefly needs as much as one copy of the app ({0} MiB RAM). Stop something, or ask the admin for more.',
+  'Der Befehl vor dem Umschalten war nach {0} Minuten nicht fertig und wurde abgebrochen. Die neue Version geht nicht live.': 'The command before the switch was not finished after {0} minutes and was stopped. The new version does not go live.',
+  'Der Befehl vor dem Umschalten wurde unterbrochen, zum Beispiel weil ein Server ausfiel. Die neue Version geht nicht live.': 'The command before the switch was interrupted, for example because a server failed. The new version does not go live.',
+  'Der Befehl vor dem Umschalten startet nicht, im Image fehlt /bin/sh. Die neue Version geht nicht live.': 'The command before the switch does not start, the image has no /bin/sh. The new version does not go live.',
+  'Der Befehl vor dem Umschalten braucht mehr RAM als erlaubt ({0} MiB). Die neue Version geht nicht live.': 'The command before the switch needs more RAM than allowed ({0} MiB). The new version does not go live.',
+  'Der Befehl vor dem Umschalten ist gescheitert (Exit-Code {0}), seine Ausgabe steht oben. Die neue Version geht nicht live.': 'The command before the switch failed (exit code {0}), its output is above. The new version does not go live.',
+  'Die neue Version antwortet auf {0} nicht mit 2xx oder 3xx': 'The new version does not answer on {0} with 2xx or 3xx',
+
   // Kopien
   'Kopien': 'Copies',
   'Anzahl Kopien': 'Number of copies',
@@ -542,8 +563,8 @@ export const EN: Record<string, string> = {
   'einmal': '1 ×',
   '512 MiB RAM aus deiner Grenze, die Grösse zählt zu Ordnern und Datenbanken': '512 MiB of your RAM limit, the size counts towards folders and databases',
   '(doppelt)': '(twice)',
-  '. Beim Build ist die Datenbank nicht erreichbar, Migrationen also im Startbefehl ausführen. Ob sie gesichert wird, legt der Admin fest.':
-    '. The database is not reachable during the build, so run migrations in the start command. Whether it is backed up is up to the admin.',
+  '. Beim Build ist die Datenbank nicht erreichbar: Migrationen gehören unter „Build“ in den Befehl vor dem Umschalten. Ob sie gesichert wird, legt der Admin fest.':
+    '. The database is not reachable during the build: put migrations into the command before the switch under “Build”. Whether it is backed up is up to the admin.',
   'URL als Variable': 'URL as variable',
   'Name der Variable': 'Variable name',
   'Datenbank anlegen': 'Create database',
@@ -964,6 +985,14 @@ export const EN: Record<string, string> = {
   'Neustart ohne Build, App starten': 'Restart without a build, starting the app',
   'Mit dauerhaftem Ordner {0}: die alte Version stoppt zuerst': 'With persistent folder {0}: the old version stops first',
   'Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst': 'No room for a second pod, the old version stops first',
+  'Warten, bis der Befehl des letzten Deploys fertig ist': 'Waiting for the command of the last deploy to finish',
+  'Befehl vor dem Umschalten: {0}': 'Command before the switch: {0}',
+  'Log der neuen Version': 'Log of the new version',
+  'Zurück auf die bisherige Version': 'Back to the previous version',
+  'Zurück auf die bisherige Version, die App bleibt gestoppt': 'Back to the previous version, the app stays stopped',
+  'Die bisherige Version läuft': 'The previous version is running',
+  'Die bisherige Version ist noch nicht bereit, schau unter „Logs“ nach': 'The previous version is not ready yet, have a look under “Logs”',
+  'Die bisherige Version liess sich nicht zurückstellen, Shipli versucht es gleich nochmals': 'The previous version could not be put back, Shipli tries again in a moment',
   'Warten, bis ein Build fertig ist (höchstens {0} gleichzeitig)': 'Waiting for a build to finish (at most {0} at a time)',
   'Läuft nach {0}:{1} min: {2}': 'Running after {0}:{1} min: {2}',
   'Läuft nach {0}:{1} min': 'Running after {0}:{1} min',

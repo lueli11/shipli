@@ -7,15 +7,16 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
-import { KubeConfig, type V1Job } from '@kubernetes/client-node';
+import { KubeConfig, type V1Deployment, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, deploysAhead, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback, setChecks, undoFailedRollouts } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
 import { createDatabase, deleteDatabase, refreshDatabases, refreshPolicies, setDatabaseEnv } from './databases.ts';
 import { dumpDatabase } from './db-dump.ts';
 import { envHash, imageBytes, runtimeLog } from './deploy.ts';
+import { envSecretIn } from './rollout.ts';
 import { envAt, githubAt, seal, unseal } from './crypt.ts';
 import { sql } from './db.ts';
 
@@ -43,6 +44,31 @@ const images = new Map<string, string>();
 const templates = new Map<string, { metadata: { annotations: Record<string, string> }; spec: { containers: { env: { name: string }[] }[] } }>();
 const secrets = new Map<string, Record<string, string>>();
 let jobs = 0;
+// Deployments, wie sie im Cluster stehen; starts: wird eine Version bereit? Und was sich daran ändert, der Reihe nach
+const deployments = new Map<string, V1Deployment>();
+let starts = (_d: V1Deployment) => true;
+let onApplied: (() => Promise<void>) | undefined;
+let rolling = false; // angewendet, aber noch nicht bereit
+let quotaFails = 0; // so oft meldet das Deployment noch, dass die Quota keinen Pod zulässt
+const steps: string[] = [];
+// Befehl vor dem Umschalten: der letzte Job, und wie er endet
+let command: V1Job | undefined;
+let onCommand: (() => Promise<void>) | undefined;
+let commandEnd: { type: string; reason?: string; exitCode: number } = { type: 'Complete', exitCode: 0 };
+const deletedSecrets: string[] = [];
+
+/** JSON-Patch auf ein Deployment; false: ein test schlug fehl. */
+function patchDeployment(target: V1Deployment, ops: { op: string; path: string; value?: unknown }[]): boolean {
+  for (const { op, path, value } of ops) {
+    const keys = path.split('/').slice(1).map((k) => k.replaceAll('~1', '/'));
+    const last = keys.pop()!;
+    const parent = keys.reduce((o, k) => (o as Record<string, unknown>)?.[k], target as unknown) as Record<string, unknown> | undefined;
+    if (op === 'test' && parent?.[last] !== value) return false;
+    if (op === 'replace') parent![last] = value;
+    if (op === 'remove') delete parent![last];
+  }
+  return true;
+}
 // clone scheitert: bei der ersten Abfrage läuft er noch, danach ist er gescheitert und nichts nach ihm startet
 let cloneFails: 'running' | 'terminated' | undefined;
 // was der nächste Build liefert, und Tag → Digest, wie zot es kennt
@@ -63,10 +89,10 @@ const created = new Set<string>();
 let folder: string | undefined;
 const folderDeletes: unknown[] = [];
 // belegte Grenze des Users, sonst kennt die API sie nicht
-let quotaUsed: Record<string, string> | undefined;
 // Namespaces, die es schon gibt, und jede NetworkPolicy, die ankam
 const namespaces = new Set<string>();
 const clusterPatches: unknown[] = [];
+let quotaUsed: Record<string, string> | undefined;
 const policies: { metadata: { name: string; namespace: string }; spec: { ingress: { from?: unknown }[] } }[] = [];
 // Job eines Datenbank-Downloads; dumpJob startet ihn, oder meldet 409, wenn schon einer läuft
 let dumpJob: ((job: V1Job) => number) | undefined;
@@ -100,11 +126,48 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
     if (!Array.isArray(patch)) images.set(pathname.split('/').at(-1)!, patch.spec.template.spec.containers[0].image);
     if (!Array.isArray(patch)) templates.set(pathname.split('/').at(-1)!, patch.spec.template);
   }
+  if (req.method === 'DELETE' && pathname.includes('/secrets/')) deletedSecrets.push(pathname.split('/').at(-1)!);
   if (req.method === 'PATCH' && pathname.includes('/secrets/') && !body.startsWith('[')) secrets.set(pathname.split('/').at(-1)!, JSON.parse(body).stringData);
   if (req.method === 'PATCH' && pathname.includes('/networkpolicies/')) policies.push(JSON.parse(body));
   if (req.method === 'PATCH' && pathname.includes('/clusters/')) clusterPatches.push([pathname.split('/').slice(-3).join('/'), req.headers['content-type'], JSON.parse(body).spec]);
   const json = (value: unknown, status = 200) => void (lost ? req.socket.destroy() : res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value)));
   const last = pathname.split('/').at(-1)!;
+  if (pathname.includes('/deployments/') || pathname.endsWith('/v1/deployments')) {
+    if (pathname.endsWith('/deployments')) return json({ items: [...deployments.values()].filter((d) => d.metadata!.labels?.['shipli/rollout']) });
+    const key = `${pathname.split('/').at(-3)}/${last}`;
+    const known = deployments.get(key);
+    if (req.method === 'PATCH') {
+      const patch = JSON.parse(body);
+      if (Array.isArray(patch)) {
+        if (known && !patchDeployment(known, patch)) return json({ kind: 'Status', code: 422 }, 422);
+        return json(known ?? {});
+      }
+      steps.push(`Deployment ${patch.spec.template.spec.containers[0].image.split(':').at(-1)[0]}`);
+      deployments.set(key, { ...patch, metadata: { ...patch.metadata, uid: 'd1', generation: 1 } });
+      rolling = true;
+      await onApplied?.();
+      return json(deployments.get(key));
+    }
+    if (req.method === 'GET') {
+      if (!known) return json({ kind: 'Status', code: 404 }, 404);
+      if (rolling) await onRollout?.();
+      const failing = !!known.metadata!.labels!['shipli/rollout'] && quotaFails-- > 0;
+      const n = starts(known) && !failing ? known.spec!.replicas : 0;
+      if (n === known.spec!.replicas && unobserved <= 0) rolling = false;
+      return json({ ...known, status: { ...(failing && { conditions: [{ type: 'ReplicaFailure', status: 'True', message: 'exceeded quota: shipli-default' }] }), observedGeneration: unobserved-- > 0 ? 0 : 1, updatedReplicas: n, availableReplicas: n } });
+    }
+  }
+  if (pathname.includes('/shipli-u-') && command && req.url!.includes('job-name%3Dc1')) return json({ items: [{ metadata: { name: 'c1-pod' }, status: { containerStatuses: [{ name: 'app', state: { terminated: commandEnd } }] } }] });
+  if (last === 'c1-pod') return json({ metadata: { name: last }, status: { containerStatuses: [{ name: 'app', state: { terminated: commandEnd } }] } });
+  if (pathname.endsWith('/c1-pod/log')) return void res.end('migriert\n');
+  if (last === 'c1') return json({ status: { conditions: [{ ...commandEnd, status: 'True' }] } });
+  if (!dumpJob && pathname.includes('/shipli-u-') && last === 'jobs') {
+    if (req.method === 'GET') return json({ items: [] });
+    command = JSON.parse(body);
+    steps.push('Befehl');
+    await onCommand?.();
+    return json({ metadata: { name: 'c1', uid: 'c-uid' } });
+  }
   if (pathname === '/metrics') return void res.end(zotMetrics);
   if (pathname === '/v2/') return json({}, 401); // zot ohne Anmeldung: lebt
   if (pathname.startsWith('/v2/') && req.method === 'HEAD') {
@@ -161,11 +224,6 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
     return json({ metadata: { name: last }, status: { initContainerStatuses: ['clone', 'prepare'].map((name) => ({ name, state: done })), containerStatuses: [{ name: 'build', state: done }] } });
   }
   if (pathname.endsWith('/jobs/b1')) return json({ status: buildStatus });
-  if (req.method === 'GET' && pathname.includes('/deployments/')) {
-    await onRollout?.();
-    const n = pods.get(last);
-    return json({ metadata: { generation: 1 }, spec: { replicas: n }, status: { observedGeneration: unobserved-- > 0 ? 0 : 1, updatedReplicas: n, availableReplicas: n } });
-  }
   if (req.method === 'GET' || req.method === 'DELETE') return json({ kind: 'Status', code: 404 }, 404);
   return json(JSON.parse(body));
 }
@@ -660,7 +718,7 @@ test('Neustart ohne Build: gleiches Image, neue Variablen, auch wenn sich Branch
   assert.deepEqual([d.status, d.sha, d.branch], ['done', '1'.repeat(40), 'main'], d.log);
   assert.match(d.log, /▸ Neustart ohne Build, App starten[\s\S]*Läuft nach/);
   assert.doesNotMatch(d.log, /Zurück/);
-  assert.deepEqual([jobs, images.get('restart'), secrets.get('restart-env')], [before, image, { MODE: 'neu' }]);
+  assert.deepEqual([jobs, images.get('restart'), secrets.get(envSecretIn(deployments.get(`shipli-u-${u.name}/restart`)!.spec)!)], [before, image, { MODE: 'neu' }]);
   assert.equal(restart(), String(r.id));
   assert.equal((await getProject(u.id, id))!.branch, 'release/1.0');
 
@@ -756,19 +814,236 @@ test('Zurückrollen: ein früherer Neustart des laufenden Pods gilt nicht als Ab
   });
   try {
     for (const [ready, status] of [[false, 'failed'], [true, 'done']] as const) {
-      [appPods, unobserved] = [[pod(ready)], 1];
+      [appPods, unobserved] = [[pod(ready)], 2];
       const d = await startRollback(u, id, old);
       await d.run();
       assert.equal((await getDeployment(u.id, d.id))!.status, status);
     }
     // Neustart, weil die App abstürzt: ihr alter Pod hat dasselbe Image und dieselben Variablen, zählt aber nicht
-    [appPods, unobserved] = [[pod(false)], 1];
+    [appPods, unobserved] = [[pod(false)], 2];
     const d = await startRestart(u, id);
     await d.run();
     assert.equal((await getDeployment(u.id, d.id))!.status, 'done');
   } finally {
     [appPods, unobserved] = [[], 0];
   }
+});
+
+/** Die neue Version mit diesem Zeichen stürzt ab, jede andere läuft. */
+function crashes(c: string) {
+  starts = (d) => !d.spec!.template.spec!.containers[0].image!.includes(`:${c.repeat(40)}`);
+  onApplied = async () => {
+    appPods = [...deployments.values()].filter((d) => !starts(d)).map((d) => ({
+      metadata: { name: 'neu-1', annotations: d.spec!.template.metadata!.annotations }, spec: d.spec!.template.spec,
+      status: { containerStatuses: [{ name: 'app', ready: false, restartCount: 1, state: { waiting: {} }, lastState: { terminated: { exitCode: 3 } } }] },
+    }));
+  };
+}
+function allStart() {
+  [starts, onApplied, appPods] = [() => true, undefined, []];
+}
+
+test('Neue Version stürzt ab: die bisherige steht wieder da, mit ihrem Image, ihren Variablen und so vielen Kopien', db, async () => {
+  const u = await newUser('schlecht');
+  const id = await createProject(u, 'schlecht', 'https://github.com/lueli11/webseite');
+  const key = `shipli-u-${u.name}/schlecht`;
+  await setEnv(u.id, id, 'MODE', 'gut');
+  await deployed(u, id, '1');
+  const good = structuredClone(deployments.get(key)!);
+  assert.equal(good.metadata!.labels!['shipli/rollout'], undefined, 'nach einem geglückten Deploy ist nichts offen');
+  const goodSecret = envSecretIn(good.spec)!;
+  try {
+    crashes('2');
+    await setEnv(u.id, id, 'MODE', 'kaputt');
+    deletedSecrets.length = 0;
+    const d = await startDeploy(u, id, '2'.repeat(40));
+    await d.run();
+    const failed = (await getDeployment(u.id, d.id))!;
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.log, /▸ Log der neuen Version\n.*davor[\s\S]*▸ Zurück auf die bisherige Version\n▸ Die bisherige Version läuft\n\n✖ Die App stürzt beim Start ab \(Exit-Code 3\)/);
+    const now = deployments.get(key)!;
+    assert.deepEqual([now.spec!.template, now.spec!.replicas], [good.spec!.template, 1]);
+    assert.deepEqual([now.metadata!.labels!['shipli/rollout'], now.metadata!.annotations], [undefined, undefined]);
+    assert.deepEqual(secrets.get(goodSecret), { MODE: 'gut' });
+    assert.ok(deletedSecrets.length === 1 && !deletedSecrets.includes(goodSecret), 'nur das der kaputten Version');
+
+    // ein älteres Shipli liess das kaputte Image stehen: zurück geht es trotzdem auf das letzte gute
+    now.spec!.template.spec!.containers[0].image = good.spec!.template.spec!.containers[0].image!.replace(/:1+@.*/, `:${'5'.repeat(40)}`);
+    await (await startDeploy(u, id, '2'.repeat(40))).run();
+    assert.deepEqual(deployments.get(key)!.spec!.template, good.spec!.template);
+
+    // ein Deploy von Hand startet eine gestoppte App: scheitert er, läuft die alte Version, und die Anzeige sagt das auch
+    await setStopped(u, id, true);
+    await (await startDeploy(u, id, '2'.repeat(40))).run();
+    assert.deepEqual([deployments.get(key)!.spec!.replicas, (await getProject(u.id, id))!.stopped], [1, false]);
+  } finally {
+    allStart();
+  }
+});
+
+// Die alte Vorlage kennt nur die Datenbank von damals, der Befehl bekam die vom Start des Deploys
+test('Datenbank während eines Deploys geändert: der Befehl und die zurückgestellte Version haben die Variable von jetzt', db, async () => {
+  const u = await newUser('dbzurueck');
+  const id = await createProject(u, 'dbzurueck', 'https://github.com/lueli11/webseite');
+  const key = `shipli-u-${u.name}/dbzurueck`;
+  const names = (d: V1Deployment | V1Job) => d.spec!.template.spec!.containers[0].env!.map((e) => e.name);
+  await createDatabase(u, id, 512, 'DATABASE_URL');
+  await deployed(u, id, '1');
+  assert.deepEqual(names(deployments.get(key)!), ['PORT', 'DATABASE_URL']);
+  try {
+    await setChecks(u.id, id, null, 'npm run migrate');
+    buildLog = async (res) => { await setDatabaseEnv(u, id, 'IM_BUILD'); res.end('gebaut\n'); };
+    crashes('2');
+    const bad = onApplied!;
+    onApplied = async () => { onApplied = bad; await bad(); await setDatabaseEnv(u, id, 'IM_ROLLOUT'); };
+    const d = await startDeploy(u, id, '2'.repeat(40));
+    await d.run();
+    assert.match((await getDeployment(u.id, d.id))!.log, /Zurück auf die bisherige Version/);
+    assert.deepEqual(names(command!), ['PORT', 'IM_BUILD']);
+    assert.match(deployments.get(key)!.spec!.template.spec!.containers[0].image!, /:1+@/);
+    assert.deepEqual(names(deployments.get(key)!), ['PORT', 'IM_ROLLOUT']);
+
+    // dasselbe, wenn eine andere Replika zurückstellt
+    allStart();
+    buildLog = (res) => void res.end('gebaut\n');
+    let undone: string[] | undefined;
+    const dead = await startDeploy(u, id, '2'.repeat(40));
+    onApplied = async () => {
+      onApplied = undefined;
+      await setDatabaseEnv(u, id, 'ANDERE_REPLIKA');
+      await sql`UPDATE deployments SET status = 'failed' WHERE id = ${dead.id}`;
+      await undoFailedRollouts();
+      undone = names(deployments.get(key)!); // danach gleicht der tote Deploy hier selbst noch ab
+    };
+    await dead.run();
+    assert.deepEqual(undone, ['PORT', 'ANDERE_REPLIKA']);
+  } finally {
+    allStart();
+    buildLog = (res) => void res.end('gebaut\n');
+    command = undefined;
+  }
+});
+
+test('Replika stirbt mitten im Rollout: eine andere stellt zurück, aber nie unter einem laufenden Deploy', db, async () => {
+  const u = await newUser('tot');
+  const id = await createProject(u, 'tot', 'https://github.com/lueli11/webseite');
+  const key = `shipli-u-${u.name}/tot`;
+  await deployed(u, id, '1');
+  const good = structuredClone(deployments.get(key)!.spec!.template);
+  const d = await startDeploy(u, id, '2'.repeat(40));
+  let open: V1Deployment | undefined;
+  onApplied = async () => {
+    onApplied = undefined;
+    await undoFailedRollouts();
+    open = structuredClone(deployments.get(key));
+    // gilt als abgebrochen, und die andere Replika räumt auf, während diese hier doch noch weitermacht
+    await sql`UPDATE deployments SET status = 'failed' WHERE id = ${d.id}`;
+    await undoFailedRollouts();
+  };
+  await d.run();
+  assert.equal(open!.metadata!.labels!['shipli/rollout'], String(d.id));
+  assert.match(open!.spec!.template.spec!.containers[0].image!, /:2+@/, 'während des Deploys bleibt alles');
+  assert.deepEqual(deployments.get(key)!.spec!.template, good);
+  const after = (await getDeployment(u.id, d.id))!;
+  assert.equal(after.status, 'failed');
+  assert.match(after.log, /inzwischen abgebrochen/);
+});
+
+test('Befehl vor dem Umschalten: einmal nach dem Build, davor ändert sich an der App nichts, scheitert er, bleibt alles', db, async () => {
+  const u = await newUser('befehl');
+  const id = await createProject(u, 'befehl', 'https://github.com/lueli11/webseite');
+  await setEnv(u.id, id, 'MODE', 'x');
+  const first = await deployed(u, id, '1');
+  await setChecks(u.id, id, ' /health ', ' npm run migrate ');
+  const reset = () => { [onCommand, command, steps.length, commandEnd] = [undefined, undefined, 0, { type: 'Complete', exitCode: 0 }]; };
+  try {
+    reset();
+    let ahead: number[] | undefined; // welche Builds der nächste Deploy abwarten müsste, während der Befehl läuft
+    onCommand = async () => { ahead = await deploysAhead(2 ** 31 - 1); };
+    const ok = (await getDeployment(u.id, await deployed(u, id, '2')))!;
+    assert.ok(ahead && !ahead.includes(ok.id), 'der Befehl hält niemand anderen auf');
+    assert.match(ok.log, /gebaut[\s\S]*▸ Befehl vor dem Umschalten: npm run migrate\nmigriert\n[\s\S]*App starten/);
+    assert.deepEqual(steps, ['Befehl', 'Deployment 2']);
+    const { command: cmd, image } = command!.spec!.template.spec!.containers[0];
+    assert.deepEqual([cmd![0], cmd!.at(-1)], ['/bin/sh', 'npm run migrate']);
+    assert.match(image!, /:2+@sha256:2+$/);
+    assert.ok(!JSON.stringify(command).includes('shipli/project'), 'sonst schickte der Service der App Besucher hierhin');
+
+    for (const [end, reason] of [
+      [{ type: 'Failed', exitCode: 1 }, /gescheitert \(Exit-Code 1\)/], [{ type: 'Failed', reason: 'DeadlineExceeded', exitCode: 137 }, /nach 10 Minuten nicht fertig/],
+    ] as const) {
+      reset();
+      commandEnd = end;
+      const d = await startDeploy(u, id, '3'.repeat(40));
+      await d.run();
+      const failed = (await getDeployment(u.id, d.id))!;
+      assert.equal(failed.status, 'failed');
+      assert.match(failed.log, reason);
+      assert.match(failed.log, /migriert/);
+      assert.deepEqual(steps, ['Befehl']);
+    }
+
+    // während des Builds gesperrt
+    reset();
+    buildLog = async (res) => { await sql`UPDATE users SET suspended_at = now() WHERE id = ${u.id}`; res.end('gebaut\n'); };
+    await (await startDeploy(u, id, '3'.repeat(40))).run();
+    buildLog = (res) => void res.end('gebaut\n');
+    await sql`UPDATE users SET suspended_at = NULL WHERE id = ${u.id}`;
+    assert.deepEqual([command, steps], [undefined, []]);
+
+    // weder beim Zurückrollen noch beim Neustart
+    reset();
+    await (await startRollback(u, id, first)).run();
+    await (await startRestart(u, id)).run();
+    assert.deepEqual([command, steps], [undefined, ['Deployment 1', 'Deployment 1']]);
+
+    // kein Platz: der Befehl startet nicht, und die App bleibt
+    reset();
+    await sql`UPDATE users SET memory_limit = 128 WHERE id = ${u.id}`;
+    namespaces.add('shipli-default');
+    quotaUsed = { 'limits.memory': '128Mi' };
+    const full = await startDeploy(u, id, '4'.repeat(40));
+    await full.run();
+    assert.match((await getDeployment(u.id, full.id))!.log, /in deiner Grenze kein Platz/);
+    assert.deepEqual(steps, []);
+  } finally {
+    reset();
+    quotaUsed = undefined;
+    namespaces.delete('shipli-default');
+  }
+});
+
+// ausprobiert in k3d am 02.01.2027: bei voller Quota meldete Kubernetes den Fehler noch, als der alte Pod schon weg war, und jede gute Version ging zurück
+test('Volle Quota: ein Quota-Fehler gleich nach dem Ende des alten Pods stellt eine gute Version nicht zurück', db, async () => {
+  const u = await newUser('randvoll');
+  const id = await createProject(u, 'randvoll', 'https://github.com/lueli11/webseite');
+  await deployed(u, id, '1');
+  try {
+    await sql`UPDATE users SET memory_limit = 128 WHERE id = ${u.id}`;
+    namespaces.add('shipli-default');
+    [quotaUsed, quotaFails] = [{ 'limits.memory': '128Mi' }, 1];
+    const d = await startDeploy(u, id, '2'.repeat(40));
+    await d.run();
+    const { status, log } = (await getDeployment(u.id, d.id))!;
+    assert.match(log, /die alte Version stoppt zuerst/);
+    assert.equal(status, 'done', log);
+    assert.equal(quotaFails < 1, true, 'der Fehler kam vor');
+  } finally {
+    [quotaUsed, quotaFails] = [undefined, 0];
+    namespaces.delete('shipli-default');
+  }
+});
+
+test('Healthcheck und Befehl: geprüft, leer heisst ohne', db, async () => {
+  const u = await newUser('pruefen');
+  const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+  const now = async () => { const p = (await getProject(u.id, id))!; return [p.health_path, p.pre_deploy_command]; };
+  await setChecks(u.id, id, '/api/health?full=1', 'npm run migrate && echo $HOME');
+  for (const bad of ['health', 'http://x/', '/a b', '/a#b', '/a\nb', '/ü', `/${'a'.repeat(200)}`]) await assert.rejects(setChecks(u.id, id, bad, null), /Healthcheck/, bad);
+  for (const bad of ['a\nb', 'a\0b', 'a\ud800', 'x'.repeat(501)]) await assert.rejects(setChecks(u.id, id, null, bad), /eine Zeile/, bad);
+  assert.deepEqual(await now(), ['/api/health?full=1', 'npm run migrate && echo $HOME']);
+  await setChecks(u.id, id, ' ', '');
+  assert.deepEqual(await now(), [null, null]);
 });
 
 test('Gescheiterter Deploy: genau eine Mail an den Besitzer, höchstens fünf in 15 Minuten', db, async () => {

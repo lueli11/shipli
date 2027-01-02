@@ -198,6 +198,11 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS dockerfile text;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS docker_context text;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS docker_target text;
 
+-- sicher umschalten (src/rollout.ts): Pfad, der vor dem Umschalten mit 2xx oder 3xx antworten muss, und ein Befehl, der
+-- einmal davor läuft, z. B. eine Migration. NULL: wie vorher, nur der Port zählt
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS health_path text;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS pre_deploy_command text;
+
 -- Betriebsart: 1 = einzeln, 2 = Cluster (zwei Pods auf verschiedenen Nodes, übersteht den Ausfall eines Nodes)
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS replicas int NOT NULL DEFAULT 1 CHECK (replicas IN (1, 2));
 -- seit setReplicas auch 3; die Datenbank bleibt bei höchstens 2 Instanzen (dbInstances in src/databases.ts)

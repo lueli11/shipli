@@ -168,7 +168,7 @@ muss_scheitern "wiederherstellen: PV für shipli-system" kubectl create --as="$w
 muss_scheitern "wiederherstellen: PV auf ein bestehendes Volume" kubectl create --as="$wh" --dry-run=server -f - <<<"$(pv shipli-r-evil "$ns" "$(csi pvc-fremd)")"
 muss_scheitern "wiederherstellen: PVC in shipli-system löschen" kubectl -n shipli-system delete pvc shipli-db-1 --as="$wh" --dry-run=server
 muss_scheitern "wiederherstellen: Datenbank von Shipli löschen" kubectl -n shipli-system delete clusters.postgresql.cnpg.io shipli-db --as="$wh" --dry-run=server
-muss_scheitern "wiederherstellen: Secret einer App löschen" kubectl -n "$ns" delete secret "$project-env" --as="$wh" --dry-run=server
+muss_scheitern "wiederherstellen: Secret einer App löschen" kubectl -n "$ns" delete secret "$(kubectl -n "$ns" get deploy "$project" -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].secretRef.name}')" --as="$wh" --dry-run=server
 db_pv=$(kubectl -n shipli-system get pvc shipli-db-1 -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)
 [ -z "$db_pv" ] || muss_scheitern "wiederherstellen: PV der Shipli-Datenbank ändern" kubectl patch pv "$db_pv" --type=merge -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' --as="$wh" --dry-run=server
 # und was er braucht, muss gehen, sonst scheitert jedes Zurückholen erst am User

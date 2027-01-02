@@ -48,6 +48,7 @@ What this does not cover: one VM has no failover (it can [grow to three](#after-
 - Invite-only sign-up by default; you can also let people request an invite and approve them one by one, each with their own limits. Every user works in their own isolated namespace
 - Connect a GitHub repo (private ones too), choose a branch per project or follow the default one, deploy on every push with the result shown next to the commit on GitHub, no Dockerfile needed (Railpack), or build your own Dockerfile with path, context and stage
 - Roll back to an earlier deploy within seconds, without a new build. The registry keeps the images of about the last five commits per project. Changed variables or a changed folder can go live the same way: restart the running version without a build
+- [Safe deploys](#safe-deploys): a broken new version does not replace the running one. Optional per project: a health check path, and a command such as a migration that has to succeed first
 - Per project: run it single (one pod) or in cluster mode (two or three pods on different nodes, you can switch at any time, survives a node outage and redeploys without downtime, no persistent folder)
 - A Postgres database per project with one click (CloudNativePG in the user's namespace, two instances with failover in cluster mode); its connection URL becomes an environment variable without Shipli ever showing or storing the password. Download all data as an SQL file whenever you like, or [import](#move-to-shipli) a dump or a database from another provider
 - With an S3 bucket, hourly and daily backups; owners restore the folder or database of a project themselves
@@ -258,6 +259,20 @@ Any other Postgres up to version 18 works the same way if it is reachable from t
 Roles, permissions, event triggers and publications of the old provider are left out, and so are extensions that only monitor it. If a table needs an extension Shipli does not have, the import stops and names it.
 
 Shipli keeps the connection URL only as a secret of the import job and deletes it once the job runs. The job lives in your namespace and has the same network rules as your apps, so it cannot reach private networks. MCP can set many variables at once, but takes no connection URLs.
+
+## Safe deploys
+
+A new version replaces the running one only once it runs. If it crashes or never gets ready, the deploy fails, its log shows the last lines of the app, and Shipli puts the previous version back, with its image and its variables. Two optional settings per project, under "Build", make the check stricter:
+
+- **Health check path**, for example `/health`: has to answer with 2xx or 3xx for 10 seconds. Without it an open port is enough, so an app that answers every request with 500 still goes live. Redirects to another path of the app are followed, and the `Host` header is the Shipli address of the app. The check keeps running after the deploy: a copy without a healthy answer for 30 seconds gets no traffic until it recovers. If the path checks the database, all copies are gone when the database fails, so check only the app itself.
+- **Command before the switch**, for example `npm run migrate`: runs once per build, in the new image, with the variables and the database of the project, and with the limits and network rules of the app. If it fails or takes longer than 10 minutes, the previous version stays, and the output is in the log of the deploy.
+  - It needs `/bin/sh` in the image, and room for one more copy of the app in the user's limit.
+  - It does not see the persistent folder, which is still attached to the running app. Migrate an SQLite file in the start command instead.
+  - It does not run for a rollback or a restart without a build. Shipli never undoes a migration, and the previous version runs on the new schema for a moment, after a failed deploy for longer. Keep migrations compatible with the version before.
+
+**Short downtime in two cases:** an app with a persistent folder, or without room for a second copy in the user's limit, has to stop before the new version starts. If the new version fails, the previous one starts again by itself. A crash costs seconds; a version that never gets ready costs about three minutes plus the start of the previous one.
+
+The registry keeps the images of the last five commits that were built. After five failed deploys in a row, the image of the running version can be gone after a day, and it could then no longer start on another node.
 
 ## How it works
 

@@ -195,6 +195,23 @@ test('Deployments: der Verlauf ist da, bevor zot antwortet, die Knöpfe zum Zur�
   await sql`DELETE FROM deployments WHERE id IN (${old.id}, ${now.id})`;
 });
 
+test('gestoppte App: nirgends „läuft“, der Deploy ist fertig', async () => {
+  const emil = await account('emil');
+  await sql`INSERT INTO deployments (project_id, status, sha) VALUES (${emil.project}, 'done', ${'b'.repeat(40)})`;
+  const page = async (tab: string, lang?: string) => (await get(`/projects/${emil.project}?tab=${tab}`, emil, 'GET', lang)).text();
+  assert.match(await page('uebersicht'), />läuft</);
+  await sql`UPDATE projects SET stopped = true WHERE id = ${emil.project}`;
+  for (const tab of ['uebersicht', 'deployments']) {
+    const [de, en] = [await page(tab), await page(tab, 'en')];
+    assert.ok(de.includes('>Gestoppt<') && de.includes('>fertig<') && !de.includes('>läuft<'), tab);
+    assert.ok(en.includes('>Stopped<') && en.includes('>done<') && !en.includes('>running<'), `${tab} (en)`);
+  }
+  // baut sie gerade, steht beides da
+  await sql`INSERT INTO deployments (project_id, status) VALUES (${emil.project}, 'building')`;
+  const html = await page('domains');
+  assert.ok(html.includes('>Gestoppt<') && html.includes('>baut …<'));
+});
+
 test('Startseite: die Projekte warten nicht auf GitHub, die Repos kommen nach', async () => {
   const dora = await account('dora');
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs1', format: 'pem' } }).privateKey;

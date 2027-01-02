@@ -148,6 +148,7 @@ export const EN: Record<string, string> = {
   'noch nie deployt': 'never deployed',
   'baut …': 'building …',
   'läuft': 'running',
+  'fertig': 'done',
   'fehlgeschlagen': 'failed',
 
   // Nutzung und Monitoring

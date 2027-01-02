@@ -40,6 +40,7 @@
     <a class="navchip" style="--c:var(--t-usage)" href="#compare">Compare</a>
     <a class="navchip" style="--c:var(--t-monitor)" href="#features">Features</a>
     <a class="navchip" style="--c:var(--warn)" href="#limits">Limits</a>
+    <a class="navchip" style="--c:var(--t-projects)" href="roadmap.html">Roadmap</a>
   </nav>
   <a class="btn" href="https://github.com/lueli11/shipli">GitHub</a>
 </header>
@@ -233,6 +234,37 @@
   </div>
 </section>
 
+<section class="wrap" id="start" aria-labelledby="h-start">
+  <div class="head">
+    <h2 id="h-start">Try it first, or host it yourself</h2>
+  </div>
+  <div class="two ways">
+    <div class="card listcard" style="--c:var(--t-monitor)">
+      <h3>Try Shipli</h3>
+      <p>On the author's own instance.</p>
+      <ul>
+        <li>Nothing to install</li>
+        <li>Free, by invite. Requests are approved by hand.</li>
+        <li>It is a homelab, so there is no uptime promise.</li>
+        <li>Accounts can be removed again.</li>
+      </ul>
+      <a class="btn" href="https://shipli.jonasleuenberger.com/registrieren">Request an invite</a>
+    </div>
+    <div class="card listcard" style="--c:var(--ok)">
+      <h3>Host it yourself</h3>
+      <p>On your own Proxmox server.</p>
+      <ul>
+        <li>Your apps and databases run on your own hardware.</li>
+        <li>As many users as your servers can carry</li>
+        <li>Every feature included, no paid edition</li>
+        <li>Open source under Apache 2.0</li>
+      </ul>
+      <a class="btn-primary" href="#install">Install Shipli</a>
+    </div>
+  </div>
+  <p class="aside"><strong>Small paid beta:</strong> 3 to 5 people can keep their apps running on the author's instance for CHF 5 a month. Database and backups are included, and you can stop any time. It is still a homelab without an uptime promise. Interested? Write "beta" in the <a class="link" href="https://shipli.jonasleuenberger.com/registrieren">invite request</a>.</p>
+</section>
+
 <section class="wrap" id="limits" aria-labelledby="h-lim">
   <div class="head">
     <h2 id="h-lim">Requirements and honest limits</h2>
@@ -257,7 +289,7 @@
         <li>Your router and internet connection stay single.</li>
         <li>Shipli always creates its own cluster. It does not install into one you already have.</li>
         <li>Postgres only. No other databases.</li>
-        <li>No preview deployments, billing, CDN or teams.</li>
+        <li><span>No billing, CDN or teams. Preview deployments are <a class="link" href="roadmap.html">planned</a>.</span></li>
         <li>Backups are off until you give Shipli a NAS (NFS) or an S3 bucket.</li>
       </ul>
     </div>
@@ -283,7 +315,6 @@
       <a class="btn" href="https://github.com/lueli11/shipli#install-on-proxmox">Read the install guide</a>
       <span>If the installer stops, <code>shipli status</code> says why, and it continues where it stopped.</span>
     </p>
-    <p class="aside">Want to look around first? <a class="inklink" href="https://shipli.jonasleuenberger.com/registrieren">Request an invite</a> on the author's own instance. Requests are approved by hand. It is a homelab, so there is no uptime promise, and accounts can be removed again.</p>
   </div>
 </section>
 
@@ -295,6 +326,7 @@
   <ul>
     <li><a class="link" href="https://github.com/lueli11/shipli">GitHub</a></li>
     <li><a class="link" href="https://github.com/lueli11/shipli/blob/main/LICENSE">Licence: Apache-2.0</a></li>
+    <li><a class="link" href="roadmap.html">Roadmap</a></li>
     <li><a class="link" href="https://github.com/lueli11/shipli/blob/main/SECURITY.md">Security policy</a></li>
     <li><a class="link" href="fonts/OFL-Bricolage-Grotesque.txt">Font licences (OFL)</a></li>
   </ul>

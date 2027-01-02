@@ -3,17 +3,17 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
-import { refreshDatabases, refreshPolicies } from './databases.ts';
+import { createDatabase, deleteDatabase, refreshDatabases, refreshPolicies, setDatabaseEnv } from './databases.ts';
 import { dumpDatabase } from './db-dump.ts';
 import { envHash, imageBytes, runtimeLog } from './deploy.ts';
 import { envAt, githubAt, seal, unseal } from './crypt.ts';
@@ -31,6 +31,7 @@ const kinds: Record<string, string> = {
 };
 let buildLog: (res: ServerResponse) => void | Promise<void> = (res) => void res.end('gebaut\n');
 let onDelete: (() => Promise<void>) | undefined;
+let onApply: (() => Promise<void>) | undefined; // kurz bevor ein Deployment ankommt
 let gateLog = '';
 let buildStatus: { succeeded?: number; failed?: number } = { succeeded: 1 };
 let zotMetrics = '';
@@ -39,7 +40,7 @@ let zotManifest: unknown = { layers: [{ size: 1000 }] };
 const pods = new Map<string, number>();
 const images = new Map<string, string>();
 // Vorlage der Pods und Inhalt der Secrets, wie zuletzt angelegt
-const templates = new Map<string, { metadata: { annotations: Record<string, string> } }>();
+const templates = new Map<string, { metadata: { annotations: Record<string, string> }; spec: { containers: { env: { name: string }[] }[] } }>();
 const secrets = new Map<string, Record<string, string>>();
 let jobs = 0;
 // clone scheitert: bei der ersten Abfrage läuft er noch, danach ist er gescheitert und nichts nach ihm startet
@@ -48,10 +49,21 @@ let cloneFails: 'running' | 'terminated' | undefined;
 let builtDigest = `sha256:${'a'.repeat(64)}`;
 const tags = new Map<string, string>();
 let onHead: (() => Promise<void>) | undefined;
+let onScale: (() => Promise<number | void>) | undefined; // bevor nur die Anzahl Pods ankommt; eine Zahl ist der Fehler, der zurückkommt
+let onRollout: (() => Promise<void>) | undefined; // bei jeder Abfrage, ob die App schon läuft
 // Pods der App, und wie viele Abfragen lang der Controller die neue Vorlage noch nicht gesehen hat
 let appPods: unknown[] = [];
 let unobserved = 0;
 const appLogs: string[] = [];
+// Aussetzer der Kubernetes-API: nach skip passenden Anfragen scheitert eine, mit 503, abgerissener Verbindung, oder sie
+// kommt an und nur ihre Antwort geht verloren
+let outage: { at: RegExp; skip: number; kind: '503' | 'Abbruch' | 'Antwort verloren' } | undefined;
+// Jobs und Secrets der Builds, und der Ordner der App, falls es ihn gibt, samt den Versuchen, ihn zu löschen
+const created = new Set<string>();
+let folder: string | undefined;
+const folderDeletes: unknown[] = [];
+// belegte Grenze des Users, sonst kennt die API sie nicht
+let quotaUsed: Record<string, string> | undefined;
 // Namespaces, die es schon gibt, und jede NetworkPolicy, die ankam
 const namespaces = new Set<string>();
 const clusterPatches: unknown[] = [];
@@ -62,11 +74,27 @@ const dbStatus = { spec: { instances: 1 }, status: { phase: 'Cluster in healthy 
 
 async function cluster(req: IncomingMessage, res: ServerResponse) {
   const { pathname } = new URL(req.url!, 'http://x');
+  let lost = false;
+  if (outage?.at.test(`${req.method} ${req.url}`) && outage.skip-- === 0) {
+    const { kind } = outage;
+    outage = undefined;
+    if (kind === 'Abbruch') return void req.socket.destroy();
+    if (kind === '503') return void res.writeHead(503, { 'Content-Type': 'text/plain' }).end('apiserver not ready');
+    lost = true;
+  }
   let body = '';
   for await (const chunk of req) body += chunk;
   if (req.method === 'DELETE') await onDelete?.();
+  if (req.method === 'PATCH' && pathname.includes('/deployments/') && body.startsWith('[') && !pods.has(pathname.split('/').at(-1)!)) {
+    return void res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"kind":"Status","code":404}');
+  }
   if (req.method === 'PATCH' && pathname.includes('/deployments/')) {
     const patch = JSON.parse(body);
+    const code = await (Array.isArray(patch) ? onScale : onApply)?.();
+    if (code) return void res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify({ kind: 'Status', code }));
+    const env = Array.isArray(patch) && patch.find((p) => p.path === '/spec/template/spec/containers/0/env')?.value;
+    const template = templates.get(pathname.split('/').at(-1)!);
+    if (env && template) template.spec.containers[0].env = env;
     const replicas = Array.isArray(patch) ? patch.find((p) => p.path === '/spec/replicas')?.value : patch.spec.replicas;
     if (replicas !== undefined) pods.set(pathname.split('/').at(-1)!, replicas);
     if (!Array.isArray(patch)) images.set(pathname.split('/').at(-1)!, patch.spec.template.spec.containers[0].image);
@@ -75,7 +103,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   if (req.method === 'PATCH' && pathname.includes('/secrets/') && !body.startsWith('[')) secrets.set(pathname.split('/').at(-1)!, JSON.parse(body).stringData);
   if (req.method === 'PATCH' && pathname.includes('/networkpolicies/')) policies.push(JSON.parse(body));
   if (req.method === 'PATCH' && pathname.includes('/clusters/')) clusterPatches.push([pathname.split('/').slice(-3).join('/'), req.headers['content-type'], JSON.parse(body).spec]);
-  const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+  const json = (value: unknown, status = 200) => void (lost ? req.socket.destroy() : res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value)));
   const last = pathname.split('/').at(-1)!;
   if (pathname === '/metrics') return void res.end(zotMetrics);
   if (pathname === '/v2/') return json({}, 401); // zot ohne Anmeldung: lebt
@@ -96,6 +124,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   if (pathname.endsWith('/log') && req.url!.includes('container=push')) return void res.writeHead(200, { 'Content-Type': 'text/plain' }).end(gateLog);
   if (pathname.endsWith('/log')) return req.url!.includes('container=build') ? buildLog(res) : void res.end('geholt\n');
+  if (quotaUsed && req.method === 'GET' && pathname.includes('/resourcequotas/')) return json({ status: { used: quotaUsed } });
   if (req.method === 'GET' && namespaces.has(last)) return json({});
   if (last === 'kubernetes') return json({ endpoints: [{ addresses: ['10.0.0.11'] }], ports: [{ port: 6443 }] });
   if (dumpJob && req.method === 'POST' && last === 'jobs') {
@@ -104,6 +133,20 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   if (dumpJob && req.url!.includes('controller-uid%3Ddump-uid')) return json({ items: [{ status: { podIP: '127.0.0.1' } }] });
   if (dumpJob && req.method === 'GET' && pathname.includes('/clusters/')) return json(dbStatus);
+  if (req.method === 'POST' && pathname.includes('/shipli-builds/')) {
+    const { name } = JSON.parse(body).metadata;
+    const key = `${last}/${name}`;
+    if (name && created.has(key)) return json({ kind: 'Status', code: 409 }, 409);
+    created.add(key);
+  }
+  if (req.method === 'GET' && created.has(`jobs/${last}`)) return json({ metadata: { name: 'b1', uid: 'u1' } });
+  if (folder && last.endsWith('-data')) {
+    if (req.method === 'DELETE') {
+      folderDeletes.push(body && JSON.parse(body).preconditions);
+      folder = undefined;
+    }
+    return json({ metadata: { name: last, uid: 'ordner-1' } });
+  }
   if (req.method === 'POST' && last === 'jobs') jobs++;
   if (req.method === 'POST') return json({ ...JSON.parse(body), metadata: { name: 'b1', uid: 'u1' } });
   if (last === 'pods') return json({ items: pathname.includes('shipli-builds') ? [{ metadata: { name: 'b1-pod' } }] : appPods });
@@ -119,7 +162,9 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   if (pathname.endsWith('/jobs/b1')) return json({ status: buildStatus });
   if (req.method === 'GET' && pathname.includes('/deployments/')) {
-    return json({ metadata: { generation: 1 }, status: { observedGeneration: unobserved-- > 0 ? 0 : 1, updatedReplicas: 1, availableReplicas: 1 } });
+    await onRollout?.();
+    const n = pods.get(last);
+    return json({ metadata: { generation: 1 }, spec: { replicas: n }, status: { observedGeneration: unobserved-- > 0 ? 0 : 1, updatedReplicas: n, availableReplicas: n } });
   }
   if (req.method === 'GET' || req.method === 'DELETE') return json({ kind: 'Status', code: 404 }, 404);
   return json(JSON.parse(body));
@@ -260,6 +305,48 @@ test('Scheitert schon das Holen (z. B. Dockerfile fehlt), endet der Deploy sofor
     [cloneFails, buildStatus] = [undefined, { succeeded: 1 }];
   }
 });
+
+// ein einziges 503 beendete den Deploy als gescheitert, obwohl der Build weiterlief oder die neue Version schon lief
+for (const [what, kind, at, skip] of [
+  ['Pod des Builds suchen', '503', /^GET .*\/pods\?labelSelector=job-name/, 0],
+  ['Secret anlegen', 'Antwort verloren', /^POST .*\/secrets/, 0],
+  ['Job anlegen', 'Antwort verloren', /^POST .*\/jobs/, 0],
+  ['Secret an den Job hängen', 'Abbruch', /^PATCH .*\/shipli-builds\/secrets\//, 0],
+  ['Schritt des Builds', '503', /^GET .*\/pods\/b1-pod$/, 0],
+  ['Ende des Builds', 'Abbruch', /^GET .*\/jobs\/b1$/, 3], // davor fragt followLog einmal pro Schritt
+  ['Log des Wächters', '503', /^GET .*container=push/, 0],
+  ['Digest', 'Abbruch', /^GET .*\/pods\/b1-pod$/, 8], // die letzte Abfrage des Pods
+  ['Grenze des Users', 'Abbruch', /^GET .*\/resourcequotas\//, 0],
+  ['App ausrollen', 'Antwort verloren', /^PATCH .*\/deployments\/app/, 0],
+  ['Rollout', '503', /^GET .*\/deployments\/app$/, 0],
+  ['Ordner suchen', 'Abbruch', /^GET .*\/persistentvolumeclaims\/app-data/, 0],
+  ['Ordner löschen', 'Antwort verloren', /^DELETE .*\/persistentvolumeclaims\/app-data/, 0],
+] as const) {
+  test(`Kubernetes-API setzt kurz aus (${what}, ${kind}): der Deploy läuft trotzdem durch`, { ...db, timeout: 60_000 }, async () => {
+    const u = await newUser(`aus${Buffer.from(what + kind).reduce((a, b) => (a * 31 + b) % 9999, 0)}`);
+    const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+    const { left } = await registryRoom(u.id, u.name);
+    quotaUsed = { pods: '1000' };
+    outage = { at, skip, kind };
+    folder = 'da';
+    const before = [jobs, folderDeletes.length];
+    try {
+      const d = await startDeploy(u, id, sha);
+      await d.run();
+      const done = (await getDeployment(u.id, d.id))!;
+      assert.equal(outage, undefined, 'der Aussetzer kam nie');
+      assert.equal(done.status, 'done', done.log);
+      // ohne die Grenze startete der neue Pod neben dem alten und scheiterte an ihr
+      assert.match(done.log, /Kein Platz für einen zweiten Pod/);
+      assert.equal(jobs, before[0] + 1, 'genau ein Build');
+      assert.deepEqual([folder, folderDeletes.slice(before[1])], [undefined, [{ uid: 'ordner-1' }]]);
+      // ohne Log des Wächters galt der ganze freie Platz als hochgeladen, der User konnte 3 h nicht mehr bauen
+      assert.equal((await registryRoom(u.id, u.name)).left, left);
+    } finally {
+      [outage, quotaUsed, folder] = [undefined, undefined, undefined];
+    }
+  });
+}
 
 /** Baut einen Commit aus einem Zeichen, das Image bekommt dasselbe Zeichen als Digest. */
 async function deployed(u: User, id: number, c: string, digest = c) {
@@ -777,6 +864,110 @@ async function withApp(u: User, run: (github: { statuses: Status[]; answer: () =
   }
 }
 
+// der Webhook nennt nach dem Umbenennen den neuen Namen, am Projekt stand der alte: kein Push startete mehr etwas, ohne Meldung
+test('Repo auf GitHub umbenannt: der Push deployt weiter, das Projekt bekommt den neuen Namen', db, async (t) => {
+  const [u, other] = [await newUser('umbenannt'), await newUser('umbenannt2')];
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const owner = `lueli11/${u.name}`;
+  const url = (name: string) => `https://github.com/${owner}-${name}`;
+  // GitHub: Name → Repo, das man dort heute findet, alte Namen eingeschlossen
+  const repos: Record<string, { id: number; now: string }> = {};
+  let github: 'up' | 'down' | 'silent' = 'up';
+  const asked: string[] = [];
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  for (const x of [u, other]) {
+    await sql`INSERT INTO github_apps (user_id, app_id, slug, html_url, pem, webhook_secret, installation_id)
+      VALUES (${x.id}, ${3_000_000_000 + randomBytes(3).readUIntBE(0, 3)}, 'x', 'x', ${seal(pem, githubAt(x.id, 'pem'))}, ${seal('geheim', githubAt(x.id, 'webhook_secret'))}, 7)`;
+  }
+  const real = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const at = String(input instanceof Request ? input.url : input);
+    if (!at.startsWith('https://api.github.com/')) return real(input, init);
+    const path = new URL(at).pathname;
+    if (path.includes('/statuses/')) return Response.json({}, { status: 201 });
+    if (github === 'down') throw new TypeError('fetch failed');
+    if (github === 'silent') return new Promise<Response>(() => {});
+    if (path.endsWith('/access_tokens')) return Response.json({ token: 'kurz' });
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer kurz');
+    const name = path.slice(`/repos/${owner}-`.length);
+    asked.push(name);
+    const r = repos[name];
+    return r ? Response.json({ id: r.id, full_name: `${owner}-${r.now}` }) : Response.json({}, { status: 404 });
+  });
+  /** Projekte, die ein Push startet, und wonach GitHub dabei gefragt wurde. */
+  const starts = async (name: string, id: number, branch = 'main', ms = 60_000) => {
+    asked.length = 0;
+    const p = push(`${owner}-${name}`, branch, 'a');
+    const ids = (await startDeploysForPush(u.id, { ...p, repository: { ...p.repository, id } }, ms)).map((d) => d.id);
+    const rows = await sql<{ project_id: number }[]>`UPDATE deployments SET status = 'failed' WHERE id = ANY(${ids}) RETURNING project_id`;
+    return [rows.map((r) => r.project_id).sort((a, b) => a - b), [...asked].sort()];
+  };
+  const repoOf = async (id: number, x = u) => (await getProject(x.id, id))!.repo;
+
+  // noch nie ein Push seit der Nummer: GitHub kennt das Repo unter dem alten Namen. Alle Projekte daran ziehen um, auch das
+  // gestoppte und das auf einem anderen Branch, das fremde mit demselben Repo nicht
+  await sql`UPDATE users SET max_projects = 10 WHERE id = ${u.id}`;
+  const main = await createProject(u, 'main', url('alt'));
+  const [dev, stopped] = [await createProject(u, 'dev', url('alt'), 1, 'dev'), await createProject(u, 'steht', url('alt'))];
+  const foreign = await createProject(other, 'fremd', url('alt'));
+  await sql`UPDATE projects SET stopped = true WHERE id = ${stopped}`;
+  repos.alt = repos.neu = { id: 1, now: 'neu' };
+  assert.deepEqual(await starts('neu', 1), [[main], ['alt', 'alt', 'alt']]);
+  assert.deepEqual(await Promise.all([main, dev, stopped].map((id) => repoOf(id))), [url('neu'), url('neu'), url('neu')]);
+  assert.equal(await repoOf(foreign, other), url('alt'));
+  assert.deepEqual(await starts('neu', 1, 'dev'), [[dev], []], 'danach ohne Anfrage an GitHub');
+
+  // Push auf ein Repo ohne Projekt, der Normalfall: nach jedem Projekt wird höchstens einmal gefragt
+  const second = await createProject(u, 'zweites', url('zwei'));
+  repos.zwei = { id: 2, now: 'zwei' };
+  assert.deepEqual(await starts('ohne', 99), [[], ['zwei']]);
+  assert.deepEqual(await starts('ohne', 99), [[], []]);
+  assert.deepEqual(await starts('ohne2', 98), [[], []]);
+
+  // nochmals umbenannt, und den alten Namen hat jetzt ein fremdes Repo: die Nummer führt trotzdem zum richtigen
+  repos.zwei = { id: 666, now: 'zwei' };
+  repos.drei = { id: 2, now: 'drei' };
+  assert.deepEqual(await starts('drei', 2), [[second], ['drei']]);
+  assert.equal(await repoOf(second), url('drei'));
+  // ein alter Webhook, nochmals zugestellt, nennt den Namen, der jetzt dem fremden gehört
+  assert.deepEqual(await starts('zwei', 2), [[], ['zwei']]);
+  assert.equal(await repoOf(second), url('drei'));
+  assert.deepEqual(await starts('drei', 2), [[second], []]);
+
+  // den alten Namen hatte schon ein fremdes Repo, bevor Shipli die Nummer kannte: das Projekt bleibt, wie es ist
+  const taken = await createProject(u, 'weg', url('weg'));
+  repos.weg = { id: 667, now: 'weg' };
+  repos.hier = { id: 3, now: 'hier' };
+  assert.deepEqual(await starts('hier', 3), [[], ['weg']]);
+  assert.equal(await repoOf(taken), url('weg'));
+
+  // GitHub weg oder stumm: nichts geschieht ausser einer Zeile im Log, ein Push unter dem eingetragenen Namen geht trotzdem
+  const late = await createProject(u, 'spaeter', url('vier'));
+  repos.vier = repos.fuenf = { id: 4, now: 'fuenf' };
+  assert.equal(warnings.mock.callCount(), 0);
+  for (const [state, text, ms] of [['down', /fetch failed/, undefined], ['silent', /GitHub antwortet nicht/, 200]] as const) {
+    github = state;
+    assert.deepEqual(await starts('fuenf', 4, 'main', ms), [[], []], state);
+    assert.deepEqual(await starts('neu', 1, 'main', ms), [[main], []], state);
+    // der Commit-Status meldet sein Scheitern selbst
+    assert.deepEqual(warnings.mock.calls.map((c) => String(c.arguments[0])).filter((w) => w.startsWith('Push von')).map((w) => text.test(w)), [true, true], state);
+    warnings.mock.resetCalls();
+    assert.equal(await repoOf(late), url('vier'));
+  }
+  github = 'up';
+  assert.deepEqual(await starts('fuenf', 4), [[late], ['vier']]);
+  assert.equal(await repoOf(late), url('fuenf'));
+
+  // ein gelöschtes Repo hält die anderen nicht auf und wird nur einmal gesucht; wieder angelegt, deployt es
+  const gone = await createProject(u, 'geloescht', url('geloescht'));
+  repos.sechs = { id: 4, now: 'sechs' };
+  assert.deepEqual(await starts('sechs', 4), [[late], ['geloescht', 'sechs']]);
+  assert.deepEqual(await starts('sechs', 4), [[late], []]);
+  assert.deepEqual(await starts('geloescht', 5), [[gone], []]);
+  repos.sieben = { id: 5, now: 'sieben' };
+  assert.deepEqual(await starts('sieben', 5), [[gone], ['sieben']]);
+});
+
 test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine Zeile, nie mit dem Grund', db, async () => {
   const u = await newUser('status');
   const repo = `lueli11/${u.name}`;
@@ -812,8 +1003,11 @@ test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine 
       buildStatus = { succeeded: 1 };
     }
 
-    await (await startRollback(u, one, first.id)).run();
-    assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
+    // währenddessen gestoppt: fertig, aber nicht online
+    const stopped = await startRollback(u, one, first.id);
+    await setStopped(u, one, true);
+    await stopped.run();
+    assert.deepEqual((await until(2)).map((s) => [s.sha, s.description]), [['1', 'Deploy läuft'], ['1', 'Deploy ist fertig, die App ist gestoppt']]);
     await (await startRestart(u, one)).run();
     assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
     // ein später Versuch des ersten Deploys überschreibt den neueren desselben Commits nicht
@@ -948,7 +1142,8 @@ test('Kopien ändern: App und Datenbank ohne neuen Build, höchstens zwei Instan
   try {
     for (const [n, spec] of [[3, two], [2, two], [1, one]] as const) {
       await setReplicas(u, id, n);
-      assert.deepEqual([await saved(), pods.get('kopien'), patches()], [n, n, change(spec)]);
+      // auf eine Instanz geht es vor dem Speichern und danach nochmals, falls jemand dazwischenkam
+      assert.deepEqual([await saved(), pods.get('kopien'), patches()], [n, n, n === 1 ? [...change(spec), ...change(spec)] : change(spec)]);
     }
     assert.equal(jobs, before, 'kein Build');
     for (const bad of [0, 4, 1.5, NaN]) await assert.rejects(setReplicas(u, id, bad), /Kopien/);
@@ -965,10 +1160,10 @@ test('Kopien ändern: App und Datenbank ohne neuen Build, höchstens zwei Instan
     await refused(/Für 3 Kopien reicht dein RAM nicht/);
     await sql`UPDATE users SET memory_limit = 2048 WHERE id = ${u.id}`;
     await sql`UPDATE projects SET volume_path = '/app/data', volume_mib = 100 WHERE id = ${id}`;
+    namespaces.add('kopien-data');
     await refused(/Ein dauerhafter Ordner/);
     // entfernt, aber noch nicht deployt: der Pod hält ihn noch
     await sql`UPDATE projects SET volume_path = NULL, volume_mib = NULL WHERE id = ${id}`;
-    namespaces.add('kopien-data');
     await refused(/hängt noch an der App/);
     namespaces.delete('kopien-data');
     const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${id}) RETURNING id`;
@@ -984,6 +1179,79 @@ test('Kopien ändern: App und Datenbank ohne neuen Build, höchstens zwei Instan
   } finally {
     namespaces.delete('shipli-default');
     namespaces.delete('kopien-data');
+  }
+});
+
+// alles lief in einer Transaktion: bei einer stummen Kubernetes-API blieb das ganze Konto gesperrt, und ein paar Klicks belegten alle Verbindungen
+test('Kopien ändern, während die Kubernetes-API stumm bleibt: nichts ist gesperrt, nochmals speichern holt es nach', db, async () => {
+  const u = await newUser('stumm3');
+  const id = await createProject(u, 'stumm3', 'https://github.com/lueli11/webseite');
+  await deployed(u, id, 'd');
+  const now = async () => [(await getProject(u.id, id))!.replicas, pods.get('stumm3')];
+  let onScale: (() => Promise<unknown>) | undefined;
+  let onInstances: (() => Promise<number>) | undefined;
+  let onQuota: (() => Promise<void>) | undefined;
+  const slow = createServer(async (req, res) => {
+    if (req.method === 'PATCH' && req.url!.includes('/deployments/')) await onScale?.();
+    if (req.url!.includes('/resourcequotas/')) await onQuota?.();
+    const code = req.method === 'PATCH' && req.url!.includes('/clusters/') && await onInstances?.();
+    if (code) return void res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify({ kind: 'Status', code }));
+    await cluster(req, res);
+  });
+  await new Promise<void>((r) => slow.listen(0, '127.0.0.1', r));
+  const config = process.env.KUBECONFIG!;
+  process.env.KUBECONFIG = `${config}-stumm`;
+  writeFileSync(process.env.KUBECONFIG, readFileSync(config, 'utf8').replace(url, `http://127.0.0.1:${(slow.address() as AddressInfo).port}`));
+  namespaces.add('shipli-default');
+  try {
+    const waiting = Promise.withResolvers<void>();
+    onScale = () => (waiting.resolve(), new Promise(() => {}));
+    const change = assert.rejects(setReplicas(u, id, 3), /ist gespeichert, aber im Cluster noch nicht überall umgesetzt/);
+    await Promise.race([waiting.promise, change]);
+    await sql`SELECT 1 FROM users u JOIN projects p ON p.user_id = u.id WHERE p.id = ${id} FOR UPDATE NOWAIT`;
+    slow.closeAllConnections();
+    await change;
+    assert.deepEqual(await now(), [3, 1]);
+
+    onScale = undefined;
+    await setReplicas(u, id, 3);
+    assert.deepEqual(await now(), [3, 3]);
+
+    // inzwischen gestoppt: die App geht nicht wieder an
+    onScale = () => (onScale = undefined, setStopped(u, id, true));
+    await setReplicas(u, id, 2);
+    assert.deepEqual(await now(), [2, 0]);
+
+    // solange die zweite Instanz der Datenbank läuft, zählt sie auch: sonst bekäme ein anderer Ordner ihren Platz
+    await sql`UPDATE users SET volume_limit = 1024, max_projects = 2 WHERE id = ${u.id}`;
+    await sql`INSERT INTO project_databases (project_id, size_mib) VALUES (${id}, 512)`;
+    const other = await createProject(u, 'stumm3b', 'https://github.com/lueli11/webseite');
+    for (const [code, why] of [[500, /500/], [404, /gerade angelegt oder gelöscht/]] as const) {
+      onInstances = async () => code;
+      await assert.rejects(setReplicas(u, id, 1), why);
+      assert.equal((await now())[0], 2);
+      await assert.rejects(setVolume(u.id, other, '/app/data', 512), /frei sind noch 0 GB/);
+    }
+    // läuft ein Build, kommt es gar nicht bis zur Datenbank (die antwortet noch mit 404)
+    const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${id}) RETURNING id`;
+    await assert.rejects(setReplicas(u, id, 1), /läuft noch ein Build/);
+    await sql`DELETE FROM deployments WHERE id = ${d.id}`;
+    onInstances = undefined;
+    await setReplicas(u, id, 1);
+    await setVolume(u.id, other, '/app/data', 512);
+
+    // die Datenbank kam erst nach dem Nachschauen dazu: ihre Instanzen sind noch nicht gesenkt
+    await sql`DELETE FROM project_databases WHERE project_id = ${id}`;
+    await setReplicas(u, id, 2);
+    await sql`UPDATE users SET volume_limit = 2048 WHERE id = ${u.id}`;
+    onQuota = async () => void await sql`INSERT INTO project_databases (project_id, size_mib) VALUES (${id}, 512)`;
+    await assert.rejects(setReplicas(u, id, 1), /gerade angelegt oder gelöscht/);
+    assert.equal((await now())[0], 2);
+  } finally {
+    process.env.KUBECONFIG = config;
+    namespaces.delete('shipli-default');
+    slow.closeAllConnections();
+    slow.close();
   }
 });
 
@@ -1380,6 +1648,52 @@ test('Link für ein neues Passwort erzeugen nur Admins, nie für sich selbst ode
   await assert.rejects(resetUserPassword(admin, u.id), /gesperrt/);
 });
 
+// Der Deploy nahm die Datenbank vom Start: danach fehlte der App die Variable, oder sie zeigte auf ein gelöschtes Secret
+test('Datenbank während eines Deploys angelegt, geändert oder gelöscht: die App hat danach die Variable von jetzt', db, async () => {
+  const u = await newUser('dbmitten');
+  const id = await createProject(u, 'dbmitten', 'https://github.com/lueli11/webseite');
+  const env = () => templates.get('dbmitten')!.spec.containers[0].env.map((e) => e.name);
+  const create = () => createDatabase(u, id, 512, 'DATABASE_URL');
+  const rename = () => setDatabaseEnv(u, id, 'POSTGRES_URL');
+  const remove = () => deleteDatabase(u, id, 'dbmitten');
+  const build = async () => {
+    const d = await startDeploy(u, id, sha);
+    await d.run();
+    assert.equal((await getDeployment(u.id, d.id))!.status, 'done');
+  };
+  const got: Record<string, string[]> = {};
+  try {
+    for (const [what, change] of Object.entries({ angelegt: create, geändert: rename, gelöscht: remove })) {
+      buildLog = async (res) => { await change(); res.end('gebaut\n'); };
+      await build();
+      buildLog = (res) => void res.end('gebaut\n');
+      got[`im Build ${what}`] = env();
+    }
+    // nach dem letzten Lesen, bevor das Deployment im Cluster ist
+    for (const [what, change] of Object.entries({ angelegt: create, geändert: rename, gelöscht: remove })) {
+      onApply = async () => { onApply = undefined; await change(); };
+      await build();
+      got[`beim Ausrollen ${what}`] = env();
+    }
+    const queued = await startDeploy(u, id, sha);
+    await create();
+    await queued.run();
+    got['in der Warteschlange angelegt'] = env();
+    // ein ganzer Deploy, während der Cluster der Datenbank verschwindet
+    onDelete = async () => { onDelete = undefined; await build(); };
+    await remove();
+    got['Deploy während des Löschens'] = env();
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+    onApply = onDelete = undefined;
+  }
+  assert.deepEqual(got, {
+    'im Build angelegt': ['PORT', 'DATABASE_URL'], 'im Build geändert': ['PORT', 'POSTGRES_URL'], 'im Build gelöscht': ['PORT'],
+    'beim Ausrollen angelegt': ['PORT', 'DATABASE_URL'], 'beim Ausrollen geändert': ['PORT', 'POSTGRES_URL'], 'beim Ausrollen gelöscht': ['PORT'],
+    'in der Warteschlange angelegt': ['PORT', 'DATABASE_URL'], 'Deploy während des Löschens': ['PORT'],
+  });
+});
+
 test('Während eines Builds gesperrt: die App bleibt danach nicht laufen', db, async () => {
   const [admin, u] = [await newAdmin('chef2'), await newUser('mitten')];
   const id = await createProject(u, 'mitten', 'https://github.com/lueli11/webseite');
@@ -1391,6 +1705,181 @@ test('Während eines Builds gesperrt: die App bleibt danach nicht laufen', db, a
   await d.run();
   buildLog = (res) => void res.end('gebaut\n');
   assert.equal(pods.get('mitten'), 0);
+  await setSuspended(admin, u.id, false);
+  assert.equal(pods.get('mitten'), 1);
+
+  // mitten im Rollout: der Deploy wartet nicht auf Pods, und nach dem Entsperren läuft die App wieder
+  const later = await startDeploy(u, id, sha);
+  unobserved = 1;
+  await during(later, 'rollout', () => setSuspended(admin, u.id, true));
+  assert.deepEqual([pods.get('mitten'), (await getDeployment(u.id, later.id))!.status], [0, 'done']);
+  await setSuspended(admin, u.id, false);
+  assert.deepEqual([pods.get('mitten'), (await getProject(u.id, id))!.stopped], [1, false]);
+});
+
+/** Führt den Deploy aus und macht beim ersten Mal, wenn er an dieser Stelle ist, das hier. */
+async function during(d: { run: () => Promise<void> }, at: 'build' | 'apply' | 'rollout', click: () => Promise<unknown>) {
+  let clicked: Promise<unknown> | undefined;
+  // scheitert der Klick, soll es der Test sagen, nicht die Attrappe abbrechen
+  const once = async () => void await (clicked ??= click().catch((err) => { failed = err; }));
+  let failed: unknown;
+  if (at === 'build') buildLog = async (res) => { await once(); res.end('gebaut\n'); };
+  else if (at === 'apply') onApply = once;
+  else onRollout = once;
+  try {
+    await d.run();
+  } finally {
+    [buildLog, onApply, onRollout] = [(res) => void res.end('gebaut\n'), undefined, undefined];
+  }
+  assert.ok(clicked, at);
+  assert.ifError(failed);
+}
+
+// der Deploy rollte am Ende mit voller Pod-Zahl aus und setzte stopped zurück: der Klick auf „Stoppen“ war wirkungslos
+test('Während eines Deploys gestoppt: die App bleibt stehen, bis jemand sie startet', { ...db, timeout: 60_000 }, async () => {
+  const u = await newUser('halt');
+  const repo = `lueli11/${u.name}`;
+  const id = await createProject(u, 'halt', `https://github.com/${repo}`);
+  const now = async () => [pods.get('halt'), (await getProject(u.id, id))!.stopped];
+  const ended = async (d: { id: number }, c: string) => {
+    const done = (await getDeployment(u.id, d.id))!;
+    assert.equal(done.status, 'done', done.log);
+    assert.match(done.log, /\n▸ Fertig, die App ist gestoppt\. „Starten“ startet diese Version\n$/);
+    assert.doesNotMatch(done.log, /Läuft nach/);
+    assert.match(images.get('halt')!, new RegExp(`:${c.repeat(40)}@`));
+  };
+  await deployed(u, id, '1');
+
+  // wartet noch
+  let d = await startDeploy(u, id, '2'.repeat(40));
+  await setStopped(u, id, true);
+  await d.run();
+  await ended(d, '2');
+  assert.deepEqual(await now(), [0, true]);
+  await setStopped(u, id, false);
+  assert.deepEqual(await now(), [1, false]);
+
+  // mitten im Build, samt einem Push, der auf sein Ende wartet: auch der startet nichts
+  d = await startDeploy(u, id, '3'.repeat(40));
+  assert.deepEqual(await startDeploysForPush(u.id, push(repo, 'main', '4')), []);
+  await during(d, 'build', () => setStopped(u, id, true));
+  await ended(d, '3');
+  assert.deepEqual(await now(), [0, true]);
+  assert.equal((await listDeployments(u.id, id))[0].id, d.id, 'der gemerkte Push deployt nicht');
+  await setStopped(u, id, false);
+
+  // der Rollout läuft schon: er wartet nicht auf Pods, die es nicht geben soll
+  d = await startDeploy(u, id, '5'.repeat(40));
+  unobserved = 1;
+  await during(d, 'rollout', () => setStopped(u, id, true));
+  await ended(d, '5');
+  assert.deepEqual(await now(), [0, true]);
+  await setStopped(u, id, false);
+
+  // genau während Shipli die Objekte anlegt: das Deployment kommt nach dem Klick an und überschreibt ihn nicht
+  d = await startDeploy(u, id, '6'.repeat(40));
+  await during(d, 'apply', async () => {
+    await setStopped(u, id, true);
+    // bleibt Kubernetes hier stumm, hält der Deploy weder das Projekt noch eine Verbindung zur Datenbank fest
+    assert.equal((await sql`SELECT 1 FROM projects WHERE id = ${id} FOR UPDATE NOWAIT`).length, 1);
+  });
+  await ended(d, '6');
+  assert.deepEqual(await now(), [0, true]);
+});
+
+test('Starten, während Kubernetes noch am Stoppen ist: der letzte Klick gilt, und nichts bleibt gesperrt', db, async () => {
+  const u = await newUser('eile');
+  const id = await createProject(u, 'eile', 'https://github.com/lueli11/webseite');
+  await deployed(u, id, '1');
+  onScale = async () => {
+    onScale = undefined;
+    await sql`SELECT 1 FROM projects WHERE id = ${id} FOR UPDATE NOWAIT`;
+    await setStopped(u, id, false);
+  };
+  await setStopped(u, id, true);
+  assert.deepEqual([pods.get('eile'), (await getProject(u.id, id))!.stopped], [1, false]);
+
+  onScale = async () => 500;
+  try {
+    await assert.rejects(setStopped(u, id, true));
+  } finally {
+    onScale = undefined;
+  }
+  assert.deepEqual([pods.get('eile'), (await getProject(u.id, id))!.stopped], [1, false], 'die Anzeige stimmt weiter');
+});
+
+// der Deploy startete das Projekt, stopped blieb aber stehen: die Seite zeigte „Gestoppt“, während die Pods abstürzten
+test('Deploy von Hand auf ein gestopptes Projekt scheitert: gestoppt ist es nur, wenn keine Pods da sind', db, async () => {
+  const u = await newUser('kaputt');
+  const id = await createProject(u, 'kaputt', 'https://github.com/lueli11/webseite');
+  const now = async () => [pods.get('kaputt'), (await getProject(u.id, id))!.stopped];
+  await deployed(u, id, '1');
+  await setStopped(u, id, true);
+  buildStatus = { failed: 1 };
+  try {
+    const d = await startDeploy(u, id, '2'.repeat(40));
+    await d.run();
+    assert.equal((await getDeployment(u.id, d.id))!.status, 'failed');
+    assert.deepEqual(await now(), [0, true], 'nie ausgerollt');
+  } finally {
+    buildStatus = { succeeded: 1 };
+  }
+  const d = await startDeploy(u, id, '2'.repeat(40));
+  try {
+    await during(d, 'rollout', async () => {
+      [unobserved, appPods] = [1, [{
+        metadata: { name: 'neu', annotations: templates.get('kaputt')!.metadata.annotations }, spec: { containers: [{ name: 'app', image: images.get('kaputt') }] },
+        status: { containerStatuses: [{ name: 'app', ready: false, state: { terminated: { exitCode: 1 } } }] },
+      }]];
+    });
+  } finally {
+    [unobserved, appPods] = [0, []];
+  }
+  assert.equal((await getDeployment(u.id, d.id))!.status, 'failed');
+  assert.deepEqual(await now(), [1, false]);
+});
+
+test('Gestoppt und im selben Deploy wieder gestartet: die App läuft; von Hand startet ein Deploy sie immer', { ...db, timeout: 60_000 }, async () => {
+  const u = await newUser('doch');
+  const id = await createProject(u, 'doch', `https://github.com/lueli11/${u.name}`);
+  const now = async () => [pods.get('doch'), (await getProject(u.id, id))!.stopped];
+  const first = await deployed(u, id, '1');
+  for (const at of ['build', 'rollout'] as const) {
+    unobserved = at === 'rollout' ? 1 : 0;
+    await during(await startDeploy(u, id, '2'.repeat(40)), at, async () => {
+      await setStopped(u, id, true);
+      await setStopped(u, id, false);
+    });
+    assert.deepEqual(await now(), [1, false], at);
+  }
+  tags.set('2'.repeat(40), builtDigest);
+
+  for (const start of [() => startDeploy(u, id, '2'.repeat(40)), () => startRestart(u, id), () => startRollback(u, id, first)]) {
+    await setStopped(u, id, true);
+    await (await start()).run();
+    assert.deepEqual(await now(), [1, false]);
+    // stand sie schon davor, gilt ein Stoppen während des Deploys trotzdem
+    await setStopped(u, id, true);
+    const d = await start();
+    await setStopped(u, id, true);
+    await d.run();
+    assert.deepEqual(await now(), [0, true]);
+  }
+
+  // der Push kam vor dem Klick an, sein Deploy beginnt danach
+  await (await startDeploy(u, id, '3'.repeat(40), undefined, { branch: 'main', setting: null })).run();
+  assert.deepEqual(await now(), [0, true]);
+});
+
+test('Schon während des ersten Builds gestoppt: die App geht nicht an, ohne Deploy gibt es nichts zu stoppen', db, async () => {
+  const u = await newUser('erst');
+  const id = await createProject(u, 'erst', 'https://github.com/lueli11/webseite');
+  await assert.rejects(setStopped(u, id, true), /läuft noch nicht, zuerst deployen/);
+  assert.equal((await getProject(u.id, id))!.stopped, false);
+  await during(await startDeploy(u, id, sha), 'build', () => setStopped(u, id, true));
+  assert.deepEqual([pods.get('erst'), (await getProject(u.id, id))!.stopped], [0, true]);
+  await setStopped(u, id, false);
+  assert.deepEqual([pods.get('erst'), (await getProject(u.id, id))!.stopped], [1, false]);
 });
 
 test('Während des Builds abgebrochen: die App wird nicht mehr ausgerollt', db, async () => {

@@ -196,7 +196,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     };
   }, CHANGE);
 
-  tool('stop_project', 'Stops the app (0 pods, its address answers with 503). Folder, domains and variables stay; a push to GitHub does not start it again, start_project or deploy does.', {
+  tool('stop_project', 'Stops the app (0 pods, its address answers with 503). Folder, domains and variables stay; a push to GitHub does not start it again, start_project or deploy does. A deploy that is already running still finishes, but the app stays stopped; start_project then starts that version.', {
     project_id: projectId,
   }, async ({ project_id }) => {
     await setStopped(user, project_id, true);

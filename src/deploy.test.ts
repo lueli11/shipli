@@ -4,7 +4,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { KubeConfig, Log } from '@kubernetes/client-node';
-import { followLog, headSha, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, hostOf, appManifests, buildJob, digestOf } from './deploy.ts';
+import { followLog, waitFor, headSha, toName, validate, validateBranch, validateBuild, validateEnvKey, validateVolumePath, hostOf, appManifests, buildJob, digestOf } from './deploy.ts';
 import { parseQuantity } from './metrics.ts';
 
 const ok = { user: 'nino', project: 'blog', repo: 'https://github.com/lueli11/webseite', limits: { cpu_limit: 1000, memory_limit: 2048, storage_limit: 5120, max_projects: 3, volume_limit: 1024 } };
@@ -268,7 +268,7 @@ test('Build-Log: reisst die Verbindung ab oder bleibt sie still, geht es an ders
     let text = Buffer.alloc(0);
     const out = new Writable({ write(chunk, _enc, cb) { text = Buffer.concat([text, chunk]); cb(); } });
     try {
-      await followLog((to) => new Log(kc).log('ns', 'pod', 'build', to, { follow: true }), async () => over(n), out, 200, 5);
+      await followLog((to) => new Log(kc).log('ns', 'pod', 'build', to, { follow: true }), async () => over(n), out, 2000, 5); // 200 ms überschritt ein ausgelasteter Rechner schon mit der ersten Antwort
     } finally {
       server.closeAllConnections();
       server.close();
@@ -292,4 +292,50 @@ test('Build-Log: reisst die Verbindung ab oder bleibt sie still, geht es an ders
 test('Build-Log: antwortet Kubernetes lange nicht, scheitert der Deploy, statt zu hängen', async () => {
   const none = async () => { throw new Error('API weg'); };
   await assert.rejects(followLog(none, none, new Writable(), 10, 5), /API weg/);
+});
+
+// wie client-node 2.0.2 sie wirft, gemessen: HTTP-Fehler haben einen code, Abbrüche sind ein TypeError mit cause
+const http = (code: number) => Object.assign(new Error(`HTTP-Code: ${code}\nHeaders: {"x-kopf":"geheim"}`), { code });
+const cut = () => new TypeError('fetch failed', { cause: new Error('other side closed') });
+
+test('Warten: Aussetzer der Kubernetes-API überstehen, echte Fehler sofort melden', async () => {
+  const wait = async (errors: Error[]) => {
+    let asked = 0;
+    const value = await waitFor('Rollout', 60_000, async () => { const err = errors[asked++]; if (err) throw err; return 'da'; }).catch((err) => err);
+    return { asked, value };
+  };
+  const [http503, http429, lost, ...real] = await Promise.all([
+    wait([http(503)]), wait([http(429)]), wait([cut()]),
+    ...[new Error('Die App stürzt beim Start ab'), new TypeError('x is undefined'), http(403), http(404)].map(async (err) => ({ err, ...(await wait([err])) })),
+  ]);
+  for (const r of [http503, http429, lost]) assert.deepEqual(r, { asked: 2, value: 'da' });
+  for (const r of real) assert.deepEqual([r.asked, r.value], [1, r.err]);
+});
+
+test('Warten: normal kurze Pausen, nach jedem Aussetzer der Kubernetes-API längere', async (t) => {
+  const real = setTimeout;
+  const pauses: number[] = [];
+  // keine echte Zeit: jede Pause wird notiert und gleich beendet, die Frist einer stummen Abfrage (1 ms) auch
+  t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms: number) => { if (ms > 1) pauses.push(ms); return real(fn, 0); });
+  const silent = new Promise<undefined>(() => {});
+  const answers = [undefined, undefined, http(503), http(429), cut(), silent, undefined, 'da'];
+  const value = await waitFor('Rollout', 60_000, async () => { const a = answers.shift(); if (a instanceof Error) throw a; return a; }, 1);
+  assert.equal(value, 'da');
+  assert.deepEqual(pauses, [500, 500, 2000, 2000, 2000, 2000, 500]);
+});
+
+test('Warten: bleibt die Kubernetes-API bis zur Frist weg oder stumm, sagt die Meldung das, ohne HTTP-Header', async () => {
+  const gone = /^Error: Die Kubernetes-API war zu lange nicht erreichbar \(Rollout\)\. Versuch es in ein paar Minuten nochmals\.$/;
+  const never = () => new Promise<undefined>(() => {});
+  let back = 0, silent = 0;
+  await Promise.all([
+    assert.rejects(waitFor('Rollout', 100, async () => { throw http(503); }), gone),
+    assert.rejects(waitFor('Rollout', 100, async () => { throw cut(); }), gone),
+    assert.rejects(waitFor('Rollout', 100, never, 50), gone),
+    // API wieder da, aber nicht fertig: daran lag es nicht
+    assert.rejects(waitFor('Rollout', 2100, async () => { if (!back++) throw http(503); return undefined; }), /^Error: Zeitüberschreitung: Rollout$/),
+    // eine stumme Anfrage hält die nächste nicht auf
+    waitFor('Rollout', 60_000, () => (silent++ < 1 ? never() : Promise.resolve('da')), 50).then((v) => assert.equal(v, 'da')),
+    assert.rejects(followLog(async () => { throw http(503); }, async () => { throw http(503); }, new Writable(), 10, 5), /^Error: Die Kubernetes-API war zu lange nicht erreichbar \(Build-Log\)/),
+  ]);
 });

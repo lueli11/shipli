@@ -233,7 +233,6 @@ tbody tr + tr > * { border-top: 1px solid var(--hair); }
 tbody th { font: 700 1.2rem/1.2 var(--display); letter-spacing: -0.02em; white-space: nowrap; }
 tr.own > * { background: color-mix(in srgb, var(--ok) 16%, var(--surface)); }
 .aside { margin-top: 1.5rem; max-width: 62ch; color: var(--ink-muted); }
-.herotile .aside { color: inherit; }
 @media (max-width: 640px) {
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   tr, tbody th, td { display: block; }
@@ -264,7 +263,61 @@ tr.own > * { background: color-mix(in srgb, var(--ok) 16%, var(--surface)); }
 .listcard ul { display: grid; gap: 0.6rem; }
 .listcard li { display: grid; grid-template-columns: 1.1rem 1fr; gap: 0.5rem; }
 .listcard li::before { content: ""; width: 0.7rem; height: 0.7rem; margin-top: 0.5em; border-radius: 3px; background: var(--c); border: 1.5px solid var(--line); }
+.ways { align-items: stretch; }
+.ways .listcard { grid-template-rows: auto auto 1fr auto; }
+.ways .listcard ul { align-content: start; }
+.ways .listcard > p { color: var(--ink-muted); }
+.ways .listcard > a { justify-self: start; margin-top: 0.5rem; }
 @media (max-width: 760px) { .two { grid-template-columns: 1fr; } }
+
+/* ---------- Roadmap (roadmap.html) ---------- */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+main > section.intro { padding-block: 0.5rem 0; }
+.route { display: grid; }
+.stop { position: relative; display: grid; grid-template-columns: 11.5rem minmax(0, 1fr); gap: 0 4rem; padding-bottom: 2rem; }
+.stop:last-child { padding-bottom: 0; }
+.stop::before { content: ""; position: absolute; left: 13.4rem; top: 2rem; bottom: -2rem; width: 4px; background: var(--line); }
+.stop:last-child::before { display: none; }
+.stop::after { content: ""; position: absolute; left: calc(13.5rem - 11px); top: 1.5rem; width: 22px; height: 22px; border-radius: 999px; background: var(--c); border: 2px solid var(--line); }
+.stop:not(.past)::after { background: var(--bg); box-shadow: inset 0 0 0 4px var(--c); }
+.stop.now::after { background: var(--c); box-shadow: none; }
+.past { --c: var(--ok); padding-bottom: 1.1rem; }
+.past + .stop:not(.past) { margin-top: 1rem; }
+.past:has(+ .stop:not(.past))::before { bottom: -2.5rem; }
+.past::before { top: 1rem; bottom: -1rem; }
+.past::after { top: 0.35rem; content: "✓"; display: grid; place-items: center; color: var(--on-color); font: 800 0.8rem/1 "Instrument Sans", sans-serif; }
+.past .ver { padding-top: 0.2rem; gap: 0.1rem; }
+.past .ver .num { font-size: 1.35rem; }
+.past time { font-size: 0.8rem; color: var(--ink-muted); white-space: nowrap; }
+.past > p:last-child { padding-top: 0.2rem; max-width: 62ch; color: var(--ink-muted); }
+.ver { display: grid; justify-items: end; align-content: start; gap: 0.5rem; padding-top: 1.1rem; }
+.ver .num { font-size: 2rem; }
+.stopcard { display: grid; gap: 0.9rem; padding: 1.4rem; color: var(--ink-muted); }
+.stopcard h3 { font-size: 1.5rem; color: var(--ink); }
+.stopcard strong { color: var(--ink); }
+.plan { display: grid; gap: 0.7rem; }
+.plan li { padding-left: 1rem; border-left: 3px solid var(--c); }
+.now .stopcard { box-shadow: 5px 5px 0 var(--shadow), inset 0 10px 0 var(--c); padding-top: 2.1rem; }
+.now .chip { background: var(--c); color: var(--on-color); }
+.promise { display: grid; gap: 0.6rem; max-width: 60ch; padding-top: 1.4rem; border-top: 2px solid var(--on-color); font-weight: 500; }
+.promise ul { display: grid; gap: 0.4rem; list-style: disc; padding-left: 1.2rem; }
+.goal { background: var(--t-project); }
+.goal .head { margin: 0; }
+.goal .head p { color: inherit; }
+.checks { display: grid; grid-template-columns: 1fr 1fr; gap: 0.9rem 2.5rem; font-weight: 500; }
+.checks li { display: grid; grid-template-columns: 1.3rem 1fr; gap: 0.7rem; }
+.checks li::before { content: ""; width: 1.2rem; height: 1.2rem; margin-top: 0.2em; border: 2px solid var(--on-color); border-radius: 5px; }
+@media (max-width: 760px) {
+  .stop { grid-template-columns: minmax(0, 1fr); gap: 0.8rem; padding-left: 2.2rem; }
+  .stop::before { left: 9px; top: 1rem; bottom: -1rem; }
+  .stop::after { left: 0; top: 0.45rem; }
+  .past { gap: 0.1rem; }
+  .past::after { top: 0.15rem; }
+  .past .ver { align-items: baseline; gap: 0.6rem; }
+  .ver { display: flex; align-items: center; padding-top: 0; }
+  .checks { grid-template-columns: 1fr; }
+  .goal .btn { white-space: normal; text-align: center; }
+}
 
 /* ---------- Footer ---------- */
 .foot { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 1rem 2rem; align-items: center; padding-block: 2rem 3rem; border-top: 2px solid var(--line); font-size: 0.92rem; }

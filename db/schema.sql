@@ -358,5 +358,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_restore_per_project ON restores (project_i
 -- darf Shipli den Stand eines Deploys an den Commit schreiben (Recht statuses: write)? Eine App von vor dieser Spalte hat es nicht
 ALTER TABLE github_apps ADD COLUMN IF NOT EXISTS statuses boolean NOT NULL DEFAULT false;
 
+-- Zweiter Faktor (src/auth.ts). Eine Zeile heisst eingeschaltet. secret: verschlüsselt (src/crypt.ts),
+-- last_step: Zeitschritt des letzten benutzten Codes, damit jeder nur einmal gilt
+CREATE TABLE IF NOT EXISTS second_factors (
+  user_id int PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+  secret text NOT NULL,
+  last_step bigint NOT NULL
+);
+-- wie bei sessions nur der Hash. Benutzt heisst gelöscht
+CREATE TABLE IF NOT EXISTS recovery_codes (
+  user_id int NOT NULL REFERENCES second_factors ON DELETE CASCADE,
+  code_hash text NOT NULL,
+  PRIMARY KEY (user_id, code_hash)
+);
+-- hat diese Session den zweiten Faktor bestanden? Solange einer nötig ist, gilt sie vorher nicht (userBySession)
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS second_factor boolean NOT NULL DEFAULT false;
+
 -- Nummer des Repos bei GitHub: sie bleibt beim Umbenennen gleich, der Name nicht. NULL: noch nicht gefragt (src/projects.ts)
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_id bigint;

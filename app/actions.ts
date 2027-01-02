@@ -5,11 +5,11 @@ import { redirect } from 'next/navigation';
 import { cookies, headers } from 'next/headers';
 import { getT } from './i18n.ts';
 import { isLang, pickLang, translator } from '../src/i18n.ts';
-import { acceptInvite, adminContacts, approveInviteRequest, changePassword, clientIp, createApiToken, createInvite, deleteSession, login, register, rejectInviteRequest, requestPasswordReset, resetPassword, revokeApiToken, setMails, setRegistration, unsubscribe } from '../src/auth.ts';
+import { acceptInvite, adminContacts, approveInviteRequest, changePassword, clientIp, createApiToken, createInvite, deleteSession, disableSecondFactor, enableSecondFactor, finishLogin, login, newRecoveryCodes, register, rejectInviteRequest, requestPasswordReset, resetPassword, revokeApiToken, setAdminSecondFactor, setMails, setRegistration, setupAtLogin, unsubscribe } from '../src/auth.ts';
 import { hideFirstSteps, testStep } from '../src/first-steps.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
-import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from '../src/projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, removeUserSecondFactor, removeVolume, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from '../src/projects.ts';
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, testDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
 import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
@@ -44,6 +44,31 @@ export async function loginAction(form: FormData) {
   if (!token) return withError('/login', new Error('E-Mail oder Passwort falsch'));
   await setSessionCookie(token);
   redirect('/');
+}
+
+/** Zweiter Schritt: im Cookie liegt schon die Session, sie gilt aber erst nach dem Code. */
+export async function loginCodeAction(form: FormData) {
+  const token = (await sessionToken()) ?? '';
+  try {
+    await finishLogin(token, field(form, 'code'));
+  } catch (err) {
+    return withError('/login', err);
+  }
+  // dasselbe Cookie nochmals: nur dann zeichnet Next auch das Layout neu, sonst fehlt die Navigation
+  await setSessionCookie(token);
+  redirect('/');
+}
+
+export type SecondFactorState = { secret?: string; codes?: string[]; error?: string };
+
+/** Ohne Redirect wie beim Token: Geheimnis und Wiederherstellungscodes gehören in keine URL. */
+export async function loginSetupAction(_prev: SecondFactorState, form: FormData): Promise<SecondFactorState> {
+  const secret = field(form, 'secret');
+  try {
+    return { codes: await setupAtLogin((await sessionToken()) ?? '', secret, field(form, 'code')) };
+  } catch (err) {
+    return { secret, error: errorText(err) };
+  }
 }
 
 export async function setLangAction(form: FormData) {
@@ -141,6 +166,30 @@ export async function setRegistrationAction(form: FormData) {
     return withError('/admin', err, 'registrierung');
   }
   redirect('/admin?saved=registrierung#registrierung');
+}
+
+/** on=1: Pflicht für Admins */
+export async function setAdminSecondFactorAction(form: FormData) {
+  const admin = await requireUser();
+  if (!admin.is_admin) notFound();
+  try {
+    await setAdminSecondFactor(admin, field(form, 'on') === '1');
+  } catch (err) {
+    return withError('/admin', err, 'zweiter-faktor');
+  }
+  redirect('/admin?saved=zweiter-faktor#zweiter-faktor');
+}
+
+export async function removeSecondFactorAction(form: FormData) {
+  const admin = await requireUser();
+  if (!admin.is_admin) notFound();
+  const userId = Number(field(form, 'userId'));
+  try {
+    await removeUserSecondFactor(admin, userId, field(form, 'password'), field(form, 'code'));
+  } catch (err) {
+    return withError('/admin', err, `u${userId}`);
+  }
+  redirect(`/admin?saved=2fa-weg&user=${userId}#u${userId}`);
 }
 
 export async function createProjectAction(form: FormData) {
@@ -419,6 +468,35 @@ export async function changePasswordAction(form: FormData) {
   redirect('/konto?saved=pw');
 }
 
+export async function enableSecondFactorAction(_prev: SecondFactorState, form: FormData): Promise<SecondFactorState> {
+  const user = await requireUser();
+  const secret = field(form, 'secret');
+  try {
+    return { codes: await enableSecondFactor(user, field(form, 'password'), secret, field(form, 'code'), (await sessionToken())!) };
+  } catch (err) {
+    return { secret, error: errorText(err) };
+  }
+}
+
+export async function newRecoveryCodesAction(_prev: SecondFactorState, form: FormData): Promise<SecondFactorState> {
+  const user = await requireUser();
+  try {
+    return { codes: await newRecoveryCodes(user, field(form, 'password'), field(form, 'code')) };
+  } catch (err) {
+    return { error: errorText(err) };
+  }
+}
+
+export async function disableSecondFactorAction(form: FormData) {
+  const user = await requireUser();
+  try {
+    await disableSecondFactor(user, field(form, 'password'), field(form, 'code'));
+  } catch (err) {
+    return withError('/konto', err);
+  }
+  redirect('/konto?saved=2fa-aus');
+}
+
 /** on=1 schaltet ein, sonst aus */
 export async function setMailsAction(form: FormData) {
   const user = await requireUser();
@@ -467,7 +545,7 @@ export async function unsubscribeAction(form: FormData) {
 export async function deleteAccountAction(form: FormData) {
   const user = await requireUser();
   try {
-    await deleteAccount(user, field(form, 'password'), field(form, 'confirm'));
+    await deleteAccount(user, field(form, 'password'), field(form, 'confirm'), field(form, 'code'));
   } catch (err) {
     return withError('/konto', err);
   }
@@ -523,7 +601,7 @@ export async function deleteUserAction(form: FormData) {
   if (!admin.is_admin) notFound();
   const userId = Number(field(form, 'userId'));
   try {
-    await deleteUser(admin, userId, field(form, 'password'), field(form, 'confirm'));
+    await deleteUser(admin, userId, field(form, 'password'), field(form, 'confirm'), field(form, 'code'));
   } catch (err) {
     return withError('/admin', err, `u${userId}`);
   }

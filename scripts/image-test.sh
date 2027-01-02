@@ -39,7 +39,7 @@ echo "ok    Daten vom alten Release sind noch da"
 
 # laufen als eigene Pods aus demselben Image. Das Dockerfile kopiert jede Datei einzeln, eine vergessene fiele sonst erst
 # im Cluster auf. Ohne Cluster brechen sie ab, aber erst nach dem Laden
-for s in zot-sync backup-check seal; do
+for s in zot-sync backup-check seal remove-second-factor; do
   log=$(timeout 20 docker run --rm "${env[@]}" "$image" node "scripts/$s.ts" 2>&1) || true
   if grep -qE 'ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|SyntaxError' <<<"$log"; then echo "FEHLER scripts/$s.ts lädt nicht:" >&2; echo "$log" >&2; exit 1; fi
   echo "ok    scripts/$s.ts lädt"

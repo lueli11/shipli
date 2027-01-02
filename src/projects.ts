@@ -8,7 +8,7 @@ import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, repoN
 import { cloneToken, findRepo, githubApp, installationToken } from './github.ts';
 import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
-import { checkPassword, createPasswordReset, type User } from './auth.ts';
+import { checkPassword, createPasswordReset, removeSecondFactor, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
 import { allocatedMib, checkCopies, dbInstances, getDatabase, patchAppEnv, refreshDbPolicy, scaleCopies, scaleDatabase } from './databases.ts';
 import { mailFailedDeploy } from './alarm.ts';
@@ -99,9 +99,9 @@ export async function deleteProject(user: User, projectId: number, confirm: stri
   });
 }
 
-export async function deleteAccount(user: User, password: string, confirm: string): Promise<void> {
+export async function deleteAccount(user: User, password: string, confirm: string, code = ''): Promise<void> {
   if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
-  await checkPassword(user, password);
+  await checkPassword(user, password, code);
   // sonst gäbe es keinen Admin mehr, und ohne User legte der nächste Start ihn mit dem Anfangspasswort neu an
   const [other] = await sql`SELECT 1 FROM users WHERE is_admin AND suspended_at IS NULL AND id <> ${user.id} UNION ALL SELECT 1 FROM users WHERE id = ${user.id} AND NOT is_admin`;
   if (!other) throw new Error('Du bist der letzte Admin. Lade zuerst einen anderen Admin ein.');
@@ -109,10 +109,10 @@ export async function deleteAccount(user: User, password: string, confirm: strin
 }
 
 /** Ein Admin löscht das Konto eines anderen, mit seinem eigenen Passwort. */
-export async function deleteUser(admin: User, userId: number, password: string, confirm: string): Promise<void> {
+export async function deleteUser(admin: User, userId: number, password: string, confirm: string, code = ''): Promise<void> {
   const user = await sql.begin((tx) => otherUser(tx, admin, userId));
   if (confirm.trim() !== user.name) throw new Error(`Zum Löschen genau "${user.name}" eintippen`);
-  await checkPassword(admin, password);
+  await checkPassword(admin, password, code);
   await removeAccount(user, (tx) => otherUser(tx, admin, userId));
   console.log(`Konto ${user.name} gelöscht von ${admin.name}`);
 }
@@ -150,6 +150,14 @@ export async function setSuspended(admin: User, userId: number, suspended: boole
   if (failed.length) throw new Error(suspended
     ? `Das Konto ist gesperrt, aber diese Apps liessen sich nicht stoppen: ${failed.join(', ')}. Entsperre und sperre es nochmals.`
     : `Das Konto ist entsperrt, aber diese Apps liessen sich nicht starten: ${failed.join(', ')}. Sperre und entsperre es nochmals.`);
+}
+
+/** Für jemanden, der sein Gerät verloren hat. Danach reicht bei ihm das Passwort, ausser die Pflicht für Admins gilt. */
+export async function removeUserSecondFactor(admin: User, userId: number, password: string, code = ''): Promise<void> {
+  const user = await sql.begin((tx) => otherUser(tx, admin, userId));
+  await checkPassword(admin, password, code);
+  await removeSecondFactor(user.id);
+  console.log(`Zweiter Faktor von ${user.name} entfernt von ${admin.name}`);
 }
 
 /** Link für ein neues Passwort, den der Admin selbst weitergibt; geht auch ohne Mailserver. */

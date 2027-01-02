@@ -48,6 +48,9 @@ let cloneFails: 'running' | 'terminated' | undefined;
 let builtDigest = `sha256:${'a'.repeat(64)}`;
 const tags = new Map<string, string>();
 let onHead: (() => Promise<void>) | undefined;
+let onApply: (() => Promise<void>) | undefined; // kurz bevor ein Deployment ankommt
+let onScale: (() => Promise<number | void>) | undefined; // bevor nur die Anzahl Pods ankommt; eine Zahl ist der Fehler, der zurückkommt
+let onRollout: (() => Promise<void>) | undefined; // bei jeder Abfrage, ob die App schon läuft
 // Pods der App, und wie viele Abfragen lang der Controller die neue Vorlage noch nicht gesehen hat
 let appPods: unknown[] = [];
 let unobserved = 0;
@@ -82,8 +85,13 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   let body = '';
   for await (const chunk of req) body += chunk;
   if (req.method === 'DELETE') await onDelete?.();
+  if (req.method === 'PATCH' && pathname.includes('/deployments/') && body.startsWith('[') && !pods.has(pathname.split('/').at(-1)!)) {
+    return void res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"kind":"Status","code":404}');
+  }
   if (req.method === 'PATCH' && pathname.includes('/deployments/')) {
     const patch = JSON.parse(body);
+    const code = await (Array.isArray(patch) ? onScale : onApply)?.();
+    if (code) return void res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify({ kind: 'Status', code }));
     const replicas = Array.isArray(patch) ? patch.find((p) => p.path === '/spec/replicas')?.value : patch.spec.replicas;
     if (replicas !== undefined) pods.set(pathname.split('/').at(-1)!, replicas);
     if (!Array.isArray(patch)) images.set(pathname.split('/').at(-1)!, patch.spec.template.spec.containers[0].image);
@@ -151,7 +159,9 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   if (pathname.endsWith('/jobs/b1')) return json({ status: buildStatus });
   if (req.method === 'GET' && pathname.includes('/deployments/')) {
-    return json({ metadata: { generation: 1 }, status: { observedGeneration: unobserved-- > 0 ? 0 : 1, updatedReplicas: 1, availableReplicas: 1 } });
+    await onRollout?.();
+    const n = pods.get(last);
+    return json({ metadata: { generation: 1 }, spec: { replicas: n }, status: { observedGeneration: unobserved-- > 0 ? 0 : 1, updatedReplicas: n, availableReplicas: n } });
   }
   if (req.method === 'GET' || req.method === 'DELETE') return json({ kind: 'Status', code: 404 }, 404);
   return json(JSON.parse(body));
@@ -990,8 +1000,11 @@ test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine 
       buildStatus = { succeeded: 1 };
     }
 
-    await (await startRollback(u, one, first.id)).run();
-    assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
+    // währenddessen gestoppt: fertig, aber nicht online
+    const stopped = await startRollback(u, one, first.id);
+    await setStopped(u, one, true);
+    await stopped.run();
+    assert.deepEqual((await until(2)).map((s) => [s.sha, s.description]), [['1', 'Deploy läuft'], ['1', 'Deploy ist fertig, die App ist gestoppt']]);
     await (await startRestart(u, one)).run();
     assert.deepEqual((await until(2)).map((s) => [s.sha, s.state]), [['1', 'pending'], ['1', 'success']]);
     // ein später Versuch des ersten Deploys überschreibt den neueren desselben Commits nicht
@@ -1569,6 +1582,181 @@ test('Während eines Builds gesperrt: die App bleibt danach nicht laufen', db, a
   await d.run();
   buildLog = (res) => void res.end('gebaut\n');
   assert.equal(pods.get('mitten'), 0);
+  await setSuspended(admin, u.id, false);
+  assert.equal(pods.get('mitten'), 1);
+
+  // mitten im Rollout: der Deploy wartet nicht auf Pods, und nach dem Entsperren läuft die App wieder
+  const later = await startDeploy(u, id, sha);
+  unobserved = 1;
+  await during(later, 'rollout', () => setSuspended(admin, u.id, true));
+  assert.deepEqual([pods.get('mitten'), (await getDeployment(u.id, later.id))!.status], [0, 'done']);
+  await setSuspended(admin, u.id, false);
+  assert.deepEqual([pods.get('mitten'), (await getProject(u.id, id))!.stopped], [1, false]);
+});
+
+/** Führt den Deploy aus und macht beim ersten Mal, wenn er an dieser Stelle ist, das hier. */
+async function during(d: { run: () => Promise<void> }, at: 'build' | 'apply' | 'rollout', click: () => Promise<unknown>) {
+  let clicked: Promise<unknown> | undefined;
+  // scheitert der Klick, soll es der Test sagen, nicht die Attrappe abbrechen
+  const once = async () => void await (clicked ??= click().catch((err) => { failed = err; }));
+  let failed: unknown;
+  if (at === 'build') buildLog = async (res) => { await once(); res.end('gebaut\n'); };
+  else if (at === 'apply') onApply = once;
+  else onRollout = once;
+  try {
+    await d.run();
+  } finally {
+    [buildLog, onApply, onRollout] = [(res) => void res.end('gebaut\n'), undefined, undefined];
+  }
+  assert.ok(clicked, at);
+  assert.ifError(failed);
+}
+
+// der Deploy rollte am Ende mit voller Pod-Zahl aus und setzte stopped zurück: der Klick auf „Stoppen“ war wirkungslos
+test('Während eines Deploys gestoppt: die App bleibt stehen, bis jemand sie startet', { ...db, timeout: 60_000 }, async () => {
+  const u = await newUser('halt');
+  const repo = `lueli11/${u.name}`;
+  const id = await createProject(u, 'halt', `https://github.com/${repo}`);
+  const now = async () => [pods.get('halt'), (await getProject(u.id, id))!.stopped];
+  const ended = async (d: { id: number }, c: string) => {
+    const done = (await getDeployment(u.id, d.id))!;
+    assert.equal(done.status, 'done', done.log);
+    assert.match(done.log, /\n▸ Fertig, die App ist gestoppt\. „Starten“ startet diese Version\n$/);
+    assert.doesNotMatch(done.log, /Läuft nach/);
+    assert.match(images.get('halt')!, new RegExp(`:${c.repeat(40)}@`));
+  };
+  await deployed(u, id, '1');
+
+  // wartet noch
+  let d = await startDeploy(u, id, '2'.repeat(40));
+  await setStopped(u, id, true);
+  await d.run();
+  await ended(d, '2');
+  assert.deepEqual(await now(), [0, true]);
+  await setStopped(u, id, false);
+  assert.deepEqual(await now(), [1, false]);
+
+  // mitten im Build, samt einem Push, der auf sein Ende wartet: auch der startet nichts
+  d = await startDeploy(u, id, '3'.repeat(40));
+  assert.deepEqual(await startDeploysForPush(u.id, push(repo, 'main', '4')), []);
+  await during(d, 'build', () => setStopped(u, id, true));
+  await ended(d, '3');
+  assert.deepEqual(await now(), [0, true]);
+  assert.equal((await listDeployments(u.id, id))[0].id, d.id, 'der gemerkte Push deployt nicht');
+  await setStopped(u, id, false);
+
+  // der Rollout läuft schon: er wartet nicht auf Pods, die es nicht geben soll
+  d = await startDeploy(u, id, '5'.repeat(40));
+  unobserved = 1;
+  await during(d, 'rollout', () => setStopped(u, id, true));
+  await ended(d, '5');
+  assert.deepEqual(await now(), [0, true]);
+  await setStopped(u, id, false);
+
+  // genau während Shipli die Objekte anlegt: das Deployment kommt nach dem Klick an und überschreibt ihn nicht
+  d = await startDeploy(u, id, '6'.repeat(40));
+  await during(d, 'apply', async () => {
+    await setStopped(u, id, true);
+    // bleibt Kubernetes hier stumm, hält der Deploy weder das Projekt noch eine Verbindung zur Datenbank fest
+    assert.equal((await sql`SELECT 1 FROM projects WHERE id = ${id} FOR UPDATE NOWAIT`).length, 1);
+  });
+  await ended(d, '6');
+  assert.deepEqual(await now(), [0, true]);
+});
+
+test('Starten, während Kubernetes noch am Stoppen ist: der letzte Klick gilt, und nichts bleibt gesperrt', db, async () => {
+  const u = await newUser('eile');
+  const id = await createProject(u, 'eile', 'https://github.com/lueli11/webseite');
+  await deployed(u, id, '1');
+  onScale = async () => {
+    onScale = undefined;
+    await sql`SELECT 1 FROM projects WHERE id = ${id} FOR UPDATE NOWAIT`;
+    await setStopped(u, id, false);
+  };
+  await setStopped(u, id, true);
+  assert.deepEqual([pods.get('eile'), (await getProject(u.id, id))!.stopped], [1, false]);
+
+  onScale = async () => 500;
+  try {
+    await assert.rejects(setStopped(u, id, true));
+  } finally {
+    onScale = undefined;
+  }
+  assert.deepEqual([pods.get('eile'), (await getProject(u.id, id))!.stopped], [1, false], 'die Anzeige stimmt weiter');
+});
+
+// der Deploy startete das Projekt, stopped blieb aber stehen: die Seite zeigte „Gestoppt“, während die Pods abstürzten
+test('Deploy von Hand auf ein gestopptes Projekt scheitert: gestoppt ist es nur, wenn keine Pods da sind', db, async () => {
+  const u = await newUser('kaputt');
+  const id = await createProject(u, 'kaputt', 'https://github.com/lueli11/webseite');
+  const now = async () => [pods.get('kaputt'), (await getProject(u.id, id))!.stopped];
+  await deployed(u, id, '1');
+  await setStopped(u, id, true);
+  buildStatus = { failed: 1 };
+  try {
+    const d = await startDeploy(u, id, '2'.repeat(40));
+    await d.run();
+    assert.equal((await getDeployment(u.id, d.id))!.status, 'failed');
+    assert.deepEqual(await now(), [0, true], 'nie ausgerollt');
+  } finally {
+    buildStatus = { succeeded: 1 };
+  }
+  const d = await startDeploy(u, id, '2'.repeat(40));
+  try {
+    await during(d, 'rollout', async () => {
+      [unobserved, appPods] = [1, [{
+        metadata: { name: 'neu', annotations: templates.get('kaputt')!.metadata.annotations }, spec: { containers: [{ name: 'app', image: images.get('kaputt') }] },
+        status: { containerStatuses: [{ name: 'app', ready: false, state: { terminated: { exitCode: 1 } } }] },
+      }]];
+    });
+  } finally {
+    [unobserved, appPods] = [0, []];
+  }
+  assert.equal((await getDeployment(u.id, d.id))!.status, 'failed');
+  assert.deepEqual(await now(), [1, false]);
+});
+
+test('Gestoppt und im selben Deploy wieder gestartet: die App läuft; von Hand startet ein Deploy sie immer', { ...db, timeout: 60_000 }, async () => {
+  const u = await newUser('doch');
+  const id = await createProject(u, 'doch', `https://github.com/lueli11/${u.name}`);
+  const now = async () => [pods.get('doch'), (await getProject(u.id, id))!.stopped];
+  const first = await deployed(u, id, '1');
+  for (const at of ['build', 'rollout'] as const) {
+    unobserved = at === 'rollout' ? 1 : 0;
+    await during(await startDeploy(u, id, '2'.repeat(40)), at, async () => {
+      await setStopped(u, id, true);
+      await setStopped(u, id, false);
+    });
+    assert.deepEqual(await now(), [1, false], at);
+  }
+  tags.set('2'.repeat(40), builtDigest);
+
+  for (const start of [() => startDeploy(u, id, '2'.repeat(40)), () => startRestart(u, id), () => startRollback(u, id, first)]) {
+    await setStopped(u, id, true);
+    await (await start()).run();
+    assert.deepEqual(await now(), [1, false]);
+    // stand sie schon davor, gilt ein Stoppen während des Deploys trotzdem
+    await setStopped(u, id, true);
+    const d = await start();
+    await setStopped(u, id, true);
+    await d.run();
+    assert.deepEqual(await now(), [0, true]);
+  }
+
+  // der Push kam vor dem Klick an, sein Deploy beginnt danach
+  await (await startDeploy(u, id, '3'.repeat(40), undefined, { branch: 'main', setting: null })).run();
+  assert.deepEqual(await now(), [0, true]);
+});
+
+test('Schon während des ersten Builds gestoppt: die App geht nicht an, ohne Deploy gibt es nichts zu stoppen', db, async () => {
+  const u = await newUser('erst');
+  const id = await createProject(u, 'erst', 'https://github.com/lueli11/webseite');
+  await assert.rejects(setStopped(u, id, true), /läuft noch nicht, zuerst deployen/);
+  assert.equal((await getProject(u.id, id))!.stopped, false);
+  await during(await startDeploy(u, id, sha), 'build', () => setStopped(u, id, true));
+  assert.deepEqual([pods.get('erst'), (await getProject(u.id, id))!.stopped], [0, true]);
+  await setStopped(u, id, false);
+  assert.deepEqual([pods.get('erst'), (await getProject(u.id, id))!.stopped], [1, false]);
 });
 
 test('Während des Builds abgebrochen: die App wird nicht mehr ausgerollt', db, async () => {

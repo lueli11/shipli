@@ -10,6 +10,7 @@ import {
   Log,
   PatchStrategy,
   type KubernetesObject,
+  type V1Deployment,
   type V1Job,
   type V1Pod,
   type V1ResourceQuotaStatus,
@@ -63,6 +64,7 @@ export type DeployInput = {
   limits: Limits; // ResourceQuota und LimitRange des Namespace
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
   replicas?: number; // 1 = einzeln (Standard), 2 oder 3 = Cluster: Pods auf verschiedenen Nodes
+  rollout?: (apply: (replicas?: number) => Promise<void>) => Promise<void>; // ruft apply auf, mit 0, wenn die App inzwischen gestoppt wurde
   build?: Build; // ohne: Railpack
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
@@ -836,14 +838,21 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     await waitFor('App ausrollen', 60_000, () => apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] }))
       .catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
   }
-  for (const obj of manifests) await waitFor('App ausrollen', 60_000, () => apply(objects, obj));
+  const { spec } = manifests.find((o) => o.kind === 'Deployment') as V1Deployment;
+  const applyAll = async (replicas = spec!.replicas) => {
+    spec!.replicas = replicas;
+    for (const obj of manifests) await waitFor('App ausrollen', 60_000, () => apply(objects, obj));
+  };
+  await (input.rollout ? input.rollout(applyAll) : applyAll());
   const hash = envHash(input.env ?? {});
-  const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
+  const { image } = spec!.template.spec!.containers[0];
 
   const applied = Date.now();
   // die Kopien starten nacheinander
-  await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
+  const running = await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
     const d = await apps.readNamespacedDeployment({ name: input.project, namespace });
+    // gestoppt, vor oder während des Rollouts: auf Pods zu warten, hiesse bis zur Zeitüberschreitung
+    if (d.spec?.replicas === 0) return false;
     const s = d.status;
     const ready = s?.observedGeneration === d.metadata?.generation && s?.updatedReplicas === (input.replicas ?? 1) && s?.availableReplicas === (input.replicas ?? 1) && !s?.unavailableReplicas;
     if (ready) return true;
@@ -877,7 +886,8 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   const port = process.env.SHIPLI_HTTP_PORT ? `:${process.env.SHIPLI_HTTP_PORT}` : '';
   const url = `${process.env.SHIPLI_DOMAIN_SCHEME ?? 'http'}://${hostOf(input.user, input.project)}${port}`;
   const secs = Math.round((Date.now() - started) / 1000);
-  out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
+  if (!running) out.write(`${STEP}Fertig, die App ist gestoppt. „Starten“ startet diese Version\n`);
+  else out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
   return { url, sha, digest };
 }
 

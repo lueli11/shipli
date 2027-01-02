@@ -24,6 +24,7 @@ const kinds = {
   Deployment: 'deployments', Service: 'services', Secret: 'secrets', PersistentVolumeClaim: 'persistentvolumeclaims', Cluster: 'clusters',
 };
 const store = new Map<string, Certificate>(); // <namespace>/<kind>/<name>
+const deleted: string[] = [];
 let clock = start;
 const server = createServer(async (req, res) => {
   let body = '';
@@ -33,7 +34,7 @@ const server = createServer(async (req, res) => {
   if (path.endsWith('/v1') || path.endsWith('/v1alpha1')) return json({ resources: Object.entries(kinds).map(([kind, name]) => ({ kind, name, namespaced: true })) });
   if (path === '/apis/cert-manager.io/v1/certificates') return json({ items: [...store].filter(([key]) => key.includes('/certificates/')).map(([, c]) => c) });
   const key = path.split('/namespaces/')[1];
-  if (req.method === 'DELETE') return store.delete(key) ? json({}) : json({ code: 404 }, 404);
+  if (req.method === 'DELETE') return store.delete(key) && deleted.push(key) ? json({}) : json({ code: 404 }, 404);
   if (req.method === 'PATCH') {
     const obj = JSON.parse(body);
     store.set(key, { ...obj, metadata: { ...obj.metadata, creationTimestamp: new Date(clock).toISOString() } });
@@ -186,9 +187,11 @@ test('Abgeschaltet, mit Proxy davor, Domain gewechselt, Projekt gelöscht: alles
   for (const [name, value, live] of [['SHIPLI_DOMAIN_SCHEME', 'http-only', 'http'], ['SHIPLI_DOMAIN_SCHEME', 'https', 'https'], ['SHIPLI_HIDE_APP_URL', '1', undefined]] as const) {
     await on();
     process.env[name] = value;
+    deleted.length = 0;
     try {
       await t.pass();
       assert.deepEqual([...store.keys()], [], value);
+      assert.equal(deleted[0], t.key('IngressRoute', 'blog--https-http'), 'zuerst die Weiterleitung, sonst führt sie ins Leere');
       // mit Proxy davor gilt https weiter, sonst liefe die App ohne Weiterleitung unter einer Adresse ohne Zertifikat
       if (live) assert.equal(await t.live('blog'), live, value);
     } finally {

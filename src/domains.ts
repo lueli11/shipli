@@ -267,9 +267,10 @@ export async function deleteTls(user: string, name: string): Promise<void> {
   const { objects, core } = kube();
   const namespace = namespaceOf(user);
   for (const [apiVersion, kind, n] of [
+    // zuerst die Weiterleitung: sonst führt sie kurz auf eine Adresse, hinter der nichts mehr ist
+    ['traefik.io/v1alpha1', 'IngressRoute', `${name}-http`],
     ['cert-manager.io/v1', 'Certificate', name],
     ['traefik.io/v1alpha1', 'IngressRoute', name],
-    ['traefik.io/v1alpha1', 'IngressRoute', `${name}-http`],
     ['traefik.io/v1alpha1', 'Middleware', `${name}-weiter`],
   ]) await objects.delete({ apiVersion, kind, metadata: { name: n, namespace } }).catch(ignore404);
   // cert-manager lässt das Secret beim Löschen des Zertifikats stehen

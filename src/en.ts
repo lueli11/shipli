@@ -509,6 +509,7 @@ export const EN: Record<string, string> = {
   'Der entfernte Ordner hängt noch an der App. Zuerst deployen, dann die Kopien ändern.': 'The removed folder is still attached to the app. Deploy first, then change the copies.',
   'Für {0} Kopien reicht dein {1} nicht. Stoppe oder lösche etwas, oder frag den Admin nach mehr.': 'Your {1} is not enough for {0} copies. Stop or delete something, or ask the admin for more.',
   'Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen': 'The database is being created or deleted, try again in a moment',
+  'Die Zahl der Kopien ist gespeichert, aber im Cluster noch nicht überall umgesetzt. Speichere sie gleich nochmals.': 'The number of copies is saved, but not applied everywhere in the cluster yet. Save it again in a moment.',
 
   // Dauerhafter Ordner
   'Dauerhafter Ordner': 'Persistent folder',

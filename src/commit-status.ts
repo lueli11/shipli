@@ -11,6 +11,7 @@ const SHOWN = {
   done: { state: 'success', description: 'Deploy ist online' },
   failed: { state: 'failure', description: 'Deploy fehlgeschlagen' },
 } as const;
+const STOPPED = 'Deploy ist fertig, die App ist gestoppt';
 
 // so lange bis zum zweiten und dritten Versuch: ohne sie bliebe der Commit nach einer Störung bei GitHub auf „läuft“
 const RETRY_MS = [10_000, 60_000];
@@ -33,8 +34,8 @@ async function report(id: number, retryMs: number[]): Promise<void> {
   for (const wait of [...retryMs, undefined]) {
     let ended = false;
     try {
-      const [d] = await sql<{ status: keyof typeof SHOWN; sha: string; project_id: number; repo: string; project: string; twin: boolean; user_id: number; lang: string }[]>`
-        SELECT d.status, d.sha, d.project_id, p.repo, p.name AS project, p.user_id, u.lang,
+      const [d] = await sql<{ status: keyof typeof SHOWN; sha: string; keep_stopped: boolean; project_id: number; repo: string; project: string; twin: boolean; user_id: number; lang: string }[]>`
+        SELECT d.status, d.sha, d.keep_stopped, d.project_id, p.repo, p.name AS project, p.user_id, u.lang,
           EXISTS (SELECT 1 FROM projects alt WHERE alt.name = p.name AND lower(alt.repo) = lower(p.repo) AND alt.id < p.id) AS twin
         FROM deployments d JOIN projects p ON p.id = d.project_id JOIN users u ON u.id = p.user_id
         WHERE d.id = ${id} AND d.sha ~ '^[0-9a-f]{40}$'
@@ -48,7 +49,7 @@ async function report(id: number, retryMs: number[]): Promise<void> {
         state,
         // zwei Projekte können dasselbe Repo haben, jedes braucht seine Zeile. Ohne den Namen des Users, die Zeile ist öffentlich
         context: `shipli/${d.project}${d.twin ? `#${d.project_id}` : ''}`,
-        description: translator(pickLang(d.lang, null))(description),
+        description: translator(pickLang(d.lang, null))(d.status === 'done' && d.keep_stopped ? STOPPED : description),
         target_url: link(`/projects/${d.project_id}?tab=deployments&deployment=${id}`),
       });
     } catch (err) {

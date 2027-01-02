@@ -101,7 +101,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
         question={<><a href={project.repo}>{project.repo.replace('https://github.com/', '')}</a>{project.branch && ` · ${project.branch}`}</>}
       >
         <div className="mt-3 flex flex-wrap items-center gap-3">
-          <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5"><Status status={deployments[0]?.status ?? null} /></span>
+          {!(project.stopped && deployments[0]?.status === 'done') && <span className="rounded-full border-2 border-line bg-surface px-3 py-0.5"><Status status={deployments[0]?.status ?? null} /></span>}
           {project.replicas > 1 && <span className="rounded-full border-2 border-line bg-surface text-ink px-3 py-0.5 text-sm">{t('Cluster · {0} Kopien', project.replicas)}</span>}
           {project.stopped && <span className="rounded-full border-2 border-line bg-surface text-ink px-3 py-0.5 text-sm">{t('Gestoppt')}</span>}
           <form action={deployAction}>
@@ -183,7 +183,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
                             </When>
                           </Suspense>
                         )}
-                        <Status status={d.status} />
+                        <Status status={d.status} deploy />
                       </span>
                     </li>
                   ))}

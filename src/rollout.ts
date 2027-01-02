@@ -149,8 +149,8 @@ export async function undoRollout(kc: KubeConfig, user: string, project: string,
     let live = await apps.readNamespacedDeployment(at);
     if (!isOpen(live, deploy)) return undefined;
     const old = JSON.parse(live.metadata!.annotations![PREVIOUS]) as V1DeploymentSpec;
-    // vor dem Deploy gestoppt, oder währenddessen: bleibt gestoppt
-    const replicas = old.replicas && live.spec!.replicas ? live.spec!.replicas : 0;
+    // der letzte Klick auf „Stoppen“ oder „Starten“ gilt, wie in der Datenbank (lastClick in projects.ts)
+    const replicas = live.spec!.replicas ?? 1;
     try {
       // sonst bleibt die Strategie dieses Deploys: war kein Platz für einen zweiten Pod, muss der kaputte auch jetzt zuerst weg
       if (old.template.spec!.volumes?.length) live = await recreate(apps, at);
@@ -172,10 +172,12 @@ export const recreate = (apps: AppsV1Api, at: { name: string; namespace: string 
   apps.patchNamespacedDeployment({ ...at, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] });
 
 /** Nach einem gescheiterten Rollout; wirft nie, im Log soll der Grund des Scheiterns stehen. */
-export async function goBack(kc: KubeConfig, { user, project }: DeployInput, deploy: number, out: NodeJS.WritableStream): Promise<void> {
+export async function goBack(kc: KubeConfig, { user, project, afterApply }: DeployInput, deploy: number, out: NodeJS.WritableStream): Promise<void> {
   try {
     const replicas = await undoRollout(kc, user, project, deploy);
     if (replicas === undefined) return;
+    // die alte Vorlage kennt nur die Datenbank von damals
+    await afterApply?.();
     if (!replicas) return void out.write(`${STEP}Zurück auf die bisherige Version, die App bleibt gestoppt\n`);
     out.write(`${STEP}Zurück auf die bisherige Version\n`);
     const apps = kc.makeApiClient(AppsV1Api);

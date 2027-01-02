@@ -148,6 +148,7 @@ export const EN: Record<string, string> = {
   'noch nie deployt': 'never deployed',
   'baut …': 'building …',
   'läuft': 'running',
+  'fertig': 'done',
   'fehlgeschlagen': 'failed',
 
   // Nutzung und Monitoring
@@ -529,6 +530,7 @@ export const EN: Record<string, string> = {
   'Der entfernte Ordner hängt noch an der App. Zuerst deployen, dann die Kopien ändern.': 'The removed folder is still attached to the app. Deploy first, then change the copies.',
   'Für {0} Kopien reicht dein {1} nicht. Stoppe oder lösche etwas, oder frag den Admin nach mehr.': 'Your {1} is not enough for {0} copies. Stop or delete something, or ask the admin for more.',
   'Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen': 'The database is being created or deleted, try again in a moment',
+  'Die Zahl der Kopien ist gespeichert, aber im Cluster noch nicht überall umgesetzt. Speichere sie gleich nochmals.': 'The number of copies is saved, but not applied everywhere in the cluster yet. Save it again in a moment.',
 
   // Dauerhafter Ordner
   'Dauerhafter Ordner': 'Persistent folder',
@@ -777,6 +779,7 @@ export const EN: Record<string, string> = {
     'The image of deployment #{0} no longer exists. Revert the commit on GitHub, then Shipli builds the old version again.',
   'Der Deploy wurde inzwischen abgebrochen': 'The deployment has been cancelled in the meantime',
   'Zeitüberschreitung: {0}': 'Timeout: {0}',
+  'Die Kubernetes-API war zu lange nicht erreichbar ({0}). Versuch es in ein paar Minuten nochmals.': 'The Kubernetes API could not be reached for too long ({0}). Try again in a few minutes.',
   'Build fehlgeschlagen, Details im Log oben': 'Build failed, see the log above',
   'Das Image braucht mehr Platz, als du noch frei hast ({0} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.': 'The image needs more space than you have left ({0} GiB). Make it smaller, delete a project or ask the admin for more.',
   'Build ohne Digest': 'Build without digest',
@@ -906,6 +909,7 @@ export const EN: Record<string, string> = {
   // Status am Commit (src/commit-status.ts)
   'Deploy läuft': 'Deploying',
   'Deploy ist online': 'Deployment is live',
+  'Deploy ist fertig, die App ist gestoppt': 'Deployment is ready, the app is stopped',
   'Deploy fehlgeschlagen': 'Deployment failed',
 
   // Mails an den Besitzer eines Projekts (src/alarm.ts)
@@ -963,5 +967,6 @@ export const EN: Record<string, string> = {
   'Warten, bis ein Build fertig ist (höchstens {0} gleichzeitig)': 'Waiting for a build to finish (at most {0} at a time)',
   'Läuft nach {0}:{1} min: {2}': 'Running after {0}:{1} min: {2}',
   'Läuft nach {0}:{1} min': 'Running after {0}:{1} min',
+  'Fertig, die App ist gestoppt. „Starten“ startet diese Version': 'Done, the app is stopped. “Start” starts this version',
   '{0} gibt es im Repo nicht': '{0} does not exist in the repo',
 };

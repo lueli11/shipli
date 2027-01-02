@@ -132,7 +132,7 @@ export async function createDatabase(user: User, projectId: number, sizeMib: num
       throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.used)}${instances > 1 ? `; im Cluster-Modus zählt die Datenbank doppelt (${gb(need)})` : ''}. Frag den Admin nach mehr.`);
     }
     try {
-      await tx`INSERT INTO project_databases (project_id, size_mib, env_name) VALUES (${projectId}, ${sizeMib}, ${envName})`;
+      await tx`INSERT INTO project_databases (project_id, size_mib) VALUES (${projectId}, ${sizeMib})`;
     } catch (err) {
       if ((err as { code?: string }).code === '23505') throw new Error('Dieses Projekt hat schon eine Datenbank');
       throw err;
@@ -146,7 +146,8 @@ export async function createDatabase(user: User, projectId: number, sizeMib: num
     await sql`DELETE FROM project_databases WHERE project_id = ${projectId}`;
     throw err;
   }
-  if (envName) await patchAppEnv(kc, user.name, project.name, envName);
+  // erst jetzt: scheitert das Anlegen, hat kein Deploy inzwischen die Variable ausgerollt
+  if (envName) await setDatabaseEnv(user, projectId, envName);
 }
 
 /** Zugeteilte MiB (Ordner plus Datenbanken mal Instanzen) eines Users; zählt gegen volume_limit. */
@@ -170,37 +171,44 @@ export async function databaseState(user: string, project: string): Promise<Data
 /** Bereit heisst: alle Instanzen laufen und CNPG meldet den Cluster gesund. */
 export const isReady = (s?: DatabaseState) => !!s && s.ready === s.instances && s.phase === 'Cluster in healthy state';
 
-/** Anzahl Kopien im Cluster ändern, ohne neuen Build: zuerst die Datenbank, dann die App. Prüft vorher, ob mehr Pods Platz haben. */
-export async function scaleCopies(user: User, project: { name: string; replicas: number; running: boolean; database: boolean }, replicas: number): Promise<void> {
-  const kc = kube();
-  const core = kc.makeApiClient(CoreV1Api);
+type Copies = { name: string; replicas: number; url: string | null; stopped: boolean };
+
+/** Ob mehr Pods Platz haben, bevor setReplicas die neue Zahl speichert. false: noch nie etwas gestartet, der erste Deploy nimmt sie. */
+export async function checkCopies(user: User, project: Copies, database: boolean, replicas: number): Promise<boolean> {
+  const core = kube().makeApiClient(CoreV1Api);
   const namespace = namespaceOf(user.name);
   const missing = (err: unknown) => { if ((err as { code?: number }).code === 404) return undefined; throw err; };
   const quota = await core.readNamespacedResourceQuota({ name: 'shipli-default', namespace }).catch(missing);
-  if (!quota) return; // noch nie etwas gestartet: der erste Deploy nimmt die neue Zahl
-  const objects = KubernetesObjectApi.makeApiClient(kc);
+  if (!quota) return false;
   if (replicas > project.replicas) {
     // removeVolume wirkt erst mit dem nächsten Deploy; bis dahin fände die zweite Kopie den Ordner belegt
     if (await core.readNamespacedPersistentVolumeClaim({ name: volumeOf(project.name), namespace }).catch(missing)) throw new Error('Der entfernte Ordner hängt noch an der App. Zuerst deployen, dann die Kopien ändern.');
     const limits = await getLimits(user.id);
-    const copies = project.running ? replicas - project.replicas : 0;
-    const db = dbPods(user.name, limits, project.database ? dbInstances(replicas) - dbInstances(project.replicas) : 0);
+    const copies = project.url && !project.stopped ? replicas - project.replicas : 0;
+    const db = dbPods(user.name, limits, database ? dbInstances(replicas) - dbInstances(project.replicas) : 0);
     // beide rechnen in denselben Einheiten
     const need = Object.fromEntries(Object.entries(defaultPod(user.name, limits)).map(([key, v]) => [key, v.replace(/^\d+/, (n) => String(Number(n) * copies + parseInt(db[key])))]));
     const short = quotaShortfall(user.name, limits, quota.status, need);
     if (short) throw new Error(`Für ${replicas} Kopien reicht dein ${QUOTA_NAMES[short.key] ?? short.key} nicht. Stoppe oder lösche etwas, oder frag den Admin nach mehr.`);
-    // die Quota im Cluster kann noch von einer älteren Version sein, mit weniger Pods
-    for (const obj of namespaceManifests(user.name, limits)) await apply(objects, obj);
   }
-  if (project.database) {
-    const instances = dbInstances(replicas);
-    // in einem Patch: mit einer Instanz lehnt CNPG synchronous ab
-    const patch = { apiVersion: 'postgresql.cnpg.io/v1', kind: 'Cluster', metadata: { name: dbOf(project.name), namespace }, spec: { instances, postgresql: { synchronous: null, ...synchronous(instances) } } };
-    await objects.patch(patch as KubernetesObject, undefined, undefined, 'shipli', undefined, PatchStrategy.MergePatch).catch((err) => {
-      throw (err as { code?: number }).code === 404 ? new Error('Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen') : err;
-    });
-  }
-  if (project.running) await scaleApp(user.name, project.name, replicas);
+  return true;
+}
+
+export async function scaleDatabase(user: User, project: string, instances: number): Promise<void> {
+  // in einem Patch: mit einer Instanz lehnt CNPG synchronous ab
+  const patch = { apiVersion: 'postgresql.cnpg.io/v1', kind: 'Cluster', metadata: { name: dbOf(project), namespace: namespaceOf(user.name) }, spec: { instances, postgresql: { synchronous: null, ...synchronous(instances) } } };
+  await KubernetesObjectApi.makeApiClient(kube()).patch(patch as KubernetesObject, undefined, undefined, 'shipli', undefined, PatchStrategy.MergePatch).catch((err) => {
+    throw (err as { code?: number }).code === 404 ? new Error('Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen') : err;
+  });
+}
+
+/** Bringt den Cluster auf project.replicas, ohne neuen Build: zuerst die Datenbank, dann die App. Wiederholen schadet nicht. */
+export async function scaleCopies(user: User, project: Copies, database: boolean): Promise<void> {
+  const objects = KubernetesObjectApi.makeApiClient(kube());
+  // die Quota im Cluster kann noch von einer älteren Version sein, mit weniger Pods
+  if (project.replicas > 1) for (const obj of namespaceManifests(user.name, await getLimits(user.id))) await apply(objects, obj);
+  if (database) await scaleDatabase(user, project.name, dbInstances(project.replicas));
+  if (project.url) await scaleApp(user.name, project.name, project.stopped ? 0 : project.replicas);
 }
 
 /** Variable mit der Verbindungs-URL setzen oder entfernen (null); rollt die App ohne neuen Build neu aus. */
@@ -210,14 +218,22 @@ export async function setDatabaseEnv(user: User, projectId: number, envName: str
   if (!project) throw new Error('Projekt nicht gefunden');
   const [d] = await sql`UPDATE project_databases SET env_name = ${envName} WHERE project_id = ${projectId} RETURNING 1`;
   if (!d) throw new Error('Dieses Projekt hat keine Datenbank');
-  await patchAppEnv(kube(), user.name, project.name, envName);
+  await patchAppEnv(user, projectId, project.name);
 }
 
-/** Ersetzt die Variablen des App-Containers; ein noch nie deploytes Projekt bekommt sie beim ersten Deploy. */
-async function patchAppEnv(kc: KubeConfig, user: string, project: string, envName: string | null) {
-  await kc.makeApiClient(AppsV1Api).patchNamespacedDeployment({
-    name: project, namespace: namespaceOf(user), body: [{ op: 'replace', path: '/spec/template/spec/containers/0/env', value: appEnv(project, envName) }],
-  }).catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
+/**
+ * Bringt die Variablen des App-Containers auf den Stand von project_databases; ein noch nie deploytes Projekt bekommt sie
+ * beim ersten Deploy. Liest danach nochmals: wer die Zeile ändert, patcht erst nachher, so gewinnt immer der letzte Stand.
+ */
+export async function patchAppEnv(user: User, projectId: number, project: string): Promise<void> {
+  const apps = kube().makeApiClient(AppsV1Api);
+  const read = async () => (await getDatabase(user.id, projectId))?.env_name ?? null;
+  for (let env = await read(), patched: string | null | undefined; env !== patched; env = await read()) {
+    await apps.patchNamespacedDeployment({
+      name: project, namespace: namespaceOf(user.name), body: [{ op: 'replace', path: '/spec/template/spec/containers/0/env', value: appEnv(project, env) }],
+    }).catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
+    patched = env;
+  }
 }
 
 /** Löscht Cluster, Volumes und Daten; vorher die Variable, sonst startet ein neuer App-Pod ohne ihr Secret nicht. */
@@ -225,13 +241,12 @@ export async function deleteDatabase(user: User, projectId: number, confirm: str
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   if (confirm.trim() !== project.name) throw new Error(`Zum Löschen genau "${project.name}" eintippen`);
-  const db = await getDatabase(user.id, projectId);
-  if (!db) throw new Error('Dieses Projekt hat keine Datenbank');
+  if (!(await getDatabase(user.id, projectId))) throw new Error('Dieses Projekt hat keine Datenbank');
   await refuseRestoring(sql, user.id, projectId);
-  const kc = kube();
-  if (db.env_name) await patchAppEnv(kc, user.name, project.name, null);
+  // auch in der Zeile, sonst bringt ein laufender Deploy sie zurück; immer, falls ein früherer Versuch nur die Zeile schaffte
+  await setDatabaseEnv(user, projectId, null);
   // zuerst im Cluster: schlägt das fehl, bleibt die Zeile und Löschen lässt sich wiederholen
-  await deleteIfExists(KubernetesObjectApi.makeApiClient(kc), 'postgresql.cnpg.io/v1', 'Cluster', dbOf(project.name), namespaceOf(user.name));
+  await deleteIfExists(KubernetesObjectApi.makeApiClient(kube()), 'postgresql.cnpg.io/v1', 'Cluster', dbOf(project.name), namespaceOf(user.name));
   await sql`DELETE FROM project_databases WHERE project_id = ${projectId}`;
 }
 

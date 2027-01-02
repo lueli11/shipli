@@ -1,16 +1,17 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { KubeConfig } from '@kubernetes/client-node';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
-import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
-import { cloneToken, githubApp } from './github.ts';
+import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, repoName, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { cloneToken, findRepo, githubApp, installationToken } from './github.ts';
 import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
-import { allocatedMib, dbInstances, getDatabase, refreshDbPolicy, scaleCopies } from './databases.ts';
+import { allocatedMib, checkCopies, dbInstances, getDatabase, patchAppEnv, refreshDbPolicy, scaleCopies, scaleDatabase } from './databases.ts';
 import { mailFailedDeploy } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
 import { refuseRestoring } from './restore-lock.ts';
@@ -279,9 +280,9 @@ export async function undoFailedRollouts(): Promise<void> {
   const kc = new KubeConfig();
   kc.loadFromDefault();
   for (const { user, project, deploy } of await openRollouts(kc)) {
-    const [d] = await sql`SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id JOIN users u ON u.id = p.user_id
+    const [d] = await sql<{ id: number; owner: User }[]>`SELECT p.id, json_build_object('id', u.id, 'name', u.name) AS owner FROM deployments d JOIN projects p ON p.id = d.project_id JOIN users u ON u.id = p.user_id
       WHERE d.id = ${deploy} AND p.name = ${project} AND u.name = ${user} AND d.status = 'failed'`;
-    if (d) await undoRollout(kc, user, project, deploy).catch((err) => console.warn(`Zurückstellen von ${user}/${project}: ${(err as Error).message}`));
+    if (d) await undoRollout(kc, user, project, deploy).then(() => patchAppEnv(d.owner, d.id, project)).catch((err) => console.warn(`Zurückstellen von ${user}/${project}: ${(err as Error).message}`));
   }
 }
 
@@ -292,10 +293,11 @@ export const concurrentBuilds = () => {
   return n >= 1 ? Math.floor(n) : 2;
 };
 
-/** Laufende und wartende Deploys, die vor diesem an der Reihe sind. Über die DB, weil jede Replika eigene Deploys ausführt. */
+/** Laufende und wartende Deploys, die vor diesem an der Reihe sind. Über die DB, weil jede Replika eigene Deploys ausführt.
+ * digest: fertig gebaut. Der Befehl vor dem Umschalten darf 10 min dauern und soll niemand anderen aufhalten. */
 export async function deploysAhead(id: number): Promise<number[]> {
   await failStaleDeploys();
-  return (await sql<{ id: number }[]>`SELECT id FROM deployments WHERE status = 'building' AND id < ${id}`).map((d) => d.id);
+  return (await sql<{ id: number }[]>`SELECT id FROM deployments WHERE status = 'building' AND digest IS NULL AND id < ${id}`).map((d) => d.id);
 }
 
 /** Wartet, bis weniger als SHIPLI_CONCURRENT_BUILDS ältere Deploys offen sind. */
@@ -330,13 +332,15 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
   try {
     [id, setting, branch, replicas] = await sql.begin(async (tx) => {
       // FOR UPDATE: ein Wechsel des Branches (setBranch) oder der Kopien (setReplicas) kommt ganz davor oder ganz danach
-      const [p] = await tx<{ branch: string | null; replicas: number }[]>`SELECT branch, replicas FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+      const [p] = await tx<{ branch: string | null; replicas: number; stopped: boolean }[]>`SELECT branch, replicas, stopped FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
       if (!p) throw new Error('Projekt nicht gefunden');
       // startRestore sperrt dieselbe Zeile; die Abfrage danach sieht dessen Eintrag
       await refuseRestoring(tx, user.id, projectId).catch((err) => { throw Object.assign(err as Error, { building: true }); });
       if (from?.setting !== undefined && from.setting !== p.branch && from.branch !== p.branch) throw Object.assign(new Error('Das Projekt hat inzwischen einen anderen Branch'), { otherBranch: true });
       const name = from ? from.branch : p.branch;
-      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha) VALUES (${projectId}, ${name}, ${sha ?? null}) RETURNING id`;
+      // from.setting gibt nur ein Push an: wurde seit seiner Ankunft gestoppt, startet er die App nicht
+      const keepStopped = from?.setting !== undefined && p.stopped;
+      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha, keep_stopped) VALUES (${projectId}, ${name}, ${sha ?? null}, ${keepStopped}) RETURNING id`;
       if (from?.restart) {
         // endete ein Build, während startRestart das Image prüfte, brächte der Neustart die Version davor zurück
         const [{ id: latest }] = await tx<{ id: number }[]>`SELECT id FROM deployments WHERE project_id = ${projectId} AND status = 'done' ORDER BY -id LIMIT 1`;
@@ -358,13 +362,12 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
   const build: Build = project.dockerfile
     ? { type: 'dockerfile', file: project.dockerfile, context: project.docker_context ?? '.', target: project.docker_target ?? undefined }
     : { type: 'railpack' };
-  const database = db ? { env: db.env_name } : undefined;
   return {
     id,
     run: async () => {
       // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
       if (db) await refreshDbPolicy(user.name, project.name, db, replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
-      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, database }, setting);
+      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, afterApply: () => patchAppEnv(user, projectId, project.name) }, setting);
       const next = await startPending(projectId, built).catch((err) => console.warn(`Gemerkter Push für Projekt ${projectId}: ${(err as Error).message}`));
       if (next) await next.run();
     },
@@ -421,14 +424,36 @@ export const maybeTargets = (list: Pick<Deployment, 'id' | 'status' | 'sha'>[]):
   list.filter((d, i) => i > 0 && d.status === 'done' && list.findIndex((o) => o.status === 'done' && o.sha === d.sha) === i).map((d) => d.id);
 
 /** Stoppen: Deployment auf 0 Pods, ein Push startet es nicht wieder. Starten: so viele Pods wie die Betriebsart, ein
- * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). */
+ * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). Läuft gerade einer, baut er
+ * fertig und richtet sich nach dem letzten Klick (keep_stopped). */
 export async function setStopped(user: User, projectId: number, stopped: boolean): Promise<void> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   await refuseRestoring(sql, user.id, projectId);
-  // zuerst im Cluster: schlägt das fehl, stimmt die Anzeige weiter
-  if (!(await scaleApp(user.name, project.name, stopped ? 0 : project.replicas))) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
-  await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+  // zuerst der Klick, dann der Cluster, danach nochmals fragen: so sieht ihn auch ein Deploy, der gerade ausrollt (runDeploy).
+  // Keine Sperre, solange Kubernetes arbeitet: bleibt die API stumm, hielte sie minutenlang eine Verbindung zur Datenbank fest
+  const building = await sql.begin(async (tx) => {
+    await tx`SELECT 1 FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+    await tx`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+    // der neueste, auch wenn er schon als abgebrochen gilt: vielleicht läuft er noch
+    const [d] = await tx<{ status: string }[]>`UPDATE deployments SET keep_stopped = ${stopped}
+      WHERE id = (SELECT d.id FROM deployments d JOIN projects p ON p.id = d.project_id WHERE p.id = ${projectId} AND p.user_id = ${user.id} ORDER BY -d.id LIMIT 1) RETURNING status`;
+    return d?.status === 'building';
+  });
+  try {
+    let now: boolean | undefined = stopped;
+    let done: boolean;
+    do {
+      // beim ersten Deploy gibt es noch nichts zu stoppen, er richtet sich nach dem Klick
+      if (!(await scaleApp(user.name, project.name, now ? 0 : project.replicas)) && !building) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
+      done = now;
+      now = (await getProject(user.id, projectId))?.stopped;
+    } while (now !== undefined && now !== done);
+  } catch (err) {
+    // die Anzeige soll weiter stimmen; für einen laufenden Deploy gilt der Klick trotzdem (keep_stopped)
+    await sql`UPDATE projects SET stopped = ${project.stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+    throw err;
+  }
 }
 
 /** Anzahl Kopien der App (1 bis 3), die Datenbank geht mit (dbInstances). Wirkt sofort, ohne neuen Build. */
@@ -436,21 +461,44 @@ export async function setReplicas(user: User, projectId: number, replicas: numbe
   validateReplicas(replicas);
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
-  await sql.begin(async (tx) => {
+  const refuseFolder = (mib: number | null) => { if (replicas > 1 && mib) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht'); };
+  refuseFolder(project.volume_mib);
+  const hadDatabase = !!(await getDatabase(user.id, projectId));
+  const started = await checkCopies(user, project, hadDatabase, replicas);
+  // zuerst im Cluster, dann speichern: sonst liefe die zweite Instanz bei einem Fehler weiter, ohne dass ihr Platz noch zählt
+  if (hadDatabase && dbInstances(replicas) === 1) {
+    await refuseBuilding(sql, user.id, projectId);
+    await scaleDatabase(user, project.name, 1);
+  }
+  // Kubernetes davor und danach, nie darin: bleibt die API stumm, hielte die Sperre minutenlang das ganze Konto und eine Verbindung fest
+  const database = await sql.begin(async (tx) => {
     // FOR UPDATE: users wie in setVolume (Grenze, Ordner), projects gegen einen Deploy, der gerade beginnt
     const [u] = await tx<{ limit: number; used: number }[]>`SELECT u.volume_limit AS limit, (${allocatedMib(user.id)}) AS used FROM users u WHERE u.id = ${user.id} FOR UPDATE`;
-    const [p] = await tx<{ replicas: number; stopped: boolean; volume_mib: number | null; size_mib: number | null }[]>`
-      SELECT p.replicas, p.stopped, p.volume_mib, d.size_mib FROM projects p LEFT JOIN project_databases d ON d.project_id = p.id
+    const [p] = await tx<{ replicas: number; volume_mib: number | null; size_mib: number | null }[]>`
+      SELECT p.replicas, p.volume_mib, d.size_mib FROM projects p LEFT JOIN project_databases d ON d.project_id = p.id
       WHERE p.id = ${projectId} AND p.user_id = ${user.id} FOR UPDATE OF p`;
     if (!u || !p) throw new Error('Projekt nicht gefunden');
     await refuseBuilding(tx, user.id, projectId);
-    if (replicas > 1 && p.volume_mib) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht');
+    refuseFolder(p.volume_mib);
     const more = (p.size_mib ?? 0) * (dbInstances(replicas) - dbInstances(p.replicas));
+    if (more < 0 && !hadDatabase) throw new Error('Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen');
     if (more > 0 && u.used + more > u.limit) throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.used)}; im Cluster-Modus zählt die Datenbank doppelt (${gb(p.size_mib! * 2)}). Frag den Admin nach mehr.`);
-    // zuerst im Cluster: schlägt das fehl, bleibt die alte Zahl stehen und Speichern lässt sich wiederholen
-    await scaleCopies(user, { name: project.name, replicas: p.replicas, running: !!project.url && !p.stopped, database: !!p.size_mib }, replicas);
     await tx`UPDATE projects SET replicas = ${replicas} WHERE id = ${projectId} AND user_id = ${user.id}`;
+    return !!p.size_mib;
   });
+  if (!started) return;
+  try {
+    // danach nochmals fragen: wer inzwischen stoppt oder eine andere Zahl speichert, soll nicht überschrieben werden
+    let done: typeof project | undefined;
+    for (let now; (now = await getProject(user.id, projectId)) && (now.replicas !== done?.replicas || now.stopped !== done.stopped); done = now) {
+      // ein Zurückholen, das eben begann, hält die App selbst an und startet sie mit der neuen Zahl
+      await refuseRestoring(sql, user.id, projectId);
+      await scaleCopies(user, now, database);
+    }
+  } catch (err) {
+    console.warn(`Kopien von ${user.name}/${project.name}: ${(err as Error).message}`);
+    throw new Error('Die Zahl der Kopien ist gespeichert, aber im Cluster noch nicht überall umgesetzt. Speichere sie gleich nochmals.');
+  }
 }
 
 type Started = Awaited<ReturnType<typeof startDeploy>>;
@@ -503,16 +551,51 @@ export async function resumePending(): Promise<void> {
 }
 
 /** Was Shipli aus dem push-Webhook von GitHub liest. */
-export type Push = { ref: string; after: string; deleted?: boolean; repository: { full_name: string; default_branch: string } };
+export type Push = { ref: string; after: string; deleted?: boolean; repository: { id?: number; full_name: string; default_branch: string } };
+
+/**
+ * Heisst das Repo eines Projekts auf GitHub inzwischen anders, trägt das den neuen Namen ein. Erkannt wird es an der Nummer:
+ * Den alten Namen kann ein fremdes Repo übernommen haben, und der Name im Webhook kann veraltet sein. Nach einer Nummer
+ * gefragt wird einmal pro Projekt (antwortet GitHub nicht, beim nächsten Push wieder), oder gar nicht, wenn vorher ein Push unter
+ * dem eingetragenen Namen kam.
+ */
+async function followRename(userId: number, { id, full_name }: Push['repository']): Promise<void> {
+  const url = `https://github.com/${full_name}`;
+  if (!id || !repoName(url)) return;
+  await sql`UPDATE projects SET repo_id = ${id} WHERE user_id = ${userId} AND lower(repo) = lower(${url}) AND repo_id IS DISTINCT FROM ${id}`;
+  const others = await sql<{ id: number; repo: string; known: boolean }[]>`SELECT id, repo, repo_id IS NOT NULL AS known FROM projects
+    WHERE user_id = ${userId} AND lower(repo) <> lower(${url}) AND (repo_id IS NULL OR repo_id = ${id})`;
+  const app = others.length ? await githubApp(userId) : undefined;
+  if (!app?.installation_id) return;
+  const token = await installationToken(app);
+  await Promise.all(others.map(async (p) => {
+    try {
+      const now = await findRepo(p.known ? full_name : repoName(p.repo)!, token);
+      if (now.id === id) await sql`UPDATE projects SET repo_id = ${id}, repo = ${`https://github.com/${now.full_name}`} WHERE id = ${p.id} AND user_id = ${userId}`;
+      else if (!p.known) await sql`UPDATE projects SET repo_id = ${now.id} WHERE id = ${p.id} AND user_id = ${userId}`;
+    } catch (err) {
+      // 0: GitHub findet es nicht (gelöscht oder nicht freigegeben). Ein Push unter dem eingetragenen Namen trägt die Nummer noch nach
+      if ((err as { status?: number }).status === 404) await sql`UPDATE projects SET repo_id = 0 WHERE id = ${p.id} AND user_id = ${userId} AND repo_id IS NULL`;
+      console.warn(`Repo von Projekt ${p.id} nicht abgeglichen: ${(err as Error).message}`);
+    }
+  }));
+}
 
 /**
  * Push-Webhook: alle Projekte des Users (dem die App gehört) mit diesem Repo und diesem Branch neu deployen, ausser
  * gestoppte. Pro Projekt verglichen, weil zwei dasselbe Repo mit verschiedenen Branches nutzen können.
  */
-export async function startDeploysForPush(userId: number, { ref, after: sha, deleted, repository }: Push) {
+export async function startDeploysForPush(userId: number, { ref, after: sha, deleted, repository }: Push, githubMs = 5000) {
   // Tags heissen refs/tags/…
   if (deleted || !ref.startsWith('refs/heads/')) return [];
   const branch = ref.slice('refs/heads/'.length);
+  // GitHub wartet 10 s auf die Antwort; was hier länger dauert, läuft weiter und gilt für den nächsten Push
+  const unchecked = (why: string) => console.warn(`Push von ${repository.full_name}, Umbenennen nicht geprüft: ${why}`);
+  const late = await Promise.race([
+    followRename(userId, repository).catch((err) => unchecked((err as Error).message)),
+    sleep(githubMs, true, { ref: false }),
+  ]);
+  if (late) unchecked('GitHub antwortet nicht');
   const rows = await sql<(User & { project_id: number; setting: string | null })[]>`
     SELECT u.id, u.email, u.name, p.id AS project_id, p.branch AS setting FROM projects p JOIN users u ON u.id = p.user_id
     WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repository.full_name})
@@ -677,17 +760,28 @@ function deployLog(id: number) {
   };
 }
 
+/** Ob der letzte Klick während dieses Deploys „Stoppen“ war; ab dem Ausrollen gilt er auch für das Projekt, selbst wenn der Deploy noch scheitert. */
+const lastClick = (id: number): Promise<boolean> => sql.begin(async (tx) => {
+  // zuerst sperren, wie setStopped: in einer Abfrage gälte nach dem Warten für deployments noch der Stand von davor
+  await tx`SELECT 1 FROM projects WHERE id = (SELECT project_id FROM deployments WHERE id = ${id}) FOR UPDATE`;
+  const [p] = await tx<{ stopped: boolean }[]>`UPDATE projects p SET stopped = d.keep_stopped FROM deployments d WHERE d.id = ${id} AND p.id = d.project_id RETURNING p.stopped`;
+  if (!p) throw new Error('Der Deploy wurde inzwischen abgebrochen');
+  return p.stopped;
+});
+
 /** Gibt den gebauten Commit zurück, bei einem Fehler nichts. setting: projects.branch beim Start, null = Standard-Branch. */
 async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'limits'>, setting: string | null): Promise<string | undefined> {
   const { out, end } = deployLog(id);
   const beat = setInterval(() => void sql`UPDATE deployments SET alive_at = now() WHERE id = ${id}`.catch(() => {}), 20_000);
+  const notSuspended = async () => { if (await isSuspended(userId)) throw new Error('Das Konto ist gesperrt'); };
   // war die Datenbank länger weg, gilt der Deploy als abgebrochen, und das Projekt kann schon gelöscht sein
   const stillWanted = async () => {
-    const [p] = await sql<{ branch: string | null }[]>`SELECT p.branch FROM deployments d JOIN projects p ON p.id = d.project_id WHERE d.id = ${id} AND d.status = 'building'`;
+    const [p] = await sql<{ branch: string | null; env_name: string | null }[]>`SELECT p.branch, b.env_name FROM deployments d JOIN projects p ON p.id = d.project_id
+      LEFT JOIN project_databases b ON b.project_id = p.id WHERE d.id = ${id} AND d.status = 'building'`;
     if (!p) throw new Error('Der Deploy wurde inzwischen abgebrochen');
-    if (await isSuspended(userId)) throw new Error('Das Konto ist gesperrt');
     // Zurückrollen hängt nicht am Branch
     if (!input.digest && p.branch !== setting && p.branch !== input.branch) throw new Error('Das Projekt wurde inzwischen auf einen anderen Branch umgestellt, darum geht dieser Stand nicht live. Einfach neu deployen.');
+    return { database: { env: p.env_name } };
   };
   let result: DeployResult;
   let room: Awaited<ReturnType<typeof registryRoom>> | undefined;
@@ -697,6 +791,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
     if (!input.digest) await waitForTurn(id, out);
     // das Warten kann lange dauern, für einen alten Branch gar nicht erst bauen
     await stillWanted();
+    await notSuspended();
     const env = await sql<{ project_id: number; key: string; value: string }[]>`SELECT e.project_id, e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     const [checks] = await sql<{ health_path: string | null; pre_deploy_command: string | null; sha: string | null; digest: string | null }[]>`
@@ -730,9 +825,17 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
         uploadLimit: room?.left,
         onUpload: (bytes) => { uploaded = bytes; },
         beforeRollout: stillWanted,
+        beforeCommand: async (digest) => { await notSuspended(); await sql`UPDATE deployments SET digest = ${digest} WHERE id = ${id}`; },
         health: checks?.health_path ?? undefined,
         command: checks?.pre_deploy_command ?? undefined,
         previous: checks?.sha ? { deploy: id, sha: checks.sha, digest: checks.digest } : undefined,
+        rollout: async (apply) => {
+          const [d] = await sql<{ keep_stopped: boolean }[]>`SELECT keep_stopped FROM deployments WHERE id = ${id}`;
+          let stopped = !!d?.keep_stopped;
+          await apply(stopped ? 0 : undefined);
+          // ein Klick während des Anwendens ist sonst überschrieben (setStopped)
+          for (let now: boolean; (now = await lastClick(id)) !== stopped; stopped = now) await scaleApp(input.user, input.project, now ? 0 : input.replicas ?? 1);
+        },
       }, out)),
     };
   } catch (err) {
@@ -753,8 +856,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   await sql`DELETE FROM deployment_log_chunks WHERE deployment_id IN (SELECT id FROM deployments WHERE ${old()})`;
   // während des Builds gesperrt: die App ist trotzdem ausgerollt, auch wenn der Deploy scheiterte
   if (await isSuspended(userId)) await scaleApp(input.user, input.project, 0).catch((err) => console.error(`App von gesperrtem Konto ${input.user}/${input.project} läuft noch: ${(err as Error).message}`));
-  // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder
-  if (result.status === 'done') await sql`UPDATE projects SET stopped = false, crash_mailed_at = NULL WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
+  if (result.status === 'done') await sql`UPDATE projects SET crash_mailed_at = NULL WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
   if (result.sha) {
     // nur für „Nutzung“; fehlt die Grösse, zählt das Image bis zum nächsten Deploy nicht zum Speicher
     await imageBytes(input.user, input.project, result.sha)

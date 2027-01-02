@@ -18,9 +18,9 @@ export async function updateState(): Promise<{ ready: boolean; auto: boolean; ru
   return { ...s, run };
 }
 
-export async function startUpdate(admin: User, password: string, newest = update): Promise<void> {
+export async function startUpdate(admin: User, password: string, code: string, newest = update): Promise<void> {
   if (!admin.is_admin) throw new Error('Nur Admins dürfen das');
-  await checkPassword(admin, password);
+  await checkPassword(admin, password, code);
   if (!(await newest())) throw new Error('Es gibt keine neuere Version');
   if (!(await updateState()).ready) throw new Error('Der Rechner, auf dem du Shipli installiert hast, meldet sich nicht');
   const [row] = await sql`INSERT INTO updates DEFAULT VALUES ON CONFLICT DO NOTHING RETURNING id`;

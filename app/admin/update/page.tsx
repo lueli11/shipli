@@ -1,7 +1,9 @@
 import { notFound } from 'next/navigation';
+import { secondFactor } from '../../../src/auth.ts';
 import { updateState } from '../../../src/update.ts';
 import { update, version } from '../../../src/version.ts';
 import { setAutoUpdateAction, startUpdateAction } from '../../actions.ts';
+import { CodeField } from '../../code-field.tsx';
 import { CopyButton } from '../../copy-button.tsx';
 import { getT } from '../../i18n.ts';
 import { PageHead } from '../../page-head.tsx';
@@ -34,6 +36,7 @@ export default async function Update({ searchParams }: { searchParams: Promise<{
             {ready ? (
               <form action={startUpdateAction} className="flex flex-wrap items-end gap-3">
                 <label className="field min-w-44 flex-1"><span>{t('Dein Passwort')}</span><input name="password" type="password" autoComplete="current-password" required /></label>
+                {(await secondFactor(user.id)).on && <CodeField />}
                 <Submit className="btn-primary" busy={t('Startet …')}>{t('Jetzt aktualisieren')}</Submit>
               </form>
             ) : (

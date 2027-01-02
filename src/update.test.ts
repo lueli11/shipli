@@ -1,8 +1,9 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { acceptInvite, createInvite, userBySession, type User } from './auth.ts';
+import { acceptInvite, createInvite, enableSecondFactor, userBySession, type User } from './auth.ts';
 import { sql } from './db.ts';
+import { newTotpSecret, totp } from './totp.ts';
 import { setAutoUpdate, startUpdate, updateState } from './update.ts';
 
 // Aufträge und Einstellungen gibt es nur einmal pro Shipli. Nur diese Datei ändert sie in der gemeinsamen Datenbank
@@ -34,22 +35,33 @@ const seen = (ago: string) => sql`INSERT INTO settings (key, value) VALUES ('upd
 const count = async () => (await sql`SELECT count(*)::int AS n FROM updates WHERE id > ${last}`)[0].n;
 
 test('ein Auftrag braucht Admin, Passwort, ein neueres Release und einen Rechner, der sich meldet', db, async () => {
-  await assert.rejects(startUpdate({ ...admin, is_admin: false }, 'langes-passwort', newest), /Nur Admins/);
+  await assert.rejects(startUpdate({ ...admin, is_admin: false }, 'langes-passwort', '', newest), /Nur Admins/);
   await seen('1 minute');
-  await assert.rejects(startUpdate(admin, 'falsch', newest), /Passwort ist falsch/);
-  await assert.rejects(startUpdate(admin, 'langes-passwort', async () => undefined), /keine neuere Version/);
+  await assert.rejects(startUpdate(admin, 'falsch', '', newest), /Passwort ist falsch/);
+  await assert.rejects(startUpdate(admin, 'langes-passwort', '', async () => undefined), /keine neuere Version/);
   await seen('6 minutes');
   assert.equal((await updateState()).ready, false);
-  await assert.rejects(startUpdate(admin, 'langes-passwort', newest), /meldet sich nicht/);
+  await assert.rejects(startUpdate(admin, 'langes-passwort', '', newest), /meldet sich nicht/);
   assert.equal(await count(), 0);
 
   await seen('1 minute');
-  const clicks = await Promise.allSettled([startUpdate(admin, 'langes-passwort', newest), startUpdate(admin, 'langes-passwort', newest)]);
+  const clicks = await Promise.allSettled([startUpdate(admin, 'langes-passwort', '', newest), startUpdate(admin, 'langes-passwort', '', newest)]);
   assert.deepEqual(clicks.map((c) => c.status).sort(), ['fulfilled', 'rejected']);
   assert.equal(await count(), 1);
   const { run } = await updateState();
   // Version und Image wählt der Rechner mit dem Installer
   assert.deepEqual([run!.status, run!.version, run!.automatic, run!.stalled], ['waiting', null, false, false]);
+});
+
+test('mit zweitem Faktor verlangt ein Update auch den Code', db, async () => {
+  const session = await acceptInvite(await createInvite(`w${suffix}-zwei@example.com`, `w${suffix}-zwei`, true), 'langes-passwort');
+  const user = (await userBySession(session))!;
+  const secret = newTotpSecret();
+  const [code] = await enableSecondFactor(user, 'langes-passwort', secret, totp(secret, Math.floor(Date.now() / 30_000)), session);
+  await assert.rejects(startUpdate(user, 'langes-passwort', '', newest), /Gib den Code/);
+  await assert.rejects(startUpdate(user, 'langes-passwort', '000000', newest), /Code ist falsch/);
+  // der Code stimmt: weiter kommt erst die nächste Prüfung
+  await assert.rejects(startUpdate(user, 'langes-passwort', code, async () => undefined), /keine neuere Version/);
 });
 
 test('automatisch ist am Anfang aus, nur Admins stellen es um', db, async () => {

@@ -89,7 +89,7 @@ export async function startUpdateAction(form: FormData) {
   const admin = await requireUser();
   if (!admin.is_admin) notFound();
   try {
-    await startUpdate(admin, field(form, 'password'));
+    await startUpdate(admin, field(form, 'password'), field(form, 'code'));
   } catch (err) {
     return withError('/admin/update', err, 'version');
   }

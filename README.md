@@ -120,14 +120,6 @@ Configuration and secrets (k3s token, registry passwords, initial admin password
 
 Once you are logged in, go to "New project" and create your GitHub App (one per user, private). Then invite friends under "Users".
 
-### Update from the interface
-
-When a new release is out, admins get a button under "Updates" in the account menu. It asks for the password, runs the same steps as `shipli update` and shows the log; the page keeps working while Shipli restarts. "Update automatically" on the same page is off at first. Turned on, it installs small releases (0.5.1 → 0.5.2) within an hour and tries each of them once. Big ones (0.5 → 0.6) always wait for a click.
-
-The update does not run in the cluster. `shipli update` adds a line to the crontab of the machine where you ran the installer, and that machine asks Shipli every minute whether an update is wanted. So it has to be on, and its SSH key must work without a passphrase. If it does not answer, the page shows the command instead of the button. To turn this off, put a `#` in front of the line in `crontab -e`.
-
-`shipli update-nodes` stays on the command line. Only one of these commands runs at a time.
-
 ### Update the nodes
 
 `shipli update-nodes` brings k3s to the version that belongs to the installed Shipli release and installs all Ubuntu updates. Nothing restarts until you run it. For each node it checks the cluster, waits for running builds, takes an etcd snapshot, moves the pods away, updates, restarts the VM only if Ubuntu asks for it, and goes on once all volumes and databases are healthy again.
@@ -138,6 +130,14 @@ The update does not run in the cluster. `shipli update` adds a line to the cront
 If it stops, it opens the node again (or prints the command for it) and says why. Run it again and it continues there. k3s is never downgraded and never skips a minor version. Run it in `tmux` if your connection is shaky.
 
 Before each update, `shipli update` puts a database dump into `~/.config/shipli/dumps/` and an etcd snapshot named `pre-update-*` on the first node (the last five of each stay). `shipli update-nodes` adds etcd snapshots only. If the database is broken and only an update helps, `SHIPLI_SKIP_BACKUP=1 shipli update` goes ahead without a backup.
+
+### Update from the interface
+
+When a new release is out, admins get a button under "Updates" in the account menu. It asks for the password, runs the same steps as `shipli update` and shows the log; the page keeps working while Shipli restarts. "Update automatically" on the same page is off at first. Turned on, it installs small releases (0.5.1 → 0.5.2) within an hour and tries each of them once. Big ones (0.5 → 0.6) always wait for a click.
+
+The update does not run in the cluster. `shipli update` adds a line to the crontab of the machine where you ran the installer, and that machine asks Shipli every minute whether an update is wanted. So it has to be on, and its SSH key must work without a passphrase. If it does not answer, the page shows the command instead of the button. To turn this off, put a `#` in front of the line in `crontab -e`.
+
+`shipli update-nodes` stays on the command line. Only one of these commands runs at a time.
 
 ### Encrypt secrets
 

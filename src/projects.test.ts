@@ -829,7 +829,7 @@ test('Befehl vor dem Umschalten: einmal nach dem Build, davor ändert sich an de
     assert.match(ok.log, /gebaut[\s\S]*▸ Befehl vor dem Umschalten: npm run migrate\nmigriert\n[\s\S]*App starten/);
     assert.deepEqual(steps, ['Befehl', 'Deployment 2']);
     const { command: cmd, image } = command!.spec!.template.spec!.containers[0];
-    assert.deepEqual(cmd, ['/bin/sh', '-c', 'npm run migrate']);
+    assert.deepEqual([cmd![0], cmd!.at(-1)], ['/bin/sh', 'npm run migrate']);
     assert.match(image!, /:2+@sha256:2+$/);
     assert.ok(!JSON.stringify(command).includes('shipli/project'), 'sonst schickte der Service der App Besucher hierhin');
 

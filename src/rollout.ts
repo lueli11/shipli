@@ -40,7 +40,9 @@ export function commandJob(input: Pick<DeployInput, 'user' | 'project'>, command
             ...container,
             envFrom: [{ secretRef: { name: secret } }],
             // die Shell aus dem Image des Users. $$ ist für Kubernetes ein $: sonst ersetzte es $(NAME) selbst
-            command: ['/bin/sh', '-c', command.replaceAll('$', () => '$$')],
+            // Die Pause: k3s lässt einen frischen Pod erst nach bis zu 0,4 s an die Datenbank (NetworkPolicy, gemessen in k3d am
+            // 02.01.2027). Eine App startet dann neu, der Befehl läuft nur einmal
+            command: ['/bin/sh', '-c', 'sleep 5; exec /bin/sh -c "$1"', 'sh', command.replaceAll('$', () => '$$')],
           }],
         },
       },

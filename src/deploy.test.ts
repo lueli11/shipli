@@ -274,7 +274,8 @@ test('Befehl vor dem Umschalten: gleich abgeschottet wie die App, ohne Ordner, e
   assert.deepEqual([pod.volumes, c.volumeMounts, c.readinessProbe, c.ports, pod.restartPolicy, job.spec!.backoffLimit], [undefined, undefined, undefined, undefined, 'Never', 0]);
   assert.ok(job.spec!.activeDeadlineSeconds && job.spec!.ttlSecondsAfterFinished);
   // Kubernetes macht aus $$ ein $, sonst ersetzte es $(NAME) selbst
-  assert.equal(c.command![2].replaceAll('$$', () => '$'), 'echo $(date) $$ "$A"');
+  assert.equal(c.command!.at(-1)!.replaceAll('$$', () => '$'), 'echo $(date) $$ "$A"');
+  assert.match(c.command![2], /^sleep \d+; /, 'sonst weist die NetworkPolicy die erste Verbindung zur Datenbank ab');
   for (const key of ['shipli/project', 'cnpg.io/cluster']) assert.equal(job.spec!.template.metadata!.labels![key], undefined);
 });
 

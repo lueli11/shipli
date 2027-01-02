@@ -312,6 +312,18 @@ test('Warten: Aussetzer der Kubernetes-API überstehen, echte Fehler sofort meld
   for (const r of real) assert.deepEqual([r.asked, r.value], [1, r.err]);
 });
 
+test('Warten: normal kurze Pausen, nach jedem Aussetzer der Kubernetes-API längere', async (t) => {
+  const real = setTimeout;
+  const pauses: number[] = [];
+  // keine echte Zeit: jede Pause wird notiert und gleich beendet, die Frist einer stummen Abfrage (1 ms) auch
+  t.mock.method(globalThis, 'setTimeout', (fn: () => void, ms: number) => { if (ms > 1) pauses.push(ms); return real(fn, 0); });
+  const silent = new Promise<undefined>(() => {});
+  const answers = [undefined, undefined, http(503), http(429), cut(), silent, undefined, 'da'];
+  const value = await waitFor('Rollout', 60_000, async () => { const a = answers.shift(); if (a instanceof Error) throw a; return a; }, 1);
+  assert.equal(value, 'da');
+  assert.deepEqual(pauses, [500, 500, 2000, 2000, 2000, 2000, 500]);
+});
+
 test('Warten: bleibt die Kubernetes-API bis zur Frist weg oder stumm, sagt die Meldung das, ohne HTTP-Header', async () => {
   const gone = /^Error: Die Kubernetes-API war zu lange nicht erreichbar \(Rollout\)\. Versuch es in ein paar Minuten nochmals\.$/;
   const never = () => new Promise<undefined>(() => {});

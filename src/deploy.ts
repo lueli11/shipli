@@ -600,7 +600,7 @@ export async function waitFor<T>(what: string, timeoutMs: number, check: () => P
       if (!isOutage(err)) throw err;
       outage = err;
     }
-    await sleep(2000);
+    await sleep(outage ? 2000 : 500); // eine API, die gerade strauchelt, nicht noch mehr belasten
   }
   throw outage ? outageError(what, outage) : new Error(`Zeitüberschreitung: ${what}`);
 }

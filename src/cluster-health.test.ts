@@ -149,6 +149,15 @@ test('Zertifikat: wer etwas tun kann, erfährt es', () => {
   assert.deepEqual(who({ certificates: [cert(DAY, { domain: '99' })] }), []);
 });
 
+test('Zertifikate der Shipli-Adressen: eine Meldung für alle, nur an den Admin', () => {
+  const app = (name: string, left: number, user = 'anna'): Certificate => ({ ...cert(left), metadata: { name: `${name}--https`, namespace: `shipli-u-${user}`, labels: { 'shipli/project': name } } });
+  const late = at({ certificates: [app('blog', 20 * DAY), app('shop', 15 * DAY), app('neu', 60 * DAY)] });
+  assert.deepEqual(late.map((c) => [c.name, c.owner]), [['app-certs', undefined]]);
+  assert.match(late[0].text(''), /erneuert: 2, Ablauf des ersten am 2027-01-12/);
+  assert.deepEqual(names({ certificates: [app('blog', 5 * DAY)] }), ['app-certs', 'app-certs:soon']);
+  assert.deepEqual(names({ certificates: [app('blog', DAY)], projects: [{ id: 1, name: 'blog', user: 'anna', user_id: 7, quiet: true }] }), []);
+});
+
 test('Ordner und Datenbank: an den Besitzer, mit Hysterese', () => {
   const fill = (what: 'folder' | 'db', used: number) => ({ fills: [{ project_id: 1, what, used: used * GB, total: 100 * GB }] });
   assert.deepEqual(names(fill('folder', 84)), []);
@@ -163,11 +172,11 @@ test('Jeder Text ist übersetzt', () => {
   const all = [
     ...at({ ...free(5), nodes: [node('n1', { ready: 'False' }), node('n2', { pressure: 'MemoryPressure' }), node('n3', { pressure: 'DiskPressure' }), node('n4', { pressure: 'PIDPressure' })] }),
     ...at({ longhornNodes: [longhorn('n1', 5, { path: '/mnt/x' })], volumes: [volume('a', 'faulted'), volume('b', 'degraded')], clusters: [cluster(0)], certificates: [cert(DAY, { domain: '5' })], dns: dns(false) }),
-    ...at({ longhornNodes: [longhorn('n1', 5, { ready: false })], certificates: [cert(-DAY, { domain: '5' })], dns: dns(true) }),
+    ...at({ longhornNodes: [longhorn('n1', 5, { ready: false })], certificates: [cert(-DAY, { domain: '5' }), { ...cert(DAY), metadata: { name: 'x--https', namespace: 'shipli-u-anna' } }], dns: dns(true) }),
     ...at({ longhornNodes: [longhorn('n1', 5, { nodeReady: false })], fills: [{ project_id: 1, what: 'db', used: 99, total: 100 }, { project_id: 1, what: 'folder', used: 99, total: 100 }] }),
   ];
   const kinds = new Set(all.map((c) => c.name.split(':')[0]));
-  assert.equal(kinds.size, 22, [...kinds].join());
+  assert.equal(kinds.size, 23, [...kinds].join());
   for (const c of all) {
     for (const line of c.text('2026-12-28 11:00 UTC').split('\n')) {
       assert.notEqual(en(line), line, line);

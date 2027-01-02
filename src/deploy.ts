@@ -75,6 +75,7 @@ export type DeployInput = {
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
   beforeRollout?: () => Promise<Pick<DeployInput, 'database'>>; // die Datenbank von jetzt; wirft, wenn der Deploy inzwischen abgebrochen oder das Projekt gelöscht ist
   afterApply?: () => Promise<void>; // gleicht ab, was sich seit beforeRollout an der Datenbank geändert hat
+  https?: boolean; // die Shipli-Adresse hat ein Zertifikat (src/app-https.ts)
   database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
@@ -145,6 +146,8 @@ const cacheOf = (registry: string, user: string, project: string) => `${registry
 const envSecretOf = (project: string, env: Record<string, string>) => `${project}-env-${envHash(env).slice(0, 10)}`;
 export const volumeOf = (project: string) => `${project}-data`;
 export const dbOf = (project: string) => `${project}-db`;
+// doppelter Bindestrich: kein Projekt kann so heissen (validateName)
+export const httpsOf = (project: string) => `${project}--https`;
 
 /** Container-Variablen der App; die Datenbank-URL kommt aus dem Secret von CloudNativePG, Shipli kopiert sie nirgends hin. */
 export const appEnv = (project: string, dbEnv?: string | null) => [
@@ -952,7 +955,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   }
 
   const port = process.env.SHIPLI_HTTP_PORT ? `:${process.env.SHIPLI_HTTP_PORT}` : '';
-  const url = `${process.env.SHIPLI_DOMAIN_SCHEME ?? 'http'}://${hostOf(input.user, input.project)}${port}`;
+  const url = `${input.https || process.env.SHIPLI_DOMAIN_SCHEME === 'https' ? 'https' : 'http'}://${hostOf(input.user, input.project)}${port}`;
   const secs = Math.round((Date.now() - started) / 1000);
   if (!running) out.write(`${STEP}Fertig, die App ist gestoppt. „Starten“ startet diese Version\n`);
   else out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);

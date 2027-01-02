@@ -857,6 +857,8 @@ export const EN: Record<string, string> = {
   'Datenbank {0} hat keine Primary und antwortet nicht seit {1}': 'Database {0} has had no primary and has not responded since {1}',
   'Datenbank {0}: nur {1} von {2} Instanzen bereit seit {3}': 'Database {0}: only {1} of {2} instances ready since {3}',
   'Zertifikat für {0} ist abgelaufen am {1}': 'The certificate for {0} expired on {1}',
+  'Zertifikate von Shipli-Adressen werden nicht erneuert: {0}, Ablauf des ersten am {1}. Danach antworten diese Apps nur noch über HTTP.':
+    'Certificates of Shipli addresses are not being renewed: {0}, the first one expires on {1}. After that these apps only answer over HTTP.',
   'Zertifikat für {0} wird nicht erneuert, es läuft ab am {1}': 'The certificate for {0} is not being renewed, it expires on {1}',
   'Dein DNS-Eintrag stimmt, der Admin weiss Bescheid.': 'Your DNS record is correct, the admin has been told.',
   'Der DNS-Eintrag stimmt nicht mehr:': 'The DNS record is no longer correct:',

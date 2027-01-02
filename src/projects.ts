@@ -5,10 +5,10 @@ import { StringDecoder } from 'node:string_decoder';
 import { KubeConfig } from '@kubernetes/client-node';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
-import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, repoName, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, hostOf, httpsOf, imageBytes, repoName, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
 import { cloneToken, findRepo, githubApp, installationToken } from './github.ts';
 import { envAt, seal, unseal } from './crypt.ts';
-import { deleteDomainObjects, listDomains } from './domains.ts';
+import { deleteDomainObjects, deleteTls, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
 import { allocatedMib, checkCopies, dbInstances, getDatabase, patchAppEnv, refreshDbPolicy, scaleCopies, scaleDatabase } from './databases.ts';
@@ -92,6 +92,7 @@ export async function deleteProject(user: User, projectId: number, confirm: stri
   await refuseBuilding(sql, user.id, projectId);
   // zuerst im Cluster: schlägt das fehl, bleibt das Projekt in der Liste und Löschen lässt sich wiederholen
   for (const d of await listDomains(user.id, projectId)) await deleteDomainObjects(user.name, project.name, d);
+  await deleteTls(user.name, httpsOf(project.name));
   await removeApp(user.name, project.name);
   await sql.begin(async (tx) => {
     // nochmals prüfen, inzwischen kann ein Deploy begonnen haben; FOR UPDATE: ab hier beginnt keiner mehr
@@ -367,7 +368,7 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
     run: async () => {
       // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
       if (db) await refreshDbPolicy(user.name, project.name, db, replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
-      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, afterApply: () => patchAppEnv(user, projectId, project.name) }, setting);
+      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, https: project.url === `https://${hostOf(user.name, project.name)}`, afterApply: () => patchAppEnv(user, projectId, project.name) }, setting);
       const next = await startPending(projectId, built).catch((err) => console.warn(`Gemerkter Push für Projekt ${projectId}: ${(err as Error).message}`));
       if (next) await next.run();
     },

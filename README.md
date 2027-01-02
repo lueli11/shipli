@@ -52,6 +52,7 @@ What this does not cover: one VM has no failover (it can [grow to three](#after-
 - Per project: run it single (one pod) or in cluster mode (two or three pods on different nodes, you can switch at any time, survives a node outage and redeploys without downtime, no persistent folder)
 - A Postgres database per project with one click (CloudNativePG in the user's namespace, two instances with failover in cluster mode); its connection URL becomes an environment variable without Shipli ever showing or storing the password. Download all data as an SQL file whenever you like, or [import](#move-to-shipli) a dump or a database from another provider
 - With an S3 bucket, hourly and daily backups; owners restore the folder or database of a project themselves
+- HTTPS for the address every app gets (`<project>--<user>.<SHIPLI_DOMAIN>`), see [HTTPS for the Shipli addresses](#https-for-the-shipli-addresses)
 - Custom domains: Shipli shows the DNS records, checks them and gets the certificate itself, also behind the Cloudflare proxy (orange cloud, SSL mode "Full (strict)")
 - Redirect between `www` and the apex domain with one click
 - Google Search Console verification by uploading the HTML file
@@ -104,6 +105,15 @@ Port 80 and 443 have to reach the ingress IP.
 - **Behind an existing reverse proxy:** your proxy keeps its own domains and passes everything else through without terminating TLS (SNI passthrough). Shipli trusts the client IP only from the proxy IPs you enter. Examples: [Traefik](examples/traefik-sni-passthrough.yaml), [HAProxy](examples/haproxy-sni-passthrough.cfg), [nginx](examples/nginx-sni-passthrough.conf), [Caddy](examples/caddy-sni-passthrough.caddyfile).
 
 Then point an A record for the Shipli host to your public IP. The certificate follows by itself.
+
+### HTTPS for the Shipli addresses
+
+Every app gets its own certificate from Let's Encrypt (HTTP-01), a few minutes after the first deploy and without a new build. Until then, and whenever it does not work, the app answers over HTTP. Shipli redirects to HTTPS and shows `https://` only once the certificate is there and port 443 answers with it from outside. For that test it sends the host name once to [Globalping](https://globalping.io), and once an hour as long as the test fails.
+
+- **The names become public.** Every certificate is listed in public logs ([Certificate Transparency](https://certificate.transparency.dev/)) for good, and with it the names of the project and the user, and your IP if you use `sslip.io`. Scanners read these logs, so give an app that is not for everyone a login of its own.
+- **Limits:** at most three apps at the same time and 30 new certificates in 7 days, 20 of them for the same user. Let's Encrypt allows 50 per registered domain, so with a domain of your own something is left for the rest of it; `sslip.io` has a much higher limit. What fails is tried again a day later.
+- **Projects with a name of two characters** stay on HTTP: Let's Encrypt refuses names like `ab--anna`. They need a longer name or a custom domain.
+- **Turn it off** with `SHIPLI_DOMAIN_SCHEME=http-only` in `~/.config/shipli/shipli.env` and `shipli update`. It is off by itself with `SHIPLI_DOMAIN_SCHEME=https` (a proxy in front terminates TLS) and `SHIPLI_HIDE_APP_URL=1`. If a proxy in front terminates TLS and talks to Shipli over HTTP, its address belongs in `SHIPLI_TRUSTED_IPS` and it has to send `X-Forwarded-Proto: https`; then Shipli does not redirect its visitors. Otherwise set `SHIPLI_DOMAIN_SCHEME=https` before you update, or the redirect runs in circles.
 
 ### After the install
 
@@ -167,7 +177,7 @@ Shipli checks the cluster every minute and tells all admins in the interface, by
 | Volume | failed: at once. Missing copies: after 30 min |
 | Node | not ready for 5 min, or short of memory, disk or process IDs for 10 min. A cordoned node gets 30 min |
 | Database (Shipli and projects) | no primary for 10 min, or an instance missing for 30 min. Shipli's own database not reachable: after 5 min |
-| Certificate | 3 days overdue for renewal, urgent in the last 7 days |
+| Certificate | 3 days overdue for renewal, urgent in the last 7 days. Those of the Shipli addresses come as one alarm for all |
 | Backup | see [Backups](#backups) |
 
 Related problems arrive together, open ones are repeated once a day, and you hear when everything is fine again. While a node is cordoned, volumes and databases get twice the time. Stopped projects and suspended users raise no alarms. The owner of a project gets a mail (once a week) when a folder or database is 85 % full or a certificate is not renewed; the admins hear about a user's certificate only if its DNS record is correct.

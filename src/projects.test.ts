@@ -872,10 +872,9 @@ test('Neue Version stürzt ab: die bisherige steht wieder da, mit ihrem Image, i
     await (await startDeploy(u, id, '2'.repeat(40))).run();
     assert.deepEqual(deployments.get(key)!.spec!.template, good.spec!.template);
 
-    // während des Builds eine Datenbank angelegt: auch die alte Version bekommt ihre Variable
-    buildLog = async (res) => { await createDatabase(u, id, 512, 'DATABASE_URL'); res.end('gebaut\n'); };
+    // beim Ausrollen eine Datenbank angelegt: auch die alte Version bekommt ihre Variable
+    onApply = async () => { onApply = undefined; await createDatabase(u, id, 512, 'DATABASE_URL'); };
     await (await startDeploy(u, id, '2'.repeat(40))).run();
-    buildLog = (res) => void res.end('gebaut\n');
     const [app] = deployments.get(key)!.spec!.template.spec!.containers;
     assert.deepEqual([app.image, app.env!.map((e) => e.name)], [good.spec!.template.spec!.containers[0].image, ['PORT', 'DATABASE_URL']]);
 
@@ -884,7 +883,7 @@ test('Neue Version stürzt ab: die bisherige steht wieder da, mit ihrem Image, i
     await (await startDeploy(u, id, '2'.repeat(40))).run();
     assert.deepEqual([deployments.get(key)!.spec!.replicas, (await getProject(u.id, id))!.stopped], [1, false]);
   } finally {
-    buildLog = (res) => void res.end('gebaut\n');
+    onApply = undefined;
     allStart();
   }
 });

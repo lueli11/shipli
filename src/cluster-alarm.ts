@@ -35,7 +35,7 @@ export type SendOwner = (userId: number, message: Message) => Promise<boolean>;
 const SOURCES: Record<string, string> = { longhorn: 'Longhorn', cnpg: 'CloudNativePG', certs: 'cert-manager' };
 
 /** Nur im Cluster: auf dem Rechner eines Entwicklers fehlt meist einer, und das ist kein Alarm. */
-const enabled = () => !!process.env.KUBERNETES_SERVICE_HOST && process.env.SHIPLI_METRICS !== 'off';
+export const enabled = () => !!process.env.KUBERNETES_SERVICE_HOST && process.env.SHIPLI_METRICS !== 'off';
 
 // ---- Lesen
 

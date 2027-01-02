@@ -2,7 +2,7 @@
 import type { V1Node } from '@kubernetes/client-node';
 import { DAY, MIN, type Condition } from './watch.ts';
 
-type KubeCondition = { type: string; status: string; reason?: string; lastTransitionTime?: string };
+type KubeCondition = { type: string; status: string; reason?: string; message?: string; lastTransitionTime?: string };
 export type LonghornNode = {
   metadata: { name: string };
   spec?: { allowScheduling?: boolean; disks?: Record<string, { path?: string; allowScheduling?: boolean; evictionRequested?: boolean; storageReserved?: number }> };
@@ -15,10 +15,12 @@ export type DbCluster = {
   status?: { readyInstances?: number; currentPrimary?: string; instancesStatus?: Record<string, string[] | undefined> };
 };
 export type Certificate = {
-  metadata: { name: string; namespace: string; labels?: Record<string, string> };
+  metadata: { name: string; namespace: string; labels?: Record<string, string>; creationTimestamp?: string };
   spec: { dnsNames?: string[] };
-  status?: { notBefore?: string; notAfter?: string; renewalTime?: string };
+  status?: { notBefore?: string; notAfter?: string; renewalTime?: string; conditions?: KubeCondition[] };
 };
+/** Zertifikat einer Shipli-Adresse (httpsOf in src/deploy.ts), nicht einer eigenen Domain. */
+export const isAppCert = (c: Certificate) => c.metadata.namespace.startsWith('shipli-u-') && c.metadata.name.endsWith('--https');
 /** Letzte Messung der Node-Platte in Bytes; free: was Kubernetes als frei zählt. */
 export type Disk = { node: string; used: number; free: number | null; total: number };
 /** Projekte und ihre Domains aus der Datenbank von Shipli. quiet: gestoppt oder der User gesperrt. */
@@ -193,9 +195,14 @@ export function conditionsOf(w: World, tracked: (name: string) => boolean, now: 
   // ---- Zertifikate. Zeigt die Domain nicht mehr auf Shipli, kann nur ihr Besitzer etwas tun; sonst liegt es an Port 80,
   // cert-manager oder Let's Encrypt, also am Admin. Der Besitzer erfährt es immer, es ist seine Seite
   const domains = new Map(w.domains.map((d) => [String(d.id), d]));
+  const appCerts: number[] = [];
   for (const c of w.certificates) {
     if (!renewalOverdue(c, now)) continue;
     const { name, namespace, labels } = c.metadata;
+    if (isAppCert(c)) {
+      if (!quiet.has(`${namespace}/${labels?.['shipli/project']}`)) appCerts.push(Date.parse(c.status!.notAfter!));
+      continue;
+    }
     const end = Date.parse(c.status!.notAfter!);
     const domain = domains.get(labels?.['shipli/domain'] ?? '');
     const project = domain && byId.get(domain.project_id);
@@ -214,6 +221,15 @@ export function conditionsOf(w: World, tracked: (name: string) => boolean, now: 
       push(`owner-cert:${domain.id}`, { owner: project.user_id, about: project.name },
         `${text}\n${dns && !dns.ok ? `Der DNS-Eintrag stimmt nicht mehr:\n${dns.text}` : 'Dein DNS-Eintrag stimmt, der Admin weiss Bescheid.'}`);
     }
+  }
+
+  // Shipli-Adressen hängen alle an derselben Ursache (Port 80, Let's Encrypt): eine Meldung für alle zusammen, nur an den
+  // Admin. Der Besitzer kann nichts tun, und seine App antwortet nach dem Ablauf wieder über HTTP (src/app-https.ts)
+  if (appCerts.length) {
+    const end = Math.min(...appCerts);
+    const text = () => `Zertifikate von Shipli-Adressen werden nicht erneuert: ${appCerts.length}, Ablauf des ersten am ${day(new Date(end).toISOString())}. Danach antworten diese Apps nur noch über HTTP.`;
+    out.push({ source: 'certs', name: 'app-certs', after: 0, hiddenBy: 'app-certs:soon', text });
+    if (end - now < CERT_CRITICAL) out.push({ source: 'certs', name: 'app-certs:soon', after: 0, critical: true, text });
   }
 
   // ---- Für den Besitzer: Ordner oder Datenbank fast voll

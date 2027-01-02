@@ -178,6 +178,22 @@ function googleManifests(user: string, ip: string): KubernetesObject[] {
   ] as unknown as KubernetesObject[];
 }
 
+/** Zertifikat und die Route auf 443 dazu, beide heissen name. */
+export const tlsManifests = (meta: { namespace: string; labels: Record<string, string> }, name: string, host: string, routes: object[]) => [
+  {
+    apiVersion: 'cert-manager.io/v1',
+    kind: 'Certificate',
+    metadata: { ...meta, name, labels: { ...meta.labels, ...ROUTES } },
+    spec: { secretName: `${name}-tls`, dnsNames: [host], issuerRef: { kind: 'ClusterIssuer', name: issuer() } },
+  },
+  {
+    apiVersion: 'traefik.io/v1alpha1',
+    kind: 'IngressRoute',
+    metadata: { ...meta, name },
+    spec: { entryPoints: ['websecure'], routes, tls: { secretName: `${name}-tls` } },
+  },
+] as unknown as KubernetesObject[];
+
 /** Zertifikat und Routen einer Domain; redirectTo gesetzt heisst: 301 auf die Hauptdomain statt App. */
 export function domainManifests(user: string, project: string, d: Pick<Domain, 'id' | 'name'>, redirectTo?: string, google?: Google): KubernetesObject[] {
   const namespace = namespaceOf(user);
@@ -198,22 +214,7 @@ export function domainManifests(user: string, project: string, d: Pick<Domain, '
       metadata: { ...meta, name: `${name}-weiter` },
       spec: { redirectRegex: { regex: '^https?://[^/]+(.*)$', replacement: `https://${redirectTo}\${1}`, permanent: true } },
     }] : []),
-    {
-      apiVersion: 'cert-manager.io/v1',
-      kind: 'Certificate',
-      metadata: { ...meta, name, labels: { ...meta.labels, ...ROUTES } },
-      spec: { secretName: `${name}-tls`, dnsNames: [d.name], issuerRef: { kind: 'ClusterIssuer', name: issuer() } },
-    },
-    {
-      apiVersion: 'traefik.io/v1alpha1',
-      kind: 'IngressRoute',
-      metadata: { ...meta, name },
-      spec: {
-        entryPoints: ['websecure'],
-        routes: [...googleRoute, { match: host, kind: 'Rule', services: service, ...(redirectTo && { middlewares: [{ name: middleware }] }) }, checkRoute],
-        tls: { secretName: `${name}-tls` },
-      },
-    },
+    ...tlsManifests(meta, name, d.name, [...googleRoute, { match: host, kind: 'Rule', services: service, ...(redirectTo && { middlewares: [{ name: middleware }] }) }, checkRoute]),
     {
       apiVersion: 'traefik.io/v1alpha1',
       kind: 'IngressRoute',
@@ -259,10 +260,12 @@ async function syncDomains(user: string, { name: project, google_verification: f
   }
 }
 
-export async function deleteDomainObjects(user: string, project: string, d: Domain) {
+export const deleteDomainObjects = (user: string, project: string, d: Domain) => deleteTls(user, objName(project, d));
+
+/** Löscht alles, was zum Zertifikat name gehört: Zertifikat, Secret, Routen und Weiterleitung. */
+export async function deleteTls(user: string, name: string): Promise<void> {
   const { objects, core } = kube();
   const namespace = namespaceOf(user);
-  const name = objName(project, d);
   for (const [apiVersion, kind, n] of [
     ['cert-manager.io/v1', 'Certificate', name],
     ['traefik.io/v1alpha1', 'IngressRoute', name],

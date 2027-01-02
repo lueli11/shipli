@@ -25,7 +25,7 @@ export function readProbes(results: Raw[]): Probe[] {
     }));
 }
 
-const measure: Measure = async (host, protocol, count) => {
+export const measure: Measure = async (host, protocol, count) => {
   const call = async (url: string, init?: RequestInit) => {
     const res = await fetch(url, { ...init, signal: AbortSignal.timeout(8000) }).catch(() => { throw new Error(DOWN); });
     if (res.status === 429) throw new Error('Zu viele Tests von aussen in der letzten Stunde. Versuch es später nochmals.');

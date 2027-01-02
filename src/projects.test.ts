@@ -13,7 +13,7 @@ import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment,
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
-import { refreshDatabases, refreshPolicies } from './databases.ts';
+import { createDatabase, deleteDatabase, refreshDatabases, refreshPolicies, setDatabaseEnv } from './databases.ts';
 import { dumpDatabase } from './db-dump.ts';
 import { envHash, imageBytes, runtimeLog } from './deploy.ts';
 import { envAt, githubAt, seal, unseal } from './crypt.ts';
@@ -31,6 +31,7 @@ const kinds: Record<string, string> = {
 };
 let buildLog: (res: ServerResponse) => void | Promise<void> = (res) => void res.end('gebaut\n');
 let onDelete: (() => Promise<void>) | undefined;
+let onApply: (() => Promise<void>) | undefined; // kurz bevor ein Deployment ankommt
 let gateLog = '';
 let buildStatus: { succeeded?: number; failed?: number } = { succeeded: 1 };
 let zotMetrics = '';
@@ -39,7 +40,7 @@ let zotManifest: unknown = { layers: [{ size: 1000 }] };
 const pods = new Map<string, number>();
 const images = new Map<string, string>();
 // Vorlage der Pods und Inhalt der Secrets, wie zuletzt angelegt
-const templates = new Map<string, { metadata: { annotations: Record<string, string> } }>();
+const templates = new Map<string, { metadata: { annotations: Record<string, string> }; spec: { containers: { env: { name: string }[] }[] } }>();
 const secrets = new Map<string, Record<string, string>>();
 let jobs = 0;
 // clone scheitert: bei der ersten Abfrage läuft er noch, danach ist er gescheitert und nichts nach ihm startet
@@ -67,6 +68,10 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   if (req.method === 'DELETE') await onDelete?.();
   if (req.method === 'PATCH' && pathname.includes('/deployments/')) {
     const patch = JSON.parse(body);
+    if (!Array.isArray(patch)) await onApply?.();
+    const env = Array.isArray(patch) && patch.find((p) => p.path === '/spec/template/spec/containers/0/env')?.value;
+    const template = templates.get(pathname.split('/').at(-1)!);
+    if (env && template) template.spec.containers[0].env = env;
     const replicas = Array.isArray(patch) ? patch.find((p) => p.path === '/spec/replicas')?.value : patch.spec.replicas;
     if (replicas !== undefined) pods.set(pathname.split('/').at(-1)!, replicas);
     if (!Array.isArray(patch)) images.set(pathname.split('/').at(-1)!, patch.spec.template.spec.containers[0].image);
@@ -1378,6 +1383,52 @@ test('Link für ein neues Passwort erzeugen nur Admins, nie für sich selbst ode
   assert.ok(await login(u.email, 'neues-passwort'));
   await setSuspended(admin, u.id, true);
   await assert.rejects(resetUserPassword(admin, u.id), /gesperrt/);
+});
+
+// Der Deploy nahm die Datenbank vom Start: danach fehlte der App die Variable, oder sie zeigte auf ein gelöschtes Secret
+test('Datenbank während eines Deploys angelegt, geändert oder gelöscht: die App hat danach die Variable von jetzt', db, async () => {
+  const u = await newUser('dbmitten');
+  const id = await createProject(u, 'dbmitten', 'https://github.com/lueli11/webseite');
+  const env = () => templates.get('dbmitten')!.spec.containers[0].env.map((e) => e.name);
+  const create = () => createDatabase(u, id, 512, 'DATABASE_URL');
+  const rename = () => setDatabaseEnv(u, id, 'POSTGRES_URL');
+  const remove = () => deleteDatabase(u, id, 'dbmitten');
+  const build = async () => {
+    const d = await startDeploy(u, id, sha);
+    await d.run();
+    assert.equal((await getDeployment(u.id, d.id))!.status, 'done');
+  };
+  const got: Record<string, string[]> = {};
+  try {
+    for (const [what, change] of Object.entries({ angelegt: create, geändert: rename, gelöscht: remove })) {
+      buildLog = async (res) => { await change(); res.end('gebaut\n'); };
+      await build();
+      buildLog = (res) => void res.end('gebaut\n');
+      got[`im Build ${what}`] = env();
+    }
+    // nach dem letzten Lesen, bevor das Deployment im Cluster ist
+    for (const [what, change] of Object.entries({ angelegt: create, geändert: rename, gelöscht: remove })) {
+      onApply = async () => { onApply = undefined; await change(); };
+      await build();
+      got[`beim Ausrollen ${what}`] = env();
+    }
+    const queued = await startDeploy(u, id, sha);
+    await create();
+    await queued.run();
+    got['in der Warteschlange angelegt'] = env();
+    // ein ganzer Deploy, während der Cluster der Datenbank verschwindet
+    onDelete = async () => { onDelete = undefined; await build(); };
+    await remove();
+    got['Deploy während des Löschens'] = env();
+  } finally {
+    buildLog = (res) => void res.end('gebaut\n');
+    onApply = onDelete = undefined;
+  }
+  assert.deepEqual(got, {
+    'im Build angelegt': ['PORT', 'DATABASE_URL'], 'im Build geändert': ['PORT', 'POSTGRES_URL'], 'im Build gelöscht': ['PORT'],
+    'beim Ausrollen angelegt': ['PORT', 'DATABASE_URL'], 'beim Ausrollen geändert': ['PORT', 'POSTGRES_URL'], 'beim Ausrollen gelöscht': ['PORT'],
+    'in der Warteschlange angelegt': ['PORT', 'DATABASE_URL'], 'Deploy während des Löschens': ['PORT'],
+  });
 });
 
 test('Während eines Builds gesperrt: die App bleibt danach nicht laufen', db, async () => {

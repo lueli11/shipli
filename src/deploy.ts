@@ -64,7 +64,8 @@ export type DeployInput = {
   build?: Build; // ohne: Railpack
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
-  beforeRollout?: () => Promise<void>; // wirft, wenn der Deploy inzwischen abgebrochen oder das Projekt gelöscht ist
+  beforeRollout?: () => Promise<Pick<DeployInput, 'database'>>; // die Datenbank von jetzt; wirft, wenn der Deploy inzwischen abgebrochen oder das Projekt gelöscht ist
+  afterApply?: () => Promise<void>; // gleicht ab, was sich seit beforeRollout an der Datenbank geändert hat
   database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
@@ -794,8 +795,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   const surge = !!input.volume || surgeFits(input.user, input.limits, quota?.status);
   if (input.volume) out.write(`${STEP}Mit dauerhaftem Ordner ${input.volume.path}: die alte Version stoppt zuerst\n`);
   else if (!surge) out.write(`${STEP}Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst\n`);
-  const manifests = appManifests(input, sha, digest, surge);
-  await input.beforeRollout?.();
+  const manifests = appManifests({ ...input, ...(await input.beforeRollout?.()) }, sha, digest, surge);
   const apps = kc.makeApiClient(AppsV1Api);
   if (input.volume) {
     // rollingUpdate setzt Kubernetes bei älteren Deployments als Standard, Server-Side Apply entfernt es dann nicht,
@@ -804,6 +804,9 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
       .catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
   }
   for (const obj of manifests) await apply(objects, obj);
+  // immer: Server-Side Apply lässt eine Variable stehen, die patchAppEnv gesetzt hat. Bei einem Fehler nochmals: die App
+  // ist schon ausgerollt, ein Umschalten der Datenbank von Shipli soll den Deploy nicht scheitern lassen
+  await waitFor('Variable der Datenbank', 180_000, async () => input.afterApply?.().then(() => true, () => undefined) ?? true);
   const hash = envHash(input.env ?? {});
   const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
 

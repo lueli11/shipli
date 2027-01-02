@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import { Transform, Writable } from 'node:stream';
 import {
@@ -10,6 +10,8 @@ import {
   Log,
   PatchStrategy,
   type KubernetesObject,
+  type V1Deployment,
+  type V1Job,
   type V1Pod,
   type V1ResourceQuotaStatus,
 } from '@kubernetes/client-node';
@@ -17,6 +19,7 @@ import { quotaManifests, type Limits } from './limits.ts';
 import { validateEnvKey } from './env-file.ts';
 import { parseQuantity } from './metrics.ts';
 import { GATE_PORT, PUSH_GATE, readGateLog } from './push-gate.ts';
+import { deadline } from './watch.ts';
 
 export { validateEnvKey };
 
@@ -61,6 +64,7 @@ export type DeployInput = {
   limits: Limits; // ResourceQuota und LimitRange des Namespace
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
   replicas?: number; // 1 = einzeln (Standard), 2 oder 3 = Cluster: Pods auf verschiedenen Nodes
+  rollout?: (apply: (replicas?: number) => Promise<void>) => Promise<void>; // ruft apply auf, mit 0, wenn die App inzwischen gestoppt wurde
   build?: Build; // ohne: Railpack
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
@@ -202,7 +206,7 @@ export function buildJob(input: DeployInput, sha: string, secrets: { env: string
   return {
     apiVersion: 'batch/v1',
     kind: 'Job',
-    metadata: { generateName: `build-${project}--${user}-`, namespace: config.buildNamespace, labels: labels(user, project) },
+    metadata: { name: secrets.env, namespace: config.buildNamespace, labels: labels(user, project) },
     spec: {
       backoffLimit: 0,
       activeDeadlineSeconds: BUILD_SECONDS,
@@ -570,14 +574,38 @@ export async function imageBytes(user: string, project: string, sha: string): Pr
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function waitFor<T>(what: string, timeoutMs: number, check: () => Promise<T | undefined>): Promise<T> {
+/** Kubernetes-API kurz weg oder überlastet? Bricht die Verbindung ab, wirft client-node einen TypeError mit cause, ohne code. */
+function isOutage(err: unknown): boolean {
+  const { code, cause } = err as { code?: number; cause?: unknown };
+  return code === 429 || code! >= 500 || (err instanceof TypeError && !!cause);
+}
+
+/** Meldung für den User; was die API sagte, samt HTTP-Headern, nur ins Log des Servers. */
+function outageError(what: string, err: unknown): Error {
+  console.warn(`${what}: ${(err as Error).message}`);
+  return new Error(`Die Kubernetes-API war zu lange nicht erreichbar (${what}). Versuch es in ein paar Minuten nochmals.`);
+}
+
+/**
+ * Fragt, bis check etwas liefert. Setzt die Kubernetes-API aus, fragt es bis zur Frist weiter, jeder andere Fehler bricht
+ * sofort ab. check läuft also mehrmals und darf nur lesen oder etwas tun, was wiederholt nichts ändert.
+ */
+export async function waitFor<T>(what: string, timeoutMs: number, check: () => Promise<T | undefined>, answerMs = 30_000): Promise<T> {
   const end = Date.now() + timeoutMs;
+  let outage: unknown;
   while (Date.now() < end) {
-    const v = await check();
-    if (v !== undefined) return v;
-    await sleep(2000);
+    try {
+      // eine stumme Verbindung gibt client-node erst nach 5 min auf, länger als die meisten Fristen
+      const v = await deadline(check(), answerMs);
+      if (v !== undefined) return v;
+      outage = undefined;
+    } catch (err) {
+      if (!isOutage(err)) throw err;
+      outage = err;
+    }
+    await sleep(outage ? 2000 : 500); // eine API, die gerade strauchelt, nicht noch mehr belasten
   }
-  throw new Error(`Zeitüberschreitung: ${what}`);
+  throw outage ? outageError(what, outage) : new Error(`Zeitüberschreitung: ${what}`);
 }
 
 const containerState = (pod: V1Pod, name: string) =>
@@ -664,7 +692,7 @@ export async function followLog(open: (to: Writable) => Promise<AbortController>
     const whole = await read();
     const over = await ended().then((x) => { answered = Date.now(); return x; }, (err) => {
       // aufgeben statt ewig warten, aber nicht schon, weil ein API-Server gerade neu startet
-      if (Date.now() - answered > quietMs * 10) throw err;
+      if (Date.now() - answered > quietMs * 10) throw isOutage(err) ? outageError('Build-Log', err) : err;
       return false;
     });
     // Container fertig, sein Log aber nicht mehr zu bekommen (Node weg): ob der Build geglückt ist, sagt der Job
@@ -682,25 +710,32 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   // vor den Secrets: ohne Registry gibt es nichts aufzuräumen
   const targets = await pushTargets();
   if (targets.down.length) out.write(`${STEP}Registry-Instanz ${targets.down.join(', ')} nicht erreichbar, sie holt das Image später nach\n`);
-  const meta = { generateName: `build-${input.project}--${input.user}-`, namespace: ns, labels: labels(input.user, input.project) };
-  const envSecret = await core.createNamespacedSecret({ namespace: ns, body: { metadata: meta, stringData: input.env ?? {} } });
-  const gitSecret = input.gitToken
-    ? await core.createNamespacedSecret({ namespace: ns, body: { metadata: meta, stringData: { token: input.gitToken } } })
-    : undefined;
-  const job = await batch.createNamespacedJob({
-    namespace: ns,
-    body: buildJob(input, sha, { env: envSecret.metadata!.name!, git: gitSecret?.metadata?.name }, targets.up),
-  }).catch(async (err) => {
+  // der Name steht vor dem ersten Versuch fest, darum heisst 409: ein früherer kam an, nur seine Antwort nicht
+  const name = `build-${input.project}--${input.user}-${randomBytes(4).toString('hex')}`;
+  const secrets = Object.entries({ [name]: input.env ?? {}, ...(input.gitToken && { [`${name}-git`]: { token: input.gitToken } }) });
+  const made = (err: unknown) => { if ((err as { code?: number }).code !== 409) throw err; };
+  let job: V1Job;
+  try {
+    for (const [s, stringData] of secrets) {
+      await waitFor('Build-Secret', 60_000, async () => {
+        await core.createNamespacedSecret({ namespace: ns, body: { metadata: { name: s, namespace: ns, labels: labels(input.user, input.project) }, stringData } }).catch(made);
+        return true;
+      });
+    }
+    const body = buildJob(input, sha, { env: name, git: input.gitToken && `${name}-git` }, targets.up);
+    job = await waitFor('Build-Job', 60_000, async () =>
+      (await batch.createNamespacedJob({ namespace: ns, body }).catch(made)) ?? batch.readNamespacedJob({ name, namespace: ns }));
+  } catch (err) {
     // ohne Job räumt sie niemand weg
-    for (const s of [envSecret, gitSecret]) if (s) await core.deleteNamespacedSecret({ name: s.metadata!.name!, namespace: ns }).catch(() => {});
+    for (const [s] of secrets) await core.deleteNamespacedSecret({ name: s, namespace: ns }).catch(() => {});
     throw err;
-  });
+  }
   const jobName = job.metadata!.name!;
   // Secrets hängen am Job und verschwinden mit ihm (ttlSecondsAfterFinished)
   const owner = [{ apiVersion: 'batch/v1', kind: 'Job', name: jobName, uid: job.metadata!.uid! }];
-  for (const s of [envSecret, gitSecret]) {
+  for (const [s] of secrets) {
     // client-node schickt hier einen JSON-Patch (Liste von Operationen), kein Merge-Objekt
-    if (s) await core.patchNamespacedSecret({ name: s.metadata!.name!, namespace: ns, body: [{ op: 'add', path: '/metadata/ownerReferences', value: owner }] });
+    await waitFor('Build-Secret', 60_000, () => core.patchNamespacedSecret({ name: s, namespace: ns, body: [{ op: 'add', path: '/metadata/ownerReferences', value: owner }] }));
   }
   out.write(`Build-Job ${ns}/${jobName}\n`);
 
@@ -734,7 +769,7 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     const s = (await batch.readNamespacedJob({ name: jobName, namespace: ns })).status;
     return s?.succeeded ? 'ok' : s?.failed ? 'failed' : undefined;
   });
-  const gateLog = await core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 })
+  const gateLog = await waitFor('Log des Wächters', 60_000, () => core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 }))
     .catch((err) => void console.warn(`Wächter von ${podName}: ${(err as Error).message}`));
   const gate = readGateLog(gateLog ?? '');
   // Log weg (Pod gelöscht, Node ausgefallen): das Schlimmste annehmen, sonst füllte jemand zot mit abgebrochenen Builds
@@ -743,7 +778,7 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     if (gate.full) throw new Error(`Das Image braucht mehr Platz, als du noch frei hast (${((input.uploadLimit ?? 0) / 2 ** 30).toFixed(1)} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.`);
     throw new Error('Build fehlgeschlagen, Details im Log oben');
   }
-  const digest = digestOf((await stateOf('build'))?.terminated?.message);
+  const digest = await waitFor('Digest', 60_000, async () => digestOf((await stateOf('build'))?.terminated?.message) ?? '');
   if (!digest) throw new Error('Build ohne Digest');
   return digest;
 }
@@ -791,7 +826,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   const objects = KubernetesObjectApi.makeApiClient(kc);
   const core = kc.makeApiClient(CoreV1Api);
   const namespace = namespaceOf(input.user);
-  const quota = await core.readNamespacedResourceQuota({ name: 'shipli-default', namespace }).catch(() => undefined);
+  const quota = await waitFor('Grenze', 60_000, () => core.readNamespacedResourceQuota({ name: 'shipli-default', namespace })).catch(() => undefined);
   const surge = !!input.volume || surgeFits(input.user, input.limits, quota?.status);
   if (input.volume) out.write(`${STEP}Mit dauerhaftem Ordner ${input.volume.path}: die alte Version stoppt zuerst\n`);
   else if (!surge) out.write(`${STEP}Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst\n`);
@@ -800,20 +835,27 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   if (input.volume) {
     // rollingUpdate setzt Kubernetes bei älteren Deployments als Standard, Server-Side Apply entfernt es dann nicht,
     // und Recreate mit rollingUpdate lehnt die API ab (422); darum die Strategie vorher ganz ersetzen
-    await apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] })
+    await waitFor('App ausrollen', 60_000, () => apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] }))
       .catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
   }
-  for (const obj of manifests) await apply(objects, obj);
+  const { spec } = manifests.find((o) => o.kind === 'Deployment') as V1Deployment;
+  const applyAll = async (replicas = spec!.replicas) => {
+    spec!.replicas = replicas;
+    for (const obj of manifests) await waitFor('App ausrollen', 60_000, () => apply(objects, obj));
+  };
+  await (input.rollout ? input.rollout(applyAll) : applyAll());
   // immer: Server-Side Apply lässt eine Variable stehen, die patchAppEnv gesetzt hat. Bei einem Fehler nochmals: die App
   // ist schon ausgerollt, ein Umschalten der Datenbank von Shipli soll den Deploy nicht scheitern lassen
   await waitFor('Variable der Datenbank', 180_000, async () => input.afterApply?.().then(() => true, () => undefined) ?? true);
   const hash = envHash(input.env ?? {});
-  const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
+  const { image } = spec!.template.spec!.containers[0];
 
   const applied = Date.now();
   // die Kopien starten nacheinander
-  await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
+  const running = await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
     const d = await apps.readNamespacedDeployment({ name: input.project, namespace });
+    // gestoppt, vor oder während des Rollouts: auf Pods zu warten, hiesse bis zur Zeitüberschreitung
+    if (d.spec?.replicas === 0) return false;
     const s = d.status;
     const ready = s?.observedGeneration === d.metadata?.generation && s?.updatedReplicas === (input.replicas ?? 1) && s?.availableReplicas === (input.replicas ?? 1) && !s?.unavailableReplicas;
     if (ready) return true;
@@ -836,12 +878,19 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     return undefined;
   });
   // Ordner entfernt: erst jetzt löschen, vorher hing er noch an der alten Version
-  if (!input.volume) await deleteIfExists(objects, 'v1', 'PersistentVolumeClaim', volumeOf(input.project), namespace);
+  if (!input.volume) {
+    const name = volumeOf(input.project);
+    const gone = (err: unknown) => { if (![404, 409].includes((err as { code?: number }).code!)) throw err; };
+    const old = await waitFor('Ordner löschen', 60_000, () => core.readNamespacedPersistentVolumeClaim({ name, namespace })).catch(gone);
+    // uid: ein zweiter Versuch trifft nie einen Ordner, der erst danach entstand (dann 409)
+    if (old) await waitFor('Ordner löschen', 60_000, () => core.deleteNamespacedPersistentVolumeClaim({ name, namespace, body: { preconditions: { uid: old.metadata!.uid } } })).catch(gone);
+  }
 
   const port = process.env.SHIPLI_HTTP_PORT ? `:${process.env.SHIPLI_HTTP_PORT}` : '';
   const url = `${process.env.SHIPLI_DOMAIN_SCHEME ?? 'http'}://${hostOf(input.user, input.project)}${port}`;
   const secs = Math.round((Date.now() - started) / 1000);
-  out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
+  if (!running) out.write(`${STEP}Fertig, die App ist gestoppt. „Starten“ startet diese Version\n`);
+  else out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
   return { url, sha, digest };
 }
 

@@ -218,6 +218,9 @@ ALTER TABLE deployments ADD COLUMN IF NOT EXISTS alive_at timestamptz NOT NULL D
 
 -- gestoppt: Deployment auf 0 Pods, alles andere bleibt (Ordner, Domains, Variablen); ein Push startet sie nicht
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS stopped boolean NOT NULL DEFAULT false;
+-- der letzte Klick während dieses Deploys war „Stoppen“: er rollt ohne Pods aus. projects.stopped allein sagt das nicht,
+-- denn ein Deploy von Hand startet ein Projekt, das schon davor stand
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS keep_stopped boolean NOT NULL DEFAULT false;
 
 -- Commit eines Pushes, der während eines Builds kam; der nächste Deploy startet, sobald der Build fertig ist
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS pending_sha text;
@@ -354,3 +357,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_restore_per_project ON restores (project_i
 
 -- darf Shipli den Stand eines Deploys an den Commit schreiben (Recht statuses: write)? Eine App von vor dieser Spalte hat es nicht
 ALTER TABLE github_apps ADD COLUMN IF NOT EXISTS statuses boolean NOT NULL DEFAULT false;
+
+-- Nummer des Repos bei GitHub: sie bleibt beim Umbenennen gleich, der Name nicht. NULL: noch nicht gefragt (src/projects.ts)
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_id bigint;

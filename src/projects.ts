@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
-import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
-import { cloneToken, githubApp } from './github.ts';
+import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, repoName, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { cloneToken, findRepo, githubApp, installationToken } from './github.ts';
 import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
@@ -314,13 +315,15 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
   try {
     [id, setting, branch, replicas] = await sql.begin(async (tx) => {
       // FOR UPDATE: ein Wechsel des Branches (setBranch) oder der Kopien (setReplicas) kommt ganz davor oder ganz danach
-      const [p] = await tx<{ branch: string | null; replicas: number }[]>`SELECT branch, replicas FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+      const [p] = await tx<{ branch: string | null; replicas: number; stopped: boolean }[]>`SELECT branch, replicas, stopped FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
       if (!p) throw new Error('Projekt nicht gefunden');
       // startRestore sperrt dieselbe Zeile; die Abfrage danach sieht dessen Eintrag
       await refuseRestoring(tx, user.id, projectId).catch((err) => { throw Object.assign(err as Error, { building: true }); });
       if (from?.setting !== undefined && from.setting !== p.branch && from.branch !== p.branch) throw Object.assign(new Error('Das Projekt hat inzwischen einen anderen Branch'), { otherBranch: true });
       const name = from ? from.branch : p.branch;
-      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha) VALUES (${projectId}, ${name}, ${sha ?? null}) RETURNING id`;
+      // from.setting gibt nur ein Push an: wurde seit seiner Ankunft gestoppt, startet er die App nicht
+      const keepStopped = from?.setting !== undefined && p.stopped;
+      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha, keep_stopped) VALUES (${projectId}, ${name}, ${sha ?? null}, ${keepStopped}) RETURNING id`;
       if (from?.restart) {
         // endete ein Build, während startRestart das Image prüfte, brächte der Neustart die Version davor zurück
         const [{ id: latest }] = await tx<{ id: number }[]>`SELECT id FROM deployments WHERE project_id = ${projectId} AND status = 'done' ORDER BY -id LIMIT 1`;
@@ -404,14 +407,36 @@ export const maybeTargets = (list: Pick<Deployment, 'id' | 'status' | 'sha'>[]):
   list.filter((d, i) => i > 0 && d.status === 'done' && list.findIndex((o) => o.status === 'done' && o.sha === d.sha) === i).map((d) => d.id);
 
 /** Stoppen: Deployment auf 0 Pods, ein Push startet es nicht wieder. Starten: so viele Pods wie die Betriebsart, ein
- * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). */
+ * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). Läuft gerade einer, baut er
+ * fertig und richtet sich nach dem letzten Klick (keep_stopped). */
 export async function setStopped(user: User, projectId: number, stopped: boolean): Promise<void> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   await refuseRestoring(sql, user.id, projectId);
-  // zuerst im Cluster: schlägt das fehl, stimmt die Anzeige weiter
-  if (!(await scaleApp(user.name, project.name, stopped ? 0 : project.replicas))) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
-  await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+  // zuerst der Klick, dann der Cluster, danach nochmals fragen: so sieht ihn auch ein Deploy, der gerade ausrollt (runDeploy).
+  // Keine Sperre, solange Kubernetes arbeitet: bleibt die API stumm, hielte sie minutenlang eine Verbindung zur Datenbank fest
+  const building = await sql.begin(async (tx) => {
+    await tx`SELECT 1 FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+    await tx`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+    // der neueste, auch wenn er schon als abgebrochen gilt: vielleicht läuft er noch
+    const [d] = await tx<{ status: string }[]>`UPDATE deployments SET keep_stopped = ${stopped}
+      WHERE id = (SELECT d.id FROM deployments d JOIN projects p ON p.id = d.project_id WHERE p.id = ${projectId} AND p.user_id = ${user.id} ORDER BY -d.id LIMIT 1) RETURNING status`;
+    return d?.status === 'building';
+  });
+  try {
+    let now: boolean | undefined = stopped;
+    let done: boolean;
+    do {
+      // beim ersten Deploy gibt es noch nichts zu stoppen, er richtet sich nach dem Klick
+      if (!(await scaleApp(user.name, project.name, now ? 0 : project.replicas)) && !building) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
+      done = now;
+      now = (await getProject(user.id, projectId))?.stopped;
+    } while (now !== undefined && now !== done);
+  } catch (err) {
+    // die Anzeige soll weiter stimmen; für einen laufenden Deploy gilt der Klick trotzdem (keep_stopped)
+    await sql`UPDATE projects SET stopped = ${project.stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+    throw err;
+  }
 }
 
 /** Anzahl Kopien der App (1 bis 3), die Datenbank geht mit (dbInstances). Wirkt sofort, ohne neuen Build. */
@@ -486,16 +511,51 @@ export async function resumePending(): Promise<void> {
 }
 
 /** Was Shipli aus dem push-Webhook von GitHub liest. */
-export type Push = { ref: string; after: string; deleted?: boolean; repository: { full_name: string; default_branch: string } };
+export type Push = { ref: string; after: string; deleted?: boolean; repository: { id?: number; full_name: string; default_branch: string } };
+
+/**
+ * Heisst das Repo eines Projekts auf GitHub inzwischen anders, trägt das den neuen Namen ein. Erkannt wird es an der Nummer:
+ * Den alten Namen kann ein fremdes Repo übernommen haben, und der Name im Webhook kann veraltet sein. Nach einer Nummer
+ * gefragt wird einmal pro Projekt (antwortet GitHub nicht, beim nächsten Push wieder), oder gar nicht, wenn vorher ein Push unter
+ * dem eingetragenen Namen kam.
+ */
+async function followRename(userId: number, { id, full_name }: Push['repository']): Promise<void> {
+  const url = `https://github.com/${full_name}`;
+  if (!id || !repoName(url)) return;
+  await sql`UPDATE projects SET repo_id = ${id} WHERE user_id = ${userId} AND lower(repo) = lower(${url}) AND repo_id IS DISTINCT FROM ${id}`;
+  const others = await sql<{ id: number; repo: string; known: boolean }[]>`SELECT id, repo, repo_id IS NOT NULL AS known FROM projects
+    WHERE user_id = ${userId} AND lower(repo) <> lower(${url}) AND (repo_id IS NULL OR repo_id = ${id})`;
+  const app = others.length ? await githubApp(userId) : undefined;
+  if (!app?.installation_id) return;
+  const token = await installationToken(app);
+  await Promise.all(others.map(async (p) => {
+    try {
+      const now = await findRepo(p.known ? full_name : repoName(p.repo)!, token);
+      if (now.id === id) await sql`UPDATE projects SET repo_id = ${id}, repo = ${`https://github.com/${now.full_name}`} WHERE id = ${p.id} AND user_id = ${userId}`;
+      else if (!p.known) await sql`UPDATE projects SET repo_id = ${now.id} WHERE id = ${p.id} AND user_id = ${userId}`;
+    } catch (err) {
+      // 0: GitHub findet es nicht (gelöscht oder nicht freigegeben). Ein Push unter dem eingetragenen Namen trägt die Nummer noch nach
+      if ((err as { status?: number }).status === 404) await sql`UPDATE projects SET repo_id = 0 WHERE id = ${p.id} AND user_id = ${userId} AND repo_id IS NULL`;
+      console.warn(`Repo von Projekt ${p.id} nicht abgeglichen: ${(err as Error).message}`);
+    }
+  }));
+}
 
 /**
  * Push-Webhook: alle Projekte des Users (dem die App gehört) mit diesem Repo und diesem Branch neu deployen, ausser
  * gestoppte. Pro Projekt verglichen, weil zwei dasselbe Repo mit verschiedenen Branches nutzen können.
  */
-export async function startDeploysForPush(userId: number, { ref, after: sha, deleted, repository }: Push) {
+export async function startDeploysForPush(userId: number, { ref, after: sha, deleted, repository }: Push, githubMs = 5000) {
   // Tags heissen refs/tags/…
   if (deleted || !ref.startsWith('refs/heads/')) return [];
   const branch = ref.slice('refs/heads/'.length);
+  // GitHub wartet 10 s auf die Antwort; was hier länger dauert, läuft weiter und gilt für den nächsten Push
+  const unchecked = (why: string) => console.warn(`Push von ${repository.full_name}, Umbenennen nicht geprüft: ${why}`);
+  const late = await Promise.race([
+    followRename(userId, repository).catch((err) => unchecked((err as Error).message)),
+    sleep(githubMs, true, { ref: false }),
+  ]);
+  if (late) unchecked('GitHub antwortet nicht');
   const rows = await sql<(User & { project_id: number; setting: string | null })[]>`
     SELECT u.id, u.email, u.name, p.id AS project_id, p.branch AS setting FROM projects p JOIN users u ON u.id = p.user_id
     WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repository.full_name})
@@ -651,6 +711,15 @@ function deployLog(id: number) {
   };
 }
 
+/** Ob der letzte Klick während dieses Deploys „Stoppen“ war; ab dem Ausrollen gilt er auch für das Projekt, selbst wenn der Deploy noch scheitert. */
+const lastClick = (id: number): Promise<boolean> => sql.begin(async (tx) => {
+  // zuerst sperren, wie setStopped: in einer Abfrage gälte nach dem Warten für deployments noch der Stand von davor
+  await tx`SELECT 1 FROM projects WHERE id = (SELECT project_id FROM deployments WHERE id = ${id}) FOR UPDATE`;
+  const [p] = await tx<{ stopped: boolean }[]>`UPDATE projects p SET stopped = d.keep_stopped FROM deployments d WHERE d.id = ${id} AND p.id = d.project_id RETURNING p.stopped`;
+  if (!p) throw new Error('Der Deploy wurde inzwischen abgebrochen');
+  return p.stopped;
+});
+
 /** Gibt den gebauten Commit zurück, bei einem Fehler nichts. setting: projects.branch beim Start, null = Standard-Branch. */
 async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'limits'>, setting: string | null): Promise<string | undefined> {
   const { out, end } = deployLog(id);
@@ -702,6 +771,13 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
         uploadLimit: room?.left,
         onUpload: (bytes) => { uploaded = bytes; },
         beforeRollout: stillWanted,
+        rollout: async (apply) => {
+          const [d] = await sql<{ keep_stopped: boolean }[]>`SELECT keep_stopped FROM deployments WHERE id = ${id}`;
+          let stopped = !!d?.keep_stopped;
+          await apply(stopped ? 0 : undefined);
+          // ein Klick während des Anwendens ist sonst überschrieben (setStopped)
+          for (let now: boolean; (now = await lastClick(id)) !== stopped; stopped = now) await scaleApp(input.user, input.project, now ? 0 : input.replicas ?? 1);
+        },
       }, out)),
     };
   } catch (err) {
@@ -722,8 +798,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   await sql`DELETE FROM deployment_log_chunks WHERE deployment_id IN (SELECT id FROM deployments WHERE ${old()})`;
   // während des Builds gesperrt: die App ist trotzdem ausgerollt, auch wenn der Deploy scheiterte
   if (await isSuspended(userId)) await scaleApp(input.user, input.project, 0).catch((err) => console.error(`App von gesperrtem Konto ${input.user}/${input.project} läuft noch: ${(err as Error).message}`));
-  // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder
-  if (result.status === 'done') await sql`UPDATE projects SET stopped = false, crash_mailed_at = NULL WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
+  if (result.status === 'done') await sql`UPDATE projects SET crash_mailed_at = NULL WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
   if (result.sha) {
     // nur für „Nutzung“; fehlt die Grösse, zählt das Image bis zum nächsten Deploy nicht zum Speicher
     await imageBytes(input.user, input.project, result.sha)

@@ -36,6 +36,7 @@
   <nav aria-label="Sections">
     <a class="navchip" style="--c:var(--t-projects)" href="#versions">Versions</a>
     <a class="navchip" style="--c:var(--ok)" href="#stable">Before 1.0</a>
+    <a class="navchip" style="--c:var(--t-usage)" href="#after">After 1.0</a>
     <a class="navchip" style="--c:var(--bad)" href="#not-planned">Not planned</a>
   </nav>
   <a class="btn" href="https://github.com/lueli11/shipli">GitHub</a>
@@ -106,6 +107,7 @@
         <ul class="plan">
           <li><strong>An address for every pull request,</strong> linked on GitHub and removed when it is closed.</li>
           <li><strong>Apart from the live app.</strong> Previews get their own variables and never the live database by default.</li>
+          <li><strong>A database of its own.</strong> It starts empty, or as a copy of the live data if you choose that, and goes away with the preview.</li>
           <li><strong>Nothing from forks.</strong> Pull requests by strangers do not run on your servers.</li>
         </ul>
         <p><a class="link" href="https://github.com/lueli11/shipli/issues/99" aria-label="Vote for preview deployments on GitHub">Vote or say what you need</a></p>
@@ -119,6 +121,17 @@
           <li><strong>Logs with a history.</strong> Search the last days, also from pods that are gone. <a class="link" href="https://github.com/lueli11/shipli/issues/102" aria-label="Vote for logs with a history on GitHub">Vote</a></li>
           <li><strong>A mail when an app stops answering,</strong> not only when it crashes. <a class="link" href="https://github.com/lueli11/shipli/issues/103" aria-label="Vote for a mail when an app stops answering on GitHub">Vote</a></li>
         </ul>
+      </div>
+    </li>
+    <li class="stop" style="--c:var(--t-usage)">
+      <p class="ver"><span class="num">0.8</span><span class="chip">Later</span></p>
+      <div class="card stopcard">
+        <h3>Private apps, and servers without Proxmox</h3>
+        <ul class="plan">
+          <li><strong>Private apps.</strong> Only people you invite can open the app. Everyone else stops at a login page in front of it.</li>
+          <li><strong>Install without Proxmox.</strong> On one or three Ubuntu servers you already have, in the same network. Servers rented from a hosting provider are not part of it yet.</li>
+        </ul>
+        <p><a class="link" href="https://github.com/lueli11/shipli/issues/new" aria-label="Say on GitHub what you need from private apps or an install without Proxmox">Say what you need</a></p>
       </div>
     </li>
     <li class="stop" style="--c:var(--warn)">
@@ -156,6 +169,21 @@
     <p class="heroactions">
       <a class="btn" href="https://github.com/lueli11/shipli#install-on-proxmox">Install it and help with the first point</a>
     </p>
+  </div>
+</section>
+
+<section class="wrap" id="after" aria-labelledby="h-after">
+  <div class="split">
+    <div class="head">
+      <h2 id="h-after">Ideas for after 1.0</h2>
+      <p>Most apps need files, logins and live updates. Shipli should bring them along: made for its own projects, and as easy as the database is today. Nothing here is decided yet.</p>
+      <p><a class="link" href="https://github.com/lueli11/shipli/issues/new" aria-label="Say on GitHub what your app needs after 1.0">Say what your app needs</a></p>
+    </div>
+    <ul class="card rows facts">
+      <li><strong>1.1 Files.</strong> Storage per project that every copy of an app can use, also on different servers. Backed up and restored like the database.</li>
+      <li><strong>1.2 Logins for your app.</strong> Visitors sign up and log in without you building it. The accounts live in the database of your project.</li>
+      <li><strong>1.3 Live updates.</strong> Pages change by themselves when something in the database changes.</li>
+    </ul>
   </div>
 </section>
 

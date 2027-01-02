@@ -360,3 +360,17 @@ ALTER TABLE github_apps ADD COLUMN IF NOT EXISTS statuses boolean NOT NULL DEFAU
 
 -- Nummer des Repos bei GitHub: sie bleibt beim Umbenennen gleich, der Name nicht. NULL: noch nicht gefragt (src/projects.ts)
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_id bigint;
+-- Updates von Shipli aus der Oberfläche (src/update.ts). Hier steht nur, dass jemand eines will: Version und Image wählt der
+-- Rechner mit dem Installer selbst (install/check-update.sh) und trägt ein, was er tut
+CREATE TABLE IF NOT EXISTS updates (
+  id serial PRIMARY KEY,
+  status text NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'running', 'done', 'failed')),
+  version text,                            -- NULL, bis der Rechner nachgesehen hat
+  automatic boolean NOT NULL DEFAULT false,
+  log text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  alive_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz
+);
+-- höchstens eines aufs Mal, auch bei zwei gleichzeitigen Klicks
+CREATE UNIQUE INDEX IF NOT EXISTS one_update ON updates ((true)) WHERE status IN ('waiting', 'running');

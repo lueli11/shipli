@@ -257,8 +257,10 @@ test('Konto: ohne Mailserver steht das dort, der Weg zum Einrichten nur für Adm
 
 test('Admin-Seiten gibt es für andere User nicht', async () => {
   for (const page of pages.filter((p) => p.startsWith('/admin'))) assert.equal((await get(page, anna)).status, 404, page);
-  assert.equal((await get('/api/metrics/nodes', anna)).status, 404);
-  assert.equal((await get('/api/metrics/nodes', admin)).status, 200);
+  for (const path of ['/api/metrics/nodes', '/api/update']) {
+    assert.equal((await get(path, anna)).status, 404, path);
+    assert.equal((await get(path, admin)).status, 200, path);
+  }
 });
 
 test('das Projekt eines anderen Users ist über keine Adresse zu sehen', async () => {

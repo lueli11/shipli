@@ -13,6 +13,7 @@
 #   shipli add-node           von 1 auf 3 Nodes (HA)
 #   shipli add-disk <GB>      jeder Node eine Disk dieser Grösse für Longhorn anhängen
 #   shipli restore …          Backups zurückholen (install/restore.sh)
+#   shipli check-update       für Cron: Updates aus der Oberfläche (install/check-update.sh)
 # Alles ist erneut aufrufbar: fertige Schritte werden übersprungen. Ohne Fragen: Werte als SHIPLI_* setzen und SHIPLI_YES=1.
 set -euo pipefail
 # ein Fork bleibt beim update ein Fork
@@ -23,6 +24,19 @@ cmd=${1:-install}
 die() { echo "Error: $*" >&2; exit 1; }   # bis install/lib.sh da ist
 command -v qm >/dev/null && { [ "$(id -u)" = 0 ] || die "run this as root on the Proxmox host"; }
 for c in curl perl openssl ssh base64 flock setsid; do command -v $c >/dev/null || die "$c is missing"; done
+
+# Nur einer aufs Mal ändert den Cluster, auch ein Update aus der Oberfläche. exec und gestartete Skripte erben die Sperre
+# über fd 8 und nehmen sie dann nicht nochmals. $1: so viele Sekunden warten, denn check-update hält sie jede Minute kurz
+state=$(dirname "${SHIPLI_ENV:-$HOME/.config/shipli/shipli.env}")
+alone() {
+  [ ! /dev/fd/8 -ef "$state/busy.lock" ] || return 0
+  mkdir -p "$state" && chmod 700 "$state"
+  exec 8> "$state/busy.lock"
+  flock -w "${1:-30}" 8
+}
+busy="shipli is already changing this installation (an update, update-nodes, add-node, add-disk or restore). Try again when that is done"
+# vor dem Herunterladen: es ersetzt den Ordner, aus dem ein laufendes Update dieser Version arbeitet
+[ "$cmd" != update ] || alone || die "$busy"
 
 # Per curl gestartet (kein Pfad) oder update: Repo in der gewünschten Version holen und das Skript von dort starten
 if [ -z "${BASH_SOURCE[0]:-}" ] || { [ "$cmd" = update ] && [ -z "${SHIPLI_FETCHED:-}" ]; }; then
@@ -38,7 +52,6 @@ fi
 src=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)   # über den Link shipli aufgerufen
 export SHIPLI_VERSION=${SHIPLI_VERSION:-main}
 export SHIPLI_ENV=${SHIPLI_ENV:-$HOME/.config/shipli/shipli.env}
-state=$(dirname "$SHIPLI_ENV")
 mkdir -p "$state" && chmod 700 "$state"
 # shellcheck source=install/lib.sh
 . "$src/install/lib.sh"
@@ -372,8 +385,8 @@ create_vms() {
     if [ "$have" = "$name" ]; then echo "VM ${vmids[i]} $name already exists"; continue; fi
     [ -z "$have" ] || die "VM ID ${vmids[i]} already belongs to $have"
     ssh-keygen -q -R "${nodes[i]}" >/dev/null 2>&1 || true
-    # 9>&-: sonst erbt die gestartete VM die Sperre von detached und hält sie, solange sie läuft
-    "$src/infra/proxmox-vm.sh" "$(target "${pve[i]}")" "${vmids[i]}" "$name" "${nodes[i]}" "$state/ssh-keys" 9>&-
+    # 8>&- 9>&-: sonst erbt die gestartete VM die Sperren von alone und detached und hält sie, solange sie läuft
+    "$src/infra/proxmox-vm.sh" "$(target "${pve[i]}")" "${vmids[i]}" "$name" "${nodes[i]}" "$state/ssh-keys" 8>&- 9>&-
   done
   [ -e "$HOME/shipli/current" ] || vm_notes "Shipli is being installed. Run \`shipli status\` on $(hostname) to see how far it is."
   for i in "${!nodes[@]}"; do
@@ -440,6 +453,7 @@ install_k3s() {
 finish() {
   ln -sfn "$src" "$HOME/shipli/current"
   link_cli
+  update_cron
   vm_notes "**[Open Shipli](https://$SHIPLI_HOST)**
 
 Login, password and what is left to do: run \`shipli status\` on $(hostname)."
@@ -457,6 +471,20 @@ link_cli() {
   [ ! -e "$HOME/shipli/current" ] || to=$HOME/shipli/current/install/proxmox.sh
   if [ -w "$bin" ]; then ln -sf "$to" "$bin/shipli"
   else mkdir -p ~/.local/bin && ln -sf "$to" ~/.local/bin/shipli; fi
+}
+# Jede Minute nachsehen, ob in der Oberfläche ein Update bestellt ist. Steht die Zeile schon da, bleibt sie, auch auskommentiert:
+# so lässt sich das abschalten
+update_cron() {
+  local old rc=0 off="The update button in the interface stays off"
+  command -v crontab >/dev/null || { echo "$off: cron is not installed here"; return 0; }
+  old=$(LC_ALL=C crontab -l 2>&1) || rc=$?
+  # nur „no crontab for …“ heisst leer, sonst ginge bei einem Fehler verloren, was schon drinsteht
+  if [ $rc != 0 ]; then [[ $old = *"no crontab for"* ]] || { echo "$off: $old"; return 0; }; old=""; fi
+  [[ $old != *"install/proxmox.sh check-update"* ]] || return 0
+  { [ -z "$old" ] || echo "$old"
+    echo "# Shipli: updates from the interface. To turn this off, put a # in front of the line; if you delete it, shipli update adds it again"
+    printf '* * * * * SHIPLI_ENV=%q bash %q check-update >/dev/null 2>&1\n' "$SHIPLI_ENV" "$HOME/shipli/current/install/proxmox.sh"
+  } | crontab - || echo "$off: crontab did not accept the new line"
 }
 step() { echo "$1" > "$state/step"; printf '\n== %s  %s\n' "$(date +%H:%M)" "$1"; }
 # Notizen der VMs, in der Oberfläche von Proxmox zu sehen. Ersetzt nur leere und eigene (shipli-note), nie die des Users
@@ -503,6 +531,7 @@ detach() {
 detached() {
   exec 9> "$state/lock"
   flock -n 9 || die "an installation is already running"
+  alone || die "$busy"
   echo $$ > "$state/pid"
   echo "$1" > "$state/job"
   trap 'rc=$?; echo $rc > "$state/result"; [ $rc = 0 ] || stopped' EXIT
@@ -570,6 +599,10 @@ installed() { [ -f "$SHIPLI_ENV" ] || die "Shipli is not installed here ($SHIPLI
 
 ! running || [[ $cmd = status || $cmd = log ]] || die "an installation is running, see: shipli status"
 case $cmd in
+  check-update) installed; alone 0 || exit 0; exec "$src/install/check-update.sh" ;;
+  update-nodes | restore | add-node | add-disk) alone || die "$busy" ;;
+esac
+case $cmd in
   install)
     if [ -f "$SHIPLI_ENV" ]; then
       # eine von Hand geschriebene Konfiguration (eigener Cluster) soll der Installer nicht als seine nehmen
@@ -616,6 +649,7 @@ case $cmd in
     [ $rc = 0 ] || [ $rc = 3 ] || exit $rc
     save
     ln -sfn "$src" "$HOME/shipli/current"
+    update_cron
     "$src/infra/update-nodes.sh" --check || true
     exit $rc
     ;;

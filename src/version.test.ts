@@ -16,7 +16,8 @@ test('neuer ist, was eine höhere Nummer hat; eine Testversion kommt vor ihrem R
 
 test('Hinweis auf eine neue Version: nur bei einem Release, main fragt gar nicht', async () => {
   Object.assign(process.env, { SHIPLI_BUILD: 'v0.4.0', SHIPLI_BUILD_REPO: 'wer/shipli' });
-  assert.deepEqual(await update(async () => 'v0.4.1'), { tag: 'v0.4.1', url: 'https://github.com/wer/shipli/releases/tag/v0.4.1' });
+  assert.deepEqual(await update(async () => 'v0.4.1'), { tag: 'v0.4.1', url: 'https://github.com/wer/shipli/releases/tag/v0.4.1', small: true });
+  for (const big of ['v0.5.0', 'v1.4.0']) assert.equal((await update(async () => big))?.small, false, big);
   assert.equal(await update(async () => 'v0.4.0'), undefined);
   assert.equal(await update(async () => undefined), undefined, 'GitHub antwortet nicht');
   for (const own of ['main', '']) {

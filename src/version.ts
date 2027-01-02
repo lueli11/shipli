@@ -15,6 +15,9 @@ export function isNewer(release: string, running: string): boolean {
   return !a[4] && !!b[4];
 }
 
+/** Kleines Release (v0.5.1 -> v0.5.2)? Nur das kommt automatisch, bei einem grossen liest der Admin zuerst, was sich ändert. */
+export const isSmall = (release: string, running: string) => running.split('.').slice(0, 2).join('.') === release.split('.').slice(0, 2).join('.');
+
 let last: { at: number; tag: Promise<string | undefined> } | undefined;
 
 /** Neuestes Release auf GitHub, Testversionen zählt GitHub dort nicht mit. Ohne Antwort undefined, alle 6 h neu gefragt. */
@@ -33,10 +36,10 @@ async function latestRelease(): Promise<string | undefined> {
 }
 
 /** Die neuere Version samt Link, wenn es eine gibt. */
-export async function update(latest = latestRelease): Promise<{ tag: string; url: string } | undefined> {
+export async function update(latest = latestRelease): Promise<{ tag: string; url: string; small: boolean } | undefined> {
   const running = version();
   // main und eigene Builds haben nichts zum Vergleichen, dann auch nicht fragen
   if (!running || !parse(running)) return undefined;
   const tag = await latest();
-  return tag && isNewer(tag, running) ? { tag, url: `https://github.com/${process.env.SHIPLI_BUILD_REPO}/releases/tag/${tag}` } : undefined;
+  return tag && isNewer(tag, running) ? { tag, url: `https://github.com/${process.env.SHIPLI_BUILD_REPO}/releases/tag/${tag}`, small: isSmall(tag, running) } : undefined;
 }

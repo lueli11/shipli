@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
-import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
-import { cloneToken, githubApp } from './github.ts';
+import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, repoName, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
+import { cloneToken, findRepo, githubApp, installationToken } from './github.ts';
 import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
@@ -487,16 +488,49 @@ export async function resumePending(): Promise<void> {
 }
 
 /** Was Shipli aus dem push-Webhook von GitHub liest. */
-export type Push = { ref: string; after: string; deleted?: boolean; repository: { full_name: string; default_branch: string } };
+export type Push = { ref: string; after: string; deleted?: boolean; repository: { id?: number; full_name: string; default_branch: string } };
+
+/**
+ * Heisst das Repo eines Projekts auf GitHub inzwischen anders, trägt das den neuen Namen ein. Erkannt wird es an der Nummer:
+ * Den alten Namen kann ein fremdes Repo übernommen haben, und der Name im Webhook kann veraltet sein. Nach einer Nummer
+ * gefragt wird einmal pro Projekt (scheitert das, beim nächsten Push wieder), oder gar nicht, wenn vorher ein Push unter
+ * dem eingetragenen Namen kam.
+ */
+async function followRename(userId: number, { id, full_name }: Push['repository']): Promise<void> {
+  const url = `https://github.com/${full_name}`;
+  if (!id || !repoName(url)) return;
+  await sql`UPDATE projects SET repo_id = ${id} WHERE user_id = ${userId} AND lower(repo) = lower(${url}) AND repo_id IS DISTINCT FROM ${id}`;
+  const others = await sql<{ id: number; repo: string; known: boolean }[]>`SELECT id, repo, repo_id IS NOT NULL AS known FROM projects
+    WHERE user_id = ${userId} AND lower(repo) <> lower(${url}) AND (repo_id IS NULL OR repo_id = ${id})`;
+  const app = others.length ? await githubApp(userId) : undefined;
+  if (!app?.installation_id) return;
+  const token = await installationToken(app);
+  await Promise.all(others.map(async (p) => {
+    try {
+      const now = await findRepo(p.known ? full_name : repoName(p.repo)!, token);
+      if (now.id === id) await sql`UPDATE projects SET repo_id = ${id}, repo = ${`https://github.com/${now.full_name}`} WHERE id = ${p.id} AND user_id = ${userId}`;
+      else if (!p.known) await sql`UPDATE projects SET repo_id = ${now.id} WHERE id = ${p.id} AND user_id = ${userId}`;
+    } catch (err) {
+      console.warn(`Repo von Projekt ${p.id} nicht abgeglichen: ${(err as Error).message}`);
+    }
+  }));
+}
 
 /**
  * Push-Webhook: alle Projekte des Users (dem die App gehört) mit diesem Repo und diesem Branch neu deployen, ausser
  * gestoppte. Pro Projekt verglichen, weil zwei dasselbe Repo mit verschiedenen Branches nutzen können.
  */
-export async function startDeploysForPush(userId: number, { ref, after: sha, deleted, repository }: Push) {
+export async function startDeploysForPush(userId: number, { ref, after: sha, deleted, repository }: Push, githubMs = 5000) {
   // Tags heissen refs/tags/…
   if (deleted || !ref.startsWith('refs/heads/')) return [];
   const branch = ref.slice('refs/heads/'.length);
+  // GitHub wartet 10 s auf die Antwort; was hier länger dauert, läuft weiter und gilt für den nächsten Push
+  const unchecked = (why: string) => console.warn(`Push von ${repository.full_name}, Umbenennen nicht geprüft: ${why}`);
+  const late = await Promise.race([
+    followRename(userId, repository).catch((err) => unchecked((err as Error).message)),
+    sleep(githubMs, true, { ref: false }),
+  ]);
+  if (late) unchecked('GitHub antwortet nicht');
   const rows = await sql<(User & { project_id: number; setting: string | null })[]>`
     SELECT u.id, u.email, u.name, p.id AS project_id, p.branch AS setting FROM projects p JOIN users u ON u.id = p.user_id
     WHERE u.id = ${userId} AND lower(p.repo) = lower(${'https://github.com/' + repository.full_name})

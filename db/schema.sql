@@ -354,3 +354,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_restore_per_project ON restores (project_i
 
 -- darf Shipli den Stand eines Deploys an den Commit schreiben (Recht statuses: write)? Eine App von vor dieser Spalte hat es nicht
 ALTER TABLE github_apps ADD COLUMN IF NOT EXISTS statuses boolean NOT NULL DEFAULT false;
+
+-- Nummer des Repos bei GitHub: sie bleibt beim Umbenennen gleich, der Name nicht. NULL: noch nicht gefragt (src/projects.ts)
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS repo_id bigint;

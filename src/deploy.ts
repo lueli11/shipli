@@ -10,6 +10,7 @@ import {
   Log,
   PatchStrategy,
   type KubernetesObject,
+  type V1Deployment,
   type V1Pod,
   type V1ResourceQuotaStatus,
 } from '@kubernetes/client-node';
@@ -61,11 +62,11 @@ export type DeployInput = {
   limits: Limits; // ResourceQuota und LimitRange des Namespace
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
   replicas?: number; // 1 = einzeln (Standard), 2 oder 3 = Cluster: Pods auf verschiedenen Nodes
+  rollout?: (apply: (replicas?: number) => Promise<void>) => Promise<void>; // ruft apply auf, mit 0, wenn die App inzwischen gestoppt wurde
   build?: Build; // ohne: Railpack
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
   beforeRollout?: () => Promise<void>; // wirft, wenn der Deploy inzwischen abgebrochen oder das Projekt gelöscht ist
-  rollout?: (apply: (replicas?: number) => Promise<void>) => Promise<void>; // ruft apply auf, mit 0, wenn die App inzwischen gestoppt wurde
   database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
@@ -804,12 +805,14 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     await apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] })
       .catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
   }
-  const applyAll = async (replicas = input.replicas) => {
-    for (const obj of appManifests({ ...input, replicas }, sha, digest, surge)) await apply(objects, obj);
+  const { spec } = manifests.find((o) => o.kind === 'Deployment') as V1Deployment;
+  const applyAll = async (replicas = spec!.replicas) => {
+    spec!.replicas = replicas;
+    for (const obj of manifests) await apply(objects, obj);
   };
   await (input.rollout ? input.rollout(applyAll) : applyAll());
   const hash = envHash(input.env ?? {});
-  const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
+  const { image } = spec!.template.spec!.containers[0];
 
   const applied = Date.now();
   // die Kopien starten nacheinander

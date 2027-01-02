@@ -268,7 +268,7 @@ test('Build-Log: reisst die Verbindung ab oder bleibt sie still, geht es an ders
     let text = Buffer.alloc(0);
     const out = new Writable({ write(chunk, _enc, cb) { text = Buffer.concat([text, chunk]); cb(); } });
     try {
-      await followLog((to) => new Log(kc).log('ns', 'pod', 'build', to, { follow: true }), async () => over(n), out, 200, 5);
+      await followLog((to) => new Log(kc).log('ns', 'pod', 'build', to, { follow: true }), async () => over(n), out, 2000, 5); // 200 ms überschritt ein ausgelasteter Rechner schon mit der ersten Antwort
     } finally {
       server.closeAllConnections();
       server.close();

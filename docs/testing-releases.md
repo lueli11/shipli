@@ -41,7 +41,7 @@ Install the test version with the command from its release notes.
 3. **Use it:** deploy an app without a Dockerfile (Railpack), one with a Dockerfile, a database, a persistent folder. Push, roll back.
 4. **Backup:** set `SHIPLI_BACKUP_TARGET` to the NFS share, run `shipli update <version>`, wait for the first backup.
 5. **Restore:** write a mark into a folder and a database, back up, change the mark, and restore both in the interface. Then `shipli restore shipli-db`, then `shipli restore all` on new VMs. Look at the marks each time: a restore that reports success can still have brought back the wrong data.
-6. **Update:** from the last release to the test version. Apps have to keep running.
+6. **Update:** from the last release to the test version. Apps have to keep running. Then once more with the button under Updates, and switch off the server with the primary database in the middle of it.
 7. **Servers:** `shipli update-nodes`. Then switch off the host with the primary database and write to a database meanwhile: no confirmed row may be missing.
 8. **Walls:** `infra/isolation-test.sh`.
 

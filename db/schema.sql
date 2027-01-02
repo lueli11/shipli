@@ -355,6 +355,21 @@ CREATE TABLE IF NOT EXISTS restores (
 -- höchstens eines pro Projekt: Ordner und Datenbank halten beide dieselbe App an
 CREATE UNIQUE INDEX IF NOT EXISTS one_restore_per_project ON restores (project_id) WHERE status IN ('waiting', 'running');
 
+-- Updates von Shipli aus der Oberfläche (src/update.ts). Hier steht nur, dass jemand eines will: Version und Image wählt der
+-- Rechner mit dem Installer selbst (install/check-update.sh) und trägt ein, was er tut
+CREATE TABLE IF NOT EXISTS updates (
+  id serial PRIMARY KEY,
+  status text NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'running', 'done', 'failed')),
+  version text,                            -- NULL, bis der Rechner nachgesehen hat
+  automatic boolean NOT NULL DEFAULT false,
+  log text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  alive_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz
+);
+-- höchstens eines aufs Mal, auch bei zwei gleichzeitigen Klicks
+CREATE UNIQUE INDEX IF NOT EXISTS one_update ON updates ((true)) WHERE status IN ('waiting', 'running');
+
 -- darf Shipli den Stand eines Deploys an den Commit schreiben (Recht statuses: write)? Eine App von vor dieser Spalte hat es nicht
 ALTER TABLE github_apps ADD COLUMN IF NOT EXISTS statuses boolean NOT NULL DEFAULT false;
 

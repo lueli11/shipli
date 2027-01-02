@@ -15,6 +15,7 @@ import { setLimits } from '../src/limits.ts';
 import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
 import { isKind, startRestore } from '../src/restore.ts';
 import { usage } from '../src/metrics.ts';
+import { setAutoUpdate, startUpdate } from '../src/update.ts';
 import { sendTestAlarm } from '../src/cluster-alarm.ts';
 import { notFound } from 'next/navigation';
 import { errorText } from './error-text.ts';
@@ -56,6 +57,24 @@ export async function hideUpdateAction(form: FormData) {
   if (!admin.is_admin) notFound();
   const tag = field(form, 'tag');
   if (/^v[\w.-]{1,40}$/.test(tag)) await hideUpdate(tag);
+}
+
+export async function startUpdateAction(form: FormData) {
+  const admin = await requireUser();
+  if (!admin.is_admin) notFound();
+  try {
+    await startUpdate(admin, field(form, 'password'));
+  } catch (err) {
+    return withError('/admin/update', err, 'version');
+  }
+  redirect('/admin/update');
+}
+
+export async function setAutoUpdateAction(form: FormData) {
+  const admin = await requireUser();
+  if (!admin.is_admin) notFound();
+  await setAutoUpdate(admin, field(form, 'on') === '1');
+  refresh();
 }
 
 export async function logoutAction() {

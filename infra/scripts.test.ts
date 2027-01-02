@@ -502,6 +502,8 @@ function cluster(t: { after(fn: () => void): void }, count: 1 | 3) {
     chmodSync(join(dir, 'bin', name), 0o755);
   };
   stub('sleep', 'exit 0');
+  // nie die Crontab dieses Rechners
+  stub('crontab', `case $1 in -l) [ -e "$C/crontab-kaputt" ] && { echo "cannot open" >&2; exit 1; }; val crontab || { echo "no crontab for root" >&2; exit 1; } ;; -) cat > "$C/neu"; mv "$C/neu" "$C/crontab" ;; esac`);
   // gibt es auf macOS nicht, der Installer verlangt beide
   if (process.platform !== 'linux') for (const c of ['flock', 'setsid']) stub(c, 'exit 0');
   stub('ssh', `
@@ -532,6 +534,8 @@ esac`);
 args="$*"; node() { sed 's/.*shipli-\\([0-9]\\).*/\\1/' <<<"$args"; }
 [ "$(val api)" = weg ] && { echo "connection refused" >&2; exit 1; }
 case $args in
+  # nur mit eigener Datenbank im Test, sonst die Antworten unten
+  *"-- psql -d shipli -tAc "*[!x]*) if [ -n "$TEST_DB" ]; then exec psql -X -v ON_ERROR_STOP=1 -tAc "\${!#}" "$TEST_DB"; fi ;;&
   "get nodes"*) for f in "$C"/version.*; do n=\${f##*.}; echo "shipli-$n|$(val "ready.$n")|$(val "cordoned.$n")|$(val "version.$n")|$(val "boot.$n")|True"; done ;;
   *"get volumes.longhorn.io"*kubernetesStatus*)
     # heals: nach so vielen Abfragen ist das Volume wieder gesund
@@ -570,6 +574,9 @@ case $args in
 esac`);
   stub('curl', `
 case "$*" in
+  *releases/latest*) echo "{\\"tag_name\\": \\"$(val latest)\\"}" ;;
+  *codeload*) log "download \${!#}"; cat "$C/release.tgz" ;;
+  *ghcr.io/*) [ ! -e "$C/kein-image" ] || exit 22 ;;&
   *ghcr.io/token*) echo '{"token":"x"}' ;;
   *ghcr.io/v2/*) t=\${!#}; printf 'docker-content-digest: sha256:%s\\r\\n' "\${t##*/}" ;;
   *:30500*) echo -n 401 ;;
@@ -794,6 +801,165 @@ describe('Updates', { concurrency: 4 }, () => {
     assert.match(r.out, /running and answers, but the last step failed/);
     assert.equal(c.get('image'), 'ghcr.io/lueli11/shipli@sha256:v2');
     assert.match(readFileSync(c.config, 'utf8'), /^SHIPLI_VERSION=v2$/m);
+  });
+
+  test('update: trägt den Cron für die Oberfläche ein, lässt alles andere stehen, und auskommentiert bleibt auskommentiert', async (t) => {
+    const c = release(t);
+    await c.update('v2');
+    const line = new RegExp(`^\\* \\* \\* \\* \\* SHIPLI_ENV=${c.config} bash ${c.dir}/home/shipli/current/install/proxmox\\.sh check-update >/dev/null 2>&1$`, 'm');
+    assert.match(c.get('crontab'), line);
+    for (const before of ['0 3 * * * backup', `0 3 * * * backup\n#* * * * * bash /root/shipli/current/install/proxmox.sh check-update`]) {
+      c.set('crontab', `${before}\n`);
+      await c.update('v2');
+      await c.update('v2');
+      const now = c.get('crontab');
+      assert.ok(now.startsWith(before), now);
+      assert.equal(now.match(/check-update/g)!.length, 1);
+    }
+    // nicht lesbar heisst nicht leer
+    c.set('crontab', '0 3 * * * backup\n');
+    c.set('crontab-kaputt', '1');
+    const r = await c.update('v2');
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.out, /update button in the interface stays off: cannot open/);
+    assert.equal(c.get('crontab'), '0 3 * * * backup');
+  });
+});
+
+// Updates aus der Oberfläche, mit einer eigenen Datenbank in einem echten Postgres: updates gibt es nur einmal pro Shipli
+const ownDb = !pg ? 'DATABASE_URL fehlt' : psql(pg, 'SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname = current_user').stdout?.trim() !== 't' && 'psql fehlt oder darf keine Datenbank anlegen';
+let orders = 0;
+function ordered(t: { after(fn: () => void): void }, running = 'v0.5.1', latest = 'v0.5.2') {
+  const name = `shipli_updates_${process.pid}_${orders++}`;
+  assert.equal(psql(pg!, `CREATE DATABASE ${name}`).stderr, '');
+  const url = Object.assign(new URL(pg!), { pathname: `/${name}` }).href;
+  t.after(() => { psql(pg!, `DROP DATABASE ${name} WITH (FORCE)`); });
+  assert.equal(spawnSync('psql', ['-X', '-q', '-v', 'ON_ERROR_STOP=1', '-f', 'db/schema.sql', url], { encoding: 'utf8' }).status, 0);
+  const c = release(t);
+  c.set('latest', latest);
+  // ohne Pause fragte die Meldung des Stands die Datenbank pausenlos
+  writeFileSync(join(c.dir, 'bin/sleep'), '#!/bin/bash\nexec /bin/sleep 0.3\n');
+  // das Release ist der Stand hier
+  assert.equal(spawnSync('tar', ['-czf', join(c.dir, 'cluster/release.tgz'), '--transform', 's,^,shipli/,', 'install', 'infra', 'deploy']).status, 0);
+  const q = (sql: string) => { const r = psql(url, sql); assert.equal(r.stderr, ''); return r.stdout.trim(); };
+  const setVersion = (v: string) => writeFileSync(c.config, readFileSync(c.config, 'utf8').replace(/^SHIPLI_VERSION=.*$/m, `SHIPLI_VERSION=${v}`));
+  setVersion(running);
+  return { ...c, q, setVersion, version: () => /^SHIPLI_VERSION=(.*)$/m.exec(readFileSync(c.config, 'utf8'))![1],
+    order: () => q('INSERT INTO updates DEFAULT VALUES'), last: () => q('SELECT status, version, automatic FROM updates ORDER BY id DESC LIMIT 1'), log: () => q('SELECT log FROM updates ORDER BY id DESC LIMIT 1'),
+    check: () => c.go('install/proxmox.sh', ['check-update'], { TEST_DB: url }) };
+}
+
+describe('Updates aus der Oberfläche', { concurrency: 4, skip: ownDb || (process.platform !== 'linux' && 'braucht GNU tar und flock') }, () => {
+  test('ohne Auftrag meldet sich der Rechner nur, mit einem läuft derselbe Weg wie bei shipli update', async (t) => {
+    const c = ordered(t);
+    assert.deepEqual((await c.check()).steps, []);
+    assert.equal(c.q("SELECT (value #>> '{}')::timestamptz > now() - interval '1 minute' FROM settings WHERE key = 'updater'"), 't');
+
+    // eine Version im Auftrag zählt nicht, die sagt GitHub
+    c.q("INSERT INTO updates (version) VALUES ('v0.5.9')");
+    const r = await c.check();
+    assert.equal(r.status, 0, r.out);
+    assert.deepEqual(r.steps, ['download https://codeload.github.com/lueli11/shipli/tar.gz/v0.5.2', 'pg_dump', 'snapshot 1', 'manifests 1', 'apply ghcr.io/lueli11/shipli@sha256:v0.5.2']);
+    assert.equal(c.last(), 'done|v0.5.2|f');
+    assert.equal(c.version(), 'v0.5.2');
+    assert.match(c.log(), /Saving the Shipli database and etcd …[\s\S]*Shipli is running with ghcr/);
+    assert.equal(c.q('SELECT count(*) FROM updates WHERE finished_at IS NULL'), '0');
+    assert.deepEqual((await c.check()).steps, [], 'nur einmal');
+  });
+
+  test('ein grosses Release geht mit dem Knopf auch', async (t) => {
+    const c = ordered(t, 'v0.5.1', 'v0.6.0');
+    c.order();
+    await c.check();
+    assert.equal(c.last(), 'done|v0.6.0|f');
+  });
+
+  test('nur neuere, offizielle Releases, und erst wenn ihr Image da ist', async (t) => {
+    const c = ordered(t);
+    for (const [running, latest, why] of [
+      ['v0.5.2', 'v0.5.2', /not newer/], ['v0.5.10', 'v0.5.9', /not newer/], ['main', 'v0.5.2', /not newer/], ['v0.5.1', 'v0.6.0-rc.1', /did not say/],
+      ['v0.5.1', "v0.5.2'; DROP TABLE updates; --", /did not say/], ['v0.5.1', '../v0.5.2', /did not say/], ['v0.5.1', '', /did not say/],
+    ] as const) {
+      c.setVersion(running);
+      c.set('latest', latest);
+      c.order();
+      const r = await c.check();
+      assert.deepEqual(r.steps, [], `${running} -> ${latest}`);
+      assert.equal(c.last(), 'failed||f', `${running} -> ${latest}`);
+      assert.match(c.log(), why);
+      assert.equal(c.version(), running);
+    }
+    c.setVersion('v0.5.2-rc.1');
+    c.set('latest', 'v0.5.2');
+    c.set('kein-image', '1');
+    c.order();
+    assert.deepEqual((await c.check()).steps, []);
+    assert.match(c.log(), /image of v0\.5\.2 is not there yet/);
+    rmSync(join(c.dir, 'cluster/kein-image'));
+    c.order();
+    await c.check();
+    assert.equal(c.last(), 'done|v0.5.2|f', 'eine Testversion ist älter als ihr Release');
+  });
+
+  test('scheitert das Update, steht der Grund da, und die Konfiguration bleibt', async (t) => {
+    const c = ordered(t);
+    c.set('fail', 'pg_dump');
+    c.order();
+    await c.check();
+    assert.equal(c.last(), 'failed|v0.5.2|f');
+    assert.equal(c.q("SELECT (value #>> '{}')::timestamptz >= finished_at FROM settings, updates WHERE key = 'updater'"), 't', 'auch nach einem langen Update geht der Knopf gleich wieder');
+    assert.match(c.log(), /nothing was changed/);
+    assert.equal(c.version(), 'v0.5.1');
+  });
+
+  test('automatisch: nur eingeschaltet, nur kleine Releases, höchstens einmal pro Stunde und jedes nur einmal', async (t) => {
+    const c = ordered(t, 'v0.5.1', 'v0.6.0');
+    const again = () => rmSync(join(c.dir, 'config/update-checked'), { force: true });
+    await c.check();
+    assert.ok(!existsSync(join(c.dir, 'config/update-checked')), 'ausgeschaltet fragt es GitHub nicht');
+    c.q("INSERT INTO settings (key, value) VALUES ('auto-update', 'true')");
+    await c.check();
+    assert.equal(c.last(), '', 'ein grosses nie');
+    c.set('latest', 'v0.5.2');
+    await c.check();
+    assert.equal(c.last(), '', 'erst nach einer Stunde wieder');
+    again();
+    c.set('fail', 'pg_dump');
+    await c.check();
+    assert.equal(c.last(), 'failed|v0.5.2|t');
+    again();
+    c.set('fail', '');
+    assert.deepEqual((await c.check()).steps, [], 'ein gescheitertes nicht jede Stunde wieder');
+    again();
+    c.set('latest', 'v0.5.3');
+    await c.check();
+    assert.equal(c.last(), 'done|v0.5.3|t');
+    assert.equal(c.version(), 'v0.5.3');
+  });
+
+  test('abgebrochene und liegen gebliebene Aufträge enden, statt den Knopf zu sperren oder später zu überraschen', async (t) => {
+    const c = ordered(t);
+    c.q("INSERT INTO updates (status, log) VALUES ('running', 'bis hier')");
+    assert.deepEqual((await c.check()).steps, []);
+    assert.equal(c.last(), 'failed||f');
+    assert.match(c.log(), /^bis hier\nInterrupted/);
+    c.q("INSERT INTO updates (created_at) VALUES (now() - interval '16 minutes')");
+    assert.deepEqual((await c.check()).steps, []);
+    assert.match(c.log(), /Nobody picked this up/);
+  });
+
+  test('nie zwei gleichzeitig: check-update lässt den Auftrag liegen, shipli update wartet kurz', async (t) => {
+    const c = ordered(t);
+    c.order();
+    const holder = spawn('bash', ['-c', `exec 8> "${join(c.dir, 'config/busy.lock')}"; flock 8; echo ok; read -r _`], { stdio: ['pipe', 'pipe', 'inherit'] });
+    await once(holder.stdout!, 'data');
+    assert.deepEqual((await c.check()).steps, []);
+    assert.equal(c.last(), 'waiting||f');
+    const manual = c.update('v2');
+    const first = await Promise.race([manual.then(() => 'fertig'), new Promise((r) => setTimeout(() => r('wartet'), 1500))]);
+    assert.equal(first, 'wartet');
+    holder.stdin!.end('\n');
+    assert.equal((await manual).status, 0);
   });
 });
 

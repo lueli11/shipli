@@ -1,7 +1,6 @@
 import { Suspense } from 'react';
 import { update, version } from '../src/version.ts';
 import { hideUpdateAction } from './actions.ts';
-import { CopyButton } from './copy-button.tsx';
 import { getT } from './i18n.ts';
 import { Submit } from './submit.tsx';
 import { hiddenUpdate } from './update-cookie.ts';
@@ -9,7 +8,7 @@ import { hiddenUpdate } from './update-cookie.ts';
 async function Update() {
   const [t, next] = [await getT(), await update()];
   if (!next) return null;
-  return <> · <a className="link" href={next.url} target="_blank" rel="noopener">{t('{0} ist da', next.tag)}</a> {t('(auf dem Server „shipli update“ ausführen)')}</>;
+  return <> · <a className="link" href="/admin/update">{t('{0} ist da', next.tag)}</a></>;
 }
 
 /** Laufende Version in der Fusszeile, für Admins mit Hinweis auf eine neuere. */
@@ -30,10 +29,8 @@ async function Notice() {
   return (
     <section className="notice-ok mb-3 grid gap-2" aria-label={t('Neue Version')}>
       <p><span className="font-bold">{t('Shipli {0} ist da', next.tag)}</span> {t('(du hast {0})', version()!)} · <a className="link" href={next.url} target="_blank" rel="noopener">{t('Was ist neu?')}</a></p>
-      <p className="text-sm">{t('Auf dem Rechner ausführen, auf dem du Shipli installiert hast. Es sichert zuerst die Datenbank und geht zurück, wenn die neue Version nicht startet.')}</p>
       <div className="flex flex-wrap items-center gap-2">
-        <code className="log min-w-0 flex-1 py-2">shipli update</code>
-        <CopyButton text="shipli update" />
+        <a className="btn btn-sm" href="/admin/update">{t('Zum Update')}</a>
         <form action={hideUpdateAction}>
           <input type="hidden" name="tag" value={next.tag} />
           <Submit className="btn btn-sm" busy={t('Speichert …')}>{t('Ausblenden')}</Submit>

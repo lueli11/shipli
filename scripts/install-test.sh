@@ -171,6 +171,20 @@ ok "Daten sind noch da"
 deploy "$project"
 answers "$app"
 
+title "Update aus der Oberfläche"
+# Läuft Cron hier, nimmt vielleicht er den Auftrag, sonst der Aufruf von Hand. Ausgerollt wird dabei nichts: geprüft wird main, das niemand vergleicht,
+# oder eine Testversion, und die ist neuer als das letzte Release
+crontab -l | grep -q 'install/proxmox.sh check-update' || fail "der Eintrag in der Crontab fehlt"
+ours() { psql_in shipli-system shipli-db shipli "$1"; }
+ours "INSERT INTO updates DEFAULT VALUES"
+shipli check-update || true
+for _ in {1..24}; do [ "$(ours "SELECT count(*) FROM updates WHERE finished_at IS NULL")" = 0 ] && break; sleep 5; done
+[ "$(ours "SELECT (value #>> '{}')::timestamptz > now() - interval '5 minutes' FROM settings WHERE key = 'updater'")" = t ] || fail "der Rechner hat sich nicht gemeldet"
+case $(ours "SELECT status || ' ' || log FROM updates ORDER BY id DESC LIMIT 1") in
+  failed*"not newer"*) ok "der Auftrag kam an, und $new ist schon das Neueste" ;;
+  *) fail "Auftrag: $(ours "SELECT status, version, log FROM updates ORDER BY id DESC LIMIT 1")" ;;
+esac
+
 title "Backup und Zurückholen"
 k -n longhorn-system create job --from=cronjob/stuendlich installtest </dev/null
 k -n longhorn-system wait job/installtest --for=condition=Complete --timeout=900s </dev/null

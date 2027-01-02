@@ -897,6 +897,8 @@ export const EN: Record<string, string> = {
   'Der Link ist ungültig': 'The link is not valid',
   'Mails': 'Mails',
   'Shipli mailt dir, wenn ein Deploy scheitert, eine App immer wieder abstürzt, ein Ordner oder eine Datenbank fast voll ist oder ein Zertifikat nicht erneuert wird.': 'Shipli mails you when a deployment fails, an app keeps crashing, a folder or a database is almost full or a certificate is not renewed.',
+  'Auf diesem Shipli ist noch kein Mailserver eingerichtet. Ob ein Deploy scheitert, eine App abstürzt oder ein Ordner voll wird, siehst du nur hier.': 'This Shipli has no mail server yet. You only see here whether a deployment fails, an app crashes or a folder fills up.',
+  'Mailserver einrichten': 'Set up a mail server',
   'Ausgeschaltet. Ob ein Deploy scheitert, eine App abstürzt oder ein Ordner voll wird, siehst du nur noch hier.': 'Turned off. You only see here whether a deployment fails, an app crashes or a folder fills up.',
   'Ausschalten': 'Turn off',
   'Einschalten': 'Turn on',

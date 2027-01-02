@@ -201,6 +201,14 @@ test('die Karten gleiten nur beim ersten Besuch herein, nicht nach einem Klick i
   }
 });
 
+test('Konto: ohne Mailserver steht das dort, der Weg zum Einrichten nur für Admins', async () => {
+  for (const [who, link] of [[anna, false], [admin, true]] as const) {
+    const html = await (await get('/konto', who)).text();
+    assert.match(html, /noch kein Mailserver eingerichtet/);
+    assert.equal(html.includes('Mailserver einrichten'), link);
+  }
+});
+
 test('Admin-Seiten gibt es für andere User nicht', async () => {
   for (const page of pages.filter((p) => p.startsWith('/admin'))) assert.equal((await get(page, anna)).status, 404, page);
   assert.equal((await get('/api/metrics/nodes', anna)).status, 404);

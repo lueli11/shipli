@@ -81,9 +81,9 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
         <TokenForm url={process.env.SHIPLI_APP_URL ?? 'http://localhost:3000'} />
       </section>
 
-      {mailReady() && (
-        <section {...card(4)} id="mails">
-          <h2 className="label mb-1">{t('Mails')}</h2>
+      <section {...card(4)} id="mails">
+        <h2 className="label mb-1">{t('Mails')}</h2>
+        {mailReady() ? (
           <form action={setMailsAction} className="flex flex-wrap items-center gap-x-4 gap-y-3 text-sm">
             <p className="min-w-60 flex-1 text-muted">
               {user.mails ? t('Shipli mailt dir, wenn ein Deploy scheitert, eine App immer wieder abstürzt, ein Ordner oder eine Datenbank fast voll ist oder ein Zertifikat nicht erneuert wird.') : t('Ausgeschaltet. Ob ein Deploy scheitert, eine App abstürzt oder ein Ordner voll wird, siehst du nur noch hier.')}
@@ -91,8 +91,13 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
             <input type="hidden" name="on" value={user.mails ? '' : '1'} />
             <Submit className="btn btn-sm" busy={t('Speichert …')}>{user.mails ? t('Ausschalten') : t('Einschalten')}</Submit>
           </form>
-        </section>
-      )}
+        ) : (
+          <p className="text-sm text-muted">
+            {t('Auf diesem Shipli ist noch kein Mailserver eingerichtet. Ob ein Deploy scheitert, eine App abstürzt oder ein Ordner voll wird, siehst du nur hier.')}
+            {user.is_admin && <> <a className="link" href="https://github.com/lueli11/shipli#mail" target="_blank" rel="noopener">{t('Mailserver einrichten')}</a></>}
+          </p>
+        )}
+      </section>
 
       <section {...card(5)}>
         <h2 className="label mb-1">{t('Konto löschen')}</h2>

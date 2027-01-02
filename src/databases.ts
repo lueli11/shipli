@@ -193,17 +193,20 @@ export async function checkCopies(user: User, project: Copies, database: boolean
   return true;
 }
 
+export async function scaleDatabase(user: User, project: string, instances: number): Promise<void> {
+  // in einem Patch: mit einer Instanz lehnt CNPG synchronous ab
+  const patch = { apiVersion: 'postgresql.cnpg.io/v1', kind: 'Cluster', metadata: { name: dbOf(project), namespace: namespaceOf(user.name) }, spec: { instances, postgresql: { synchronous: null, ...synchronous(instances) } } };
+  await KubernetesObjectApi.makeApiClient(kube()).patch(patch as KubernetesObject, undefined, undefined, 'shipli', undefined, PatchStrategy.MergePatch).catch((err) => {
+    throw (err as { code?: number }).code === 404 ? new Error('Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen') : err;
+  });
+}
+
 /** Bringt den Cluster auf project.replicas, ohne neuen Build: zuerst die Datenbank, dann die App. Wiederholen schadet nicht. */
 export async function scaleCopies(user: User, project: Copies, database: boolean): Promise<void> {
   const objects = KubernetesObjectApi.makeApiClient(kube());
   // die Quota im Cluster kann noch von einer älteren Version sein, mit weniger Pods
   if (project.replicas > 1) for (const obj of namespaceManifests(user.name, await getLimits(user.id))) await apply(objects, obj);
-  if (database) {
-    const instances = dbInstances(project.replicas);
-    // in einem Patch: mit einer Instanz lehnt CNPG synchronous ab
-    const patch = { apiVersion: 'postgresql.cnpg.io/v1', kind: 'Cluster', metadata: { name: dbOf(project.name), namespace: namespaceOf(user.name) }, spec: { instances, postgresql: { synchronous: null, ...synchronous(instances) } } };
-    await objects.patch(patch as KubernetesObject, undefined, undefined, 'shipli', undefined, PatchStrategy.MergePatch);
-  }
+  if (database) await scaleDatabase(user, project.name, dbInstances(project.replicas));
   if (project.url) await scaleApp(user.name, project.name, project.stopped ? 0 : project.replicas);
 }
 

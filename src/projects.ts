@@ -9,7 +9,7 @@ import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
-import { allocatedMib, checkCopies, dbInstances, getDatabase, refreshDbPolicy, scaleCopies } from './databases.ts';
+import { allocatedMib, checkCopies, dbInstances, getDatabase, refreshDbPolicy, scaleCopies, scaleDatabase } from './databases.ts';
 import { mailFailedDeploy } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
 import { refuseRestoring } from './restore-lock.ts';
@@ -420,7 +420,15 @@ export async function setReplicas(user: User, projectId: number, replicas: numbe
   validateReplicas(replicas);
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
-  const started = await checkCopies(user, project, !!(await getDatabase(user.id, projectId)), replicas);
+  const refuseFolder = (mib: number | null) => { if (replicas > 1 && mib) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht'); };
+  refuseFolder(project.volume_mib);
+  const hadDatabase = !!(await getDatabase(user.id, projectId));
+  const started = await checkCopies(user, project, hadDatabase, replicas);
+  // zuerst im Cluster, dann speichern: sonst liefe die zweite Instanz bei einem Fehler weiter, ohne dass ihr Platz noch zählt
+  if (hadDatabase && dbInstances(replicas) === 1) {
+    await refuseBuilding(sql, user.id, projectId);
+    await scaleDatabase(user, project.name, 1);
+  }
   // Kubernetes davor und danach, nie darin: bleibt die API stumm, hielte die Sperre minutenlang das ganze Konto und eine Verbindung fest
   const database = await sql.begin(async (tx) => {
     // FOR UPDATE: users wie in setVolume (Grenze, Ordner), projects gegen einen Deploy, der gerade beginnt
@@ -430,8 +438,9 @@ export async function setReplicas(user: User, projectId: number, replicas: numbe
       WHERE p.id = ${projectId} AND p.user_id = ${user.id} FOR UPDATE OF p`;
     if (!u || !p) throw new Error('Projekt nicht gefunden');
     await refuseBuilding(tx, user.id, projectId);
-    if (replicas > 1 && p.volume_mib) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht');
+    refuseFolder(p.volume_mib);
     const more = (p.size_mib ?? 0) * (dbInstances(replicas) - dbInstances(p.replicas));
+    if (more < 0 && !hadDatabase) throw new Error('Die Datenbank wird gerade angelegt oder gelöscht, gleich nochmals versuchen');
     if (more > 0 && u.used + more > u.limit) throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.used)}; im Cluster-Modus zählt die Datenbank doppelt (${gb(p.size_mib! * 2)}). Frag den Admin nach mehr.`);
     await tx`UPDATE projects SET replicas = ${replicas} WHERE id = ${projectId} AND user_id = ${user.id}`;
     return !!p.size_mib;

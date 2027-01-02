@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { KubeConfig, type V1Job } from '@kubernetes/client-node';
 import { acceptInvite, createApiToken, createInvite, createSession, login, resetPassword, setMails, setUserLang, unsubscribe, userByApiToken, userBySession, type User } from './auth.ts';
-import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback } from './projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, listProjects, maybeTargets, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, failStaleDeploys, rollbackTargets, startDeploy, startDeploysForPush, startPending, startRestart, startRollback } from './projects.ts';
 import { countLostUploads, registryRoom } from './limits.ts';
 import { watchCrashes } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
@@ -948,7 +948,8 @@ test('Kopien ändern: App und Datenbank ohne neuen Build, höchstens zwei Instan
   try {
     for (const [n, spec] of [[3, two], [2, two], [1, one]] as const) {
       await setReplicas(u, id, n);
-      assert.deepEqual([await saved(), pods.get('kopien'), patches()], [n, n, change(spec)]);
+      // auf eine Instanz geht es vor dem Speichern und danach nochmals, falls jemand dazwischenkam
+      assert.deepEqual([await saved(), pods.get('kopien'), patches()], [n, n, n === 1 ? [...change(spec), ...change(spec)] : change(spec)]);
     }
     assert.equal(jobs, before, 'kein Build');
     for (const bad of [0, 4, 1.5, NaN]) await assert.rejects(setReplicas(u, id, bad), /Kopien/);
@@ -965,10 +966,10 @@ test('Kopien ändern: App und Datenbank ohne neuen Build, höchstens zwei Instan
     await refused(/Für 3 Kopien reicht dein RAM nicht/);
     await sql`UPDATE users SET memory_limit = 2048 WHERE id = ${u.id}`;
     await sql`UPDATE projects SET volume_path = '/app/data', volume_mib = 100 WHERE id = ${id}`;
+    namespaces.add('kopien-data');
     await refused(/Ein dauerhafter Ordner/);
     // entfernt, aber noch nicht deployt: der Pod hält ihn noch
     await sql`UPDATE projects SET volume_path = NULL, volume_mib = NULL WHERE id = ${id}`;
-    namespaces.add('kopien-data');
     await refused(/hängt noch an der App/);
     namespaces.delete('kopien-data');
     const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${id}) RETURNING id`;
@@ -994,8 +995,13 @@ test('Kopien ändern, während die Kubernetes-API stumm bleibt: nichts ist gespe
   await deployed(u, id, 'd');
   const now = async () => [(await getProject(u.id, id))!.replicas, pods.get('stumm3')];
   let onScale: (() => Promise<unknown>) | undefined;
+  let onInstances: (() => Promise<number>) | undefined;
+  let onQuota: (() => Promise<void>) | undefined;
   const slow = createServer(async (req, res) => {
     if (req.method === 'PATCH' && req.url!.includes('/deployments/')) await onScale?.();
+    if (req.url!.includes('/resourcequotas/')) await onQuota?.();
+    const code = req.method === 'PATCH' && req.url!.includes('/clusters/') && await onInstances?.();
+    if (code) return void res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify({ kind: 'Status', code }));
     await cluster(req, res);
   });
   await new Promise<void>((r) => slow.listen(0, '127.0.0.1', r));
@@ -1021,6 +1027,32 @@ test('Kopien ändern, während die Kubernetes-API stumm bleibt: nichts ist gespe
     onScale = () => (onScale = undefined, setStopped(u, id, true));
     await setReplicas(u, id, 2);
     assert.deepEqual(await now(), [2, 0]);
+
+    // solange die zweite Instanz der Datenbank läuft, zählt sie auch: sonst bekäme ein anderer Ordner ihren Platz
+    await sql`UPDATE users SET volume_limit = 1024, max_projects = 2 WHERE id = ${u.id}`;
+    await sql`INSERT INTO project_databases (project_id, size_mib) VALUES (${id}, 512)`;
+    const other = await createProject(u, 'stumm3b', 'https://github.com/lueli11/webseite');
+    for (const [code, why] of [[500, /500/], [404, /gerade angelegt oder gelöscht/]] as const) {
+      onInstances = async () => code;
+      await assert.rejects(setReplicas(u, id, 1), why);
+      assert.equal((await now())[0], 2);
+      await assert.rejects(setVolume(u.id, other, '/app/data', 512), /frei sind noch 0 GB/);
+    }
+    // läuft ein Build, kommt es gar nicht bis zur Datenbank (die antwortet noch mit 404)
+    const [d] = await sql<{ id: number }[]>`INSERT INTO deployments (project_id) VALUES (${id}) RETURNING id`;
+    await assert.rejects(setReplicas(u, id, 1), /läuft noch ein Build/);
+    await sql`DELETE FROM deployments WHERE id = ${d.id}`;
+    onInstances = undefined;
+    await setReplicas(u, id, 1);
+    await setVolume(u.id, other, '/app/data', 512);
+
+    // die Datenbank kam erst nach dem Nachschauen dazu: ihre Instanzen sind noch nicht gesenkt
+    await sql`DELETE FROM project_databases WHERE project_id = ${id}`;
+    await setReplicas(u, id, 2);
+    await sql`UPDATE users SET volume_limit = 2048 WHERE id = ${u.id}`;
+    onQuota = async () => void await sql`INSERT INTO project_databases (project_id, size_mib) VALUES (${id}, 512)`;
+    await assert.rejects(setReplicas(u, id, 1), /gerade angelegt oder gelöscht/);
+    assert.equal((await now())[0], 2);
   } finally {
     process.env.KUBECONFIG = config;
     namespaces.delete('shipli-default');

@@ -27,7 +27,7 @@ const sha = 'f'.repeat(40);
 const kinds: Record<string, string> = {
   Namespace: 'namespaces', ResourceQuota: 'resourcequotas', LimitRange: 'limitranges', Secret: 'secrets', Service: 'services',
   PersistentVolumeClaim: 'persistentvolumeclaims', NetworkPolicy: 'networkpolicies', Deployment: 'deployments',
-  IngressRoute: 'ingressroutes', Cluster: 'clusters',
+  IngressRoute: 'ingressroutes', Middleware: 'middlewares', Certificate: 'certificates', Cluster: 'clusters',
 };
 let buildLog: (res: ServerResponse) => void | Promise<void> = (res) => void res.end('gebaut\n');
 let onDelete: (() => Promise<void>) | undefined;

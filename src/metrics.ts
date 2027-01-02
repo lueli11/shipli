@@ -185,6 +185,8 @@ export function startCollector(): void {
     // nicht abwarten: ein hängender Mailserver soll die Messung nicht anhalten
     void watchBackups(kc);
     void watchCluster(kc, db);
+    const { watchAppHttps } = await import('./app-https.ts');
+    void watchAppHttps(kc, db);
     // dynamisch: projects.ts hängt über deploy.ts an dieser Datei
     const { failStaleDeploys, resumePending } = await import('./projects.ts');
     const { watchCrashes } = await import('./alarm.ts');

@@ -2,10 +2,12 @@ import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'no
 import { BlockList, isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type { TransactionSql } from 'postgres';
+import { seal, totpAt, unseal } from './crypt.ts';
 import { sql } from './db.ts';
 import { validateName } from './deploy.ts';
 import type { Lang } from './i18n.ts';
 import { validateLimits, type Limits } from './limits.ts';
+import { base32, isTotpSecret, totpStep } from './totp.ts';
 
 const scrypt = promisify(scryptCb) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
 const sha256 = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -27,17 +29,27 @@ export async function verifyPassword(password: string, stored: string): Promise<
   return timingSafeEqual(await scrypt(password, Buffer.from(salt, 'base64'), expected.length), expected);
 }
 
-// nur gehashte Tokens in der DB: ein Dump der Datenbank öffnet keine Sessions
+// Braucht der User u einen zweiten Faktor? Wenn er einen hat, und als Admin auch, wenn er für Admins Pflicht ist
+const needsSecondFactor = () => sql`(EXISTS (SELECT 1 FROM second_factors WHERE user_id = u.id)
+  OR u.is_admin AND EXISTS (SELECT 1 FROM settings WHERE key = 'admin-second-factor' AND value = 'true'))`;
+
+/**
+ * Nach dem richtigen Passwort oder einem Link. Ist ein zweiter Faktor nötig, gilt die Session noch nicht: bis dahin kennt
+ * sie nur pendingLogin, und nach 10 Minuten ist sie weg.
+ * Nur gehashte Tokens in der DB: ein Dump der Datenbank öffnet keine Sessions.
+ */
 export async function createSession(userId: number): Promise<string> {
   const token = newToken();
-  await sql`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (${sha256(token)}, ${userId}, now() + interval '30 days')`;
+  await sql`INSERT INTO sessions (token_hash, user_id, expires_at)
+    SELECT ${sha256(token)}, u.id, now() + CASE WHEN ${needsSecondFactor()} THEN interval '10 minutes' ELSE interval '30 days' END FROM users u WHERE u.id = ${userId}`;
   return token;
 }
 
+/** Die einzige Tür: hier fällt auch durch, was ein älteres Shipli nur mit dem Passwort geöffnet hat (Zurückrollen). */
 export async function userBySession(token: string): Promise<User | undefined> {
   const [user] = await sql<User[]>`
     SELECT u.id, u.email, u.name, u.is_admin, u.lang, u.mails FROM sessions s JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ${sha256(token)} AND s.expires_at > now() AND u.suspended_at IS NULL`;
+    WHERE s.token_hash = ${sha256(token)} AND s.expires_at > now() AND u.suspended_at IS NULL AND (s.second_factor OR NOT ${needsSecondFactor()})`;
   return user;
 }
 
@@ -145,18 +157,23 @@ async function checkLogin(email: string, password: string): Promise<string | und
   return createSession(user.id);
 }
 
-/** Prüft das Passwort eines eingeloggten Users. Eigene Sperre, damit niemand ohne Session sie auslösen kann. */
-export async function checkPassword(user: User, password: string): Promise<void> {
+/**
+ * Prüft das Passwort eines eingeloggten Users und, wenn er einen zweiten Faktor hat, auch den Code. code null: das Passwort
+ * reicht. Eigene Sperre, damit niemand ohne Session sie auslösen kann.
+ */
+export async function checkPassword(user: User, password: string, code: string | null): Promise<void> {
   const undo = await countAttempt([[`user:${user.id}`, MAX_FAILURES]], Date.now());
   if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
   const [row] = await sql<{ password_hash: string }[]>`SELECT password_hash FROM users WHERE id = ${user.id}`;
   if (!row || !(await verifyPassword(password, row.password_hash))) throw new Error('Passwort ist falsch');
   await undo();
+  if (code !== null && (await secondFactor(user.id)).on) await checkCode(user.id, code);
 }
 
 export async function changePassword(user: User, current: string, next: string, keepSession: string): Promise<void> {
   if (next.length < MIN_PASSWORD) throw new Error(`Neues Passwort braucht mindestens ${MIN_PASSWORD} Zeichen`);
-  await checkPassword(user, current);
+  // ohne Code: wer das Passwort kennt, kann die Codes aussperren (checkCode), und genau dann muss ein neues her
+  await checkPassword(user, current, null);
   const hash = await hashPassword(next);
   await sql.begin((tx) => replacePassword(tx, user.id, hash, keepSession));
 }
@@ -170,6 +187,138 @@ async function replacePassword(tx: TransactionSql, userId: number, hash: string,
   await tx`DELETE FROM sessions WHERE user_id = ${userId} ${keepSession ? tx`AND token_hash <> ${sha256(keepSession)}` : tx``}`;
   await tx`UPDATE api_tokens SET revoked_at = now() WHERE user_id = ${userId} AND revoked_at IS NULL`;
   await tx`DELETE FROM password_resets WHERE user_id = ${userId}`;
+}
+
+// --- Zweiter Faktor -----------------------------------------------------------
+
+// pro User, egal von wo: an dieser Stelle steht nur, wer das Passwort schon kennt
+const MAX_CODE_FAILURES = 5;
+const RECOVERY_CODES = 10;
+
+export async function secondFactor(userId: number): Promise<{ on: boolean; codes: number }> {
+  const [row] = await sql<{ codes: number }[]>`
+    SELECT (SELECT count(*)::int FROM recovery_codes WHERE user_id = f.user_id) AS codes FROM second_factors f WHERE user_id = ${userId}`;
+  return { on: !!row, codes: row?.codes ?? 0 };
+}
+
+/** Prüft und verbraucht einen Code aus der App oder einen Wiederherstellungscode. Ohne zweiten Faktor ist jeder falsch. */
+async function checkCode(userId: number, code: string, now = Date.now()): Promise<void> {
+  code = code.replace(/[\s-]/g, '').toUpperCase();
+  if (!code) throw new Error('Gib den Code aus deiner App ein');
+  const undo = await countAttempt([[`code:${userId}`, MAX_CODE_FAILURES]], now);
+  if (!undo) throw new Error('Zu viele Fehlversuche, warte 15 Minuten');
+  if (!(await useCode(userId, code, now))) throw new Error('Der Code ist falsch oder schon benutzt. Nimm den nächsten aus der App.');
+  await undo();
+}
+
+// ändern statt lesen: von zwei gleichzeitigen Anfragen mit demselben Code trifft nur eine die Zeile
+async function useCode(userId: number, code: string, now: number): Promise<boolean> {
+  if (code.length !== 6) return (await sql`DELETE FROM recovery_codes WHERE user_id = ${userId} AND code_hash = ${sha256(code)}`).count === 1;
+  const [f] = await sql<{ secret: string }[]>`SELECT secret FROM second_factors WHERE user_id = ${userId}`;
+  const step = f && totpStep(unseal(f.secret, totpAt(userId)), code, now);
+  return step !== undefined && (await sql`UPDATE second_factors SET last_step = ${step} WHERE user_id = ${userId} AND last_step < ${step}`).count === 1;
+}
+
+/** Passwort stimmt, zweiter Faktor fehlt noch. on false: er muss ihn jetzt einrichten (Pflicht für Admins). */
+export async function pendingLogin(session: string): Promise<{ id: number; name: string; on: boolean } | undefined> {
+  // nur frische: eine alte Session von vor der Pflicht hat noch Tage und soll ohne Passwort nichts einrichten können
+  const [user] = await sql<{ id: number; name: string; on: boolean }[]>`
+    SELECT u.id, u.name, EXISTS (SELECT 1 FROM second_factors WHERE user_id = u.id) AS on FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = ${sha256(session)} AND s.expires_at > now() AND s.expires_at <= now() + interval '10 minutes'
+      AND u.suspended_at IS NULL AND NOT s.second_factor AND ${needsSecondFactor()}`;
+  return user;
+}
+
+const loginExpired = () => new Error('Die Anmeldung ist abgelaufen, melde dich nochmals an');
+
+async function passSecondFactor(tx: TransactionSql, userId: number, session: string): Promise<void> {
+  const passed = await tx`UPDATE sessions SET second_factor = true, expires_at = now() + interval '30 days'
+    WHERE token_hash = ${sha256(session)} AND user_id = ${userId} AND expires_at > now()`;
+  if (!passed.count) throw loginExpired();
+}
+
+/** Zweiter Schritt beim Login; danach gilt die Session. */
+export async function finishLogin(session: string, code: string, now = Date.now()): Promise<void> {
+  const user = await pendingLogin(session);
+  if (!user) throw loginExpired();
+  await checkCode(user.id, code, now);
+  await sql.begin((tx) => passSecondFactor(tx, user.id, session));
+}
+
+/** Einrichten beim Login, wenn er für Admins Pflicht ist. Gibt die Wiederherstellungscodes zurück. */
+export async function setupAtLogin(session: string, secret: string, code: string): Promise<string[]> {
+  const user = await pendingLogin(session);
+  if (!user) throw loginExpired();
+  return turnOn(user.id, secret, code, session);
+}
+
+/** Einschalten unter „Konto“. Mit Passwort: sonst sperrte eine fremde Hand am offenen Browser den Besitzer aus. */
+export async function enableSecondFactor(user: User, password: string, secret: string, code: string, session: string): Promise<string[]> {
+  await checkPassword(user, password, null);
+  return turnOn(user.id, secret, code, session);
+}
+
+/**
+ * secret kommt aus dem Formular zurück, bis dahin steht es nirgends: läge es beim User, sähe es auch, wer gleichzeitig
+ * mit seinem Passwort am Einrichten ist. Alle anderen Sessions enden, sie haben nur das Passwort gesehen.
+ * Falsche Codes zählen hier nicht: wer das Formular hat, kennt das Geheimnis ohnehin.
+ */
+async function turnOn(userId: number, secret: string, code: string, session: string): Promise<string[]> {
+  const step = isTotpSecret(secret) ? totpStep(secret, code.replace(/\s/g, ''), Date.now()) : undefined;
+  if (step === undefined) throw new Error('Der Code passt nicht. Nimm den neusten aus der App und prüf die Uhrzeit des Geräts.');
+  return sql.begin(async (tx) => {
+    const added = await tx`INSERT INTO second_factors (user_id, secret, last_step) VALUES (${userId}, ${seal(secret, totpAt(userId))}, ${step}) ON CONFLICT DO NOTHING`;
+    if (!added.count) throw new Error('Der zweite Faktor ist schon eingeschaltet');
+    await tx`DELETE FROM sessions WHERE user_id = ${userId} AND token_hash <> ${sha256(session)}`;
+    await passSecondFactor(tx, userId, session);
+    return addRecoveryCodes(tx, userId);
+  });
+}
+
+/** Ersetzt die alten. 80 Bit Zufall: dafür reicht ein schneller Hash. */
+async function addRecoveryCodes(tx: TransactionSql, userId: number): Promise<string[]> {
+  const codes = Array.from({ length: RECOVERY_CODES }, () => base32(randomBytes(10)));
+  await tx`DELETE FROM recovery_codes WHERE user_id = ${userId}`;
+  await tx`INSERT INTO recovery_codes ${tx(codes.map((code) => ({ user_id: userId, code_hash: sha256(code) })))}`;
+  return codes.map((code) => code.toLowerCase().match(/.{4}/g)!.join('-'));
+}
+
+export async function newRecoveryCodes(user: User, password: string, code: string): Promise<string[]> {
+  await checkPassword(user, password, code);
+  return sql.begin(async (tx) => {
+    const [f] = await tx`SELECT 1 FROM second_factors WHERE user_id = ${user.id} FOR UPDATE`;
+    if (!f) throw new Error('Der zweite Faktor ist ausgeschaltet');
+    return addRecoveryCodes(tx, user.id);
+  });
+}
+
+export async function disableSecondFactor(user: User, password: string, code: string): Promise<void> {
+  if (user.is_admin && (await adminSecondFactor())) throw new Error('Für Admins ist der zweite Faktor Pflicht. Schalte zuerst die Pflicht unter „User“ aus.');
+  await checkPassword(user, password, code);
+  await sql`DELETE FROM second_factors WHERE user_id = ${user.id}`;
+}
+
+/** Ohne Code, für ein verlorenes Gerät. Wer das darf, entscheidet der Aufrufer. Alle Sessions enden. */
+export async function removeSecondFactor(userId: number): Promise<boolean> {
+  return sql.begin(async (tx) => {
+    const removed = await tx`DELETE FROM second_factors WHERE user_id = ${userId}`;
+    await tx`DELETE FROM sessions WHERE user_id = ${userId}`;
+    return removed.count === 1;
+  });
+}
+
+/** Ist er für Admins Pflicht? */
+export async function adminSecondFactor(): Promise<boolean> {
+  return (await sql`SELECT 1 FROM settings WHERE key = 'admin-second-factor' AND value = 'true'`).length > 0;
+}
+
+/** Admins ohne zweiten Faktor sind danach abgemeldet und richten ihn beim nächsten Login ein. */
+export async function setAdminSecondFactor(admin: User, on: boolean): Promise<void> {
+  if (on && !(await secondFactor(admin.id)).on) throw new Error('Schalte zuerst unter „Konto“ deinen eigenen zweiten Faktor ein');
+  await sql.begin(async (tx) => {
+    await tx`INSERT INTO settings (key, value) VALUES ('admin-second-factor', ${tx.json(on)}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    if (on) await tx`DELETE FROM sessions s USING users u WHERE u.id = s.user_id AND u.is_admin AND NOT EXISTS (SELECT 1 FROM second_factors WHERE user_id = u.id)`;
+  });
 }
 
 // --- Passwort vergessen -------------------------------------------------------
@@ -435,11 +584,12 @@ export async function userByApiToken(header: string | null, ip?: string, now = D
   return undefined;
 }
 
-export type UserOverview = { id: number; name: string; email: string; is_admin: boolean; created_at: Date; suspended_at: Date | null; projects: number };
+export type UserOverview = { id: number; name: string; email: string; is_admin: boolean; created_at: Date; suspended_at: Date | null; second_factor: boolean; projects: number };
 
 export async function listUsers(): Promise<UserOverview[]> {
   return sql<UserOverview[]>`
-    SELECT u.id, u.name, u.email, u.is_admin, u.created_at, u.suspended_at, count(p.id)::int AS projects
+    SELECT u.id, u.name, u.email, u.is_admin, u.created_at, u.suspended_at, count(p.id)::int AS projects,
+      EXISTS (SELECT 1 FROM second_factors WHERE user_id = u.id) AS second_factor
     FROM users u LEFT JOIN projects p ON p.user_id = u.id
     GROUP BY u.id ORDER BY u.created_at`;
 }

@@ -22,6 +22,8 @@ COPY --from=build /app/db ./db
 COPY --from=build /app/scripts/db-init.ts ./scripts/db-init.ts
 # Werte in der Datenbank verschlüsseln, nach dem Ausrollen (infra/rollout.sh)
 COPY --from=build /app/scripts/seal.ts ./scripts/seal.ts
+# Zweiten Faktor entfernen, wenn der einzige Admin sein Gerät verloren hat (README)
+COPY --from=build /app/scripts/remove-second-factor.ts ./scripts/remove-second-factor.ts
 # mit demselben Image als eigene Pods (deploy/shipli.yaml): zot-sync, Backup-Wächter und der Dienst, der Backups zurückholt
 COPY --from=build /app/scripts/zot-sync.ts ./scripts/zot-sync.ts
 COPY --from=build /app/scripts/backup-check.ts ./scripts/backup-check.ts

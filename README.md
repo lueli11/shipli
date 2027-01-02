@@ -56,6 +56,7 @@ What this does not cover: one VM has no failover (it can [grow to three](#after-
 - Custom domains: Shipli shows the DNS records, checks them and gets the certificate itself, also behind the Cloudflare proxy (orange cloud, SSL mode "Full (strict)")
 - Redirect between `www` and the apex domain with one click
 - Google Search Console verification by uploading the HTML file
+- Two-factor login with any authenticator app, and recovery codes; you can require it for admins
 - CPU, RAM, storage and project limits per user, monitoring for the admin, usage page for each user
 - Updates with a button, or small ones automatically
 - An MCP server, so Claude Code or Codex can create projects and databases, deploy, roll back and read logs with a user's token; claude.ai can connect too, best with a read-only token
@@ -127,9 +128,23 @@ Every app gets its own certificate from Let's Encrypt (HTTP-01), a few minutes a
 | `shipli add-disk <GB>` | attaches a disk of that size to every node and adds it to Longhorn |
 | `shipli restore …` | brings back a project, the Shipli database or everything from the backups, see [Restore](#restore) |
 
-Configuration and secrets (k3s token, registry passwords, initial admin password) live in `~/.config/shipli/` on the machine where you ran the installer. Back that folder up. `data-key` in it encrypts the environment variables and GitHub keys in the Shipli database: without this key they cannot be recovered from a backup. Before you go back to a release older than this encryption, run `kubectl -n shipli-system exec deploy/shipli -- node scripts/seal.ts open`.
+Configuration and secrets (k3s token, registry passwords, initial admin password) live in `~/.config/shipli/` on the machine where you ran the installer. Back that folder up. `data-key` in it encrypts the environment variables, GitHub keys and two-factor secrets in the Shipli database: without this key they cannot be recovered from a backup. Before you go back to a release older than this encryption, run `kubectl -n shipli-system exec deploy/shipli -- node scripts/seal.ts open`.
 
 Once you are logged in, go to "New project" and create your GitHub App (one per user, private). Then invite friends under "Users".
+
+### Two-factor login
+
+Everyone can turn it on under "Account" with an authenticator app (TOTP). Shipli then asks for a code after the password, also after a link for a new password, and before deleting an account. You get ten recovery codes, each works once. Turning it on logs out your other devices; API tokens keep working, so revoke the ones you do not need.
+
+As an admin you can require it for all admins under "Users", once you use it yourself. Admins without it are logged out and set it up at their next login.
+
+If someone loses the device and the recovery codes, an admin removes it under "Users". If you are the only admin, run this with your email, then log in with your password:
+
+```sh
+kubectl -n shipli-system exec deploy/shipli -- node scripts/remove-second-factor.ts <email>
+```
+
+Releases before 0.5.0 do not know it: after going back to one, the password alone is enough again. Once you update, it applies again.
 
 ### Update the nodes
 

@@ -250,7 +250,7 @@ test('Diagramm: die letzten Punkte, auch wenn alle Apps seit Tagen stehen', db, 
 
 // ohne sie stimmen die Diagramme auch, lesen aber alle Messwerte
 test('Indizes der Messwerte: ein Projekt, ein User, alle Nodes', db, async () => {
-  const defs = (await sql<{ indexdef: string }[]>`SELECT indexdef FROM pg_indexes WHERE tablename IN ('pod_metrics', 'node_metrics')`).map((r) => r.indexdef.replace(/.* USING /, ''));
+  const defs = (await sql<{ indexdef: string }[]>`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename IN ('pod_metrics', 'node_metrics')`).map((r) => r.indexdef.replace(/.* USING /, ''));
   for (const d of ['btree (user_id, project, at)', 'btree (user_id, at)', 'btree (at)']) assert.ok(defs.includes(d), d);
   assert.equal(defs.filter((d) => d === 'btree (at)').length, 2); // pod_metrics (usage) und node_metrics („Alle Nodes“)
 });

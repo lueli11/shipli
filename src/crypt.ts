@@ -1,8 +1,8 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 
-// Variablen der Projekte und Schlüssel der GitHub Apps liegen verschlüsselt in der Datenbank, damit ein Dump oder eine
-// Sicherung allein nichts verrät. Der Schlüssel SHIPLI_DATA_KEY kommt aus dem Secret shipli-daten (infra/secrets.sh);
-// ohne ihn (lokal) bleibt alles im Klartext. Bestehende Werte verschlüsselt scripts/seal.ts.
+// Variablen der Projekte, Schlüssel der GitHub Apps und Geheimnisse des zweiten Faktors liegen verschlüsselt in der
+// Datenbank, damit ein Dump oder eine Sicherung allein nichts verrät. Der Schlüssel SHIPLI_DATA_KEY kommt aus dem Secret
+// shipli-daten (infra/secrets.sh); ohne ihn (lokal) bleibt alles im Klartext. Bestehende Werte verschlüsselt scripts/seal.ts.
 const PREFIX = 'shipli-enc-v1:';
 
 const dataKey = () => {
@@ -34,3 +34,4 @@ export function unseal(value: string, where: string): string {
 
 export const envAt = (projectId: number, key: string): string => `project_env/${projectId}/${key}`;
 export const githubAt = (userId: number, field: 'pem' | 'webhook_secret'): string => `github_apps/${userId}/${field}`;
+export const totpAt = (userId: number): string => `second_factors/${userId}/secret`;

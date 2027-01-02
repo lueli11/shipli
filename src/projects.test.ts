@@ -846,16 +846,17 @@ test('Datenbank während eines Deploys geändert: der Befehl und die zurückgest
     // dasselbe, wenn eine andere Replika zurückstellt
     allStart();
     buildLog = (res) => void res.end('gebaut\n');
+    let undone: string[] | undefined;
     const dead = await startDeploy(u, id, '2'.repeat(40));
     onRollout = async () => {
       onRollout = undefined;
       await setDatabaseEnv(u, id, 'ANDERE_REPLIKA');
       await sql`UPDATE deployments SET status = 'failed' WHERE id = ${dead.id}`;
       await undoFailedRollouts();
-      assert.deepEqual(names(deployments.get(key)!), ['PORT', 'ANDERE_REPLIKA']);
+      undone = names(deployments.get(key)!); // danach gleicht der tote Deploy hier selbst noch ab
     };
     await dead.run();
-    assert.deepEqual(names(deployments.get(key)!), ['PORT', 'ANDERE_REPLIKA']);
+    assert.deepEqual(undone, ['PORT', 'ANDERE_REPLIKA']);
   } finally {
     allStart();
     buildLog = (res) => void res.end('gebaut\n');

@@ -65,6 +65,7 @@ export type DeployInput = {
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
   beforeRollout?: () => Promise<void>; // wirft, wenn der Deploy inzwischen abgebrochen oder das Projekt gelöscht ist
+  rollout?: (apply: (replicas?: number) => Promise<void>) => Promise<void>; // ruft apply auf, mit 0, wenn die App inzwischen gestoppt wurde
   database?: { env: string | null }; // Postgres des Projekts (src/databases.ts); env: Variable mit der Verbindungs-URL
 };
 
@@ -803,14 +804,19 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     await apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] })
       .catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
   }
-  for (const obj of manifests) await apply(objects, obj);
+  const applyAll = async (replicas = input.replicas) => {
+    for (const obj of appManifests({ ...input, replicas }, sha, digest, surge)) await apply(objects, obj);
+  };
+  await (input.rollout ? input.rollout(applyAll) : applyAll());
   const hash = envHash(input.env ?? {});
   const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
 
   const applied = Date.now();
   // die Kopien starten nacheinander
-  await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
+  const running = await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
     const d = await apps.readNamespacedDeployment({ name: input.project, namespace });
+    // gestoppt, vor oder während des Rollouts: auf Pods zu warten, hiesse bis zur Zeitüberschreitung
+    if (d.spec?.replicas === 0) return false;
     const s = d.status;
     const ready = s?.observedGeneration === d.metadata?.generation && s?.updatedReplicas === (input.replicas ?? 1) && s?.availableReplicas === (input.replicas ?? 1) && !s?.unavailableReplicas;
     if (ready) return true;
@@ -838,7 +844,8 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   const port = process.env.SHIPLI_HTTP_PORT ? `:${process.env.SHIPLI_HTTP_PORT}` : '';
   const url = `${process.env.SHIPLI_DOMAIN_SCHEME ?? 'http'}://${hostOf(input.user, input.project)}${port}`;
   const secs = Math.round((Date.now() - started) / 1000);
-  out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
+  if (!running) out.write(`${STEP}Fertig, die App ist gestoppt. „Starten“ startet diese Version\n`);
+  else out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
   return { url, sha, digest };
 }
 

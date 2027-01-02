@@ -885,6 +885,7 @@ export const EN: Record<string, string> = {
   // Status am Commit (src/commit-status.ts)
   'Deploy läuft': 'Deploying',
   'Deploy ist online': 'Deployment is live',
+  'Deploy ist fertig, die App ist gestoppt': 'Deployment is ready, the app is stopped',
   'Deploy fehlgeschlagen': 'Deployment failed',
 
   // Mails an den Besitzer eines Projekts (src/alarm.ts)
@@ -934,5 +935,6 @@ export const EN: Record<string, string> = {
   'Warten, bis ein Build fertig ist (höchstens {0} gleichzeitig)': 'Waiting for a build to finish (at most {0} at a time)',
   'Läuft nach {0}:{1} min: {2}': 'Running after {0}:{1} min: {2}',
   'Läuft nach {0}:{1} min': 'Running after {0}:{1} min',
+  'Fertig, die App ist gestoppt. „Starten“ startet diese Version': 'Done, the app is stopped. “Start” starts this version',
   '{0} gibt es im Repo nicht': '{0} does not exist in the repo',
 };

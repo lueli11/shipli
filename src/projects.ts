@@ -242,12 +242,23 @@ const STALE = () => sql`status = 'building' AND alive_at < now() - interval '2 m
 type DeployResult = { status: 'done' | 'failed'; sha?: string; url?: string; digest?: string };
 
 /**
+ * Sperrt das Projekt wie setStopped und gibt zurück, ob der letzte Klick während dieses Deploys „Stoppen“ war. Zwei
+ * Abfragen: in einer gälte nach dem Warten auf die Sperre für deployments noch der Stand von davor.
+ */
+async function keptStopped(tx: TransactionSql, id: number): Promise<boolean> {
+  await tx`SELECT 1 FROM projects WHERE id = (SELECT project_id FROM deployments WHERE id = ${id}) FOR UPDATE`;
+  return (await tx`SELECT 1 FROM deployments WHERE id = ${id} AND keep_stopped`).length > 0;
+}
+
+/**
  * Beendet einen Deploy, legt sein Log am Stück in deployments.log ab und gibt zurück, was der Status vorher war. rest: was
  * nach den Stücken kommt. Zuerst die Zeile sperren, dann die Stücke nehmen: andersherum warteten zwei, die denselben
  * Deploy beenden, aufeinander.
  */
 const endDeploy = (id: number, result: DeployResult, rest: string, onlyStale = false): Promise<string | undefined> =>
   sql.begin(async (tx) => {
+    // zusammen mit dem Status: ein Klick dazwischen ginge sonst verloren. Geglückt heisst, die App läuft wieder, ausser sie wurde währenddessen gestoppt
+    if (result.status === 'done') await tx`UPDATE projects SET stopped = ${await keptStopped(tx, id)}, crash_mailed_at = NULL WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
     const [d] = await tx<{ status: string }[]>`SELECT status FROM deployments WHERE id = ${id} ${onlyStale ? sql`AND ${STALE()}` : sql``} FOR UPDATE`;
     // d.log ist hier leer, ausser eine Replika mit altem Stand hat den Deploy abgebrochen; ihr Satz gehört hinter die Stücke
     if (d) await tx`WITH c AS (DELETE FROM deployment_log_chunks WHERE deployment_id = ${id} RETURNING pos, text)
@@ -314,13 +325,15 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
   try {
     [id, setting, branch, replicas] = await sql.begin(async (tx) => {
       // FOR UPDATE: ein Wechsel des Branches (setBranch) oder der Kopien (setReplicas) kommt ganz davor oder ganz danach
-      const [p] = await tx<{ branch: string | null; replicas: number }[]>`SELECT branch, replicas FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+      const [p] = await tx<{ branch: string | null; replicas: number; stopped: boolean }[]>`SELECT branch, replicas, stopped FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
       if (!p) throw new Error('Projekt nicht gefunden');
       // startRestore sperrt dieselbe Zeile; die Abfrage danach sieht dessen Eintrag
       await refuseRestoring(tx, user.id, projectId).catch((err) => { throw Object.assign(err as Error, { building: true }); });
       if (from?.setting !== undefined && from.setting !== p.branch && from.branch !== p.branch) throw Object.assign(new Error('Das Projekt hat inzwischen einen anderen Branch'), { otherBranch: true });
       const name = from ? from.branch : p.branch;
-      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha) VALUES (${projectId}, ${name}, ${sha ?? null}) RETURNING id`;
+      // from.setting gibt nur ein Push an: wurde seit seiner Ankunft gestoppt, startet er die App nicht
+      const keepStopped = from?.setting !== undefined && p.stopped;
+      const [d] = await tx<{ id: number }[]>`INSERT INTO deployments (project_id, branch, sha, keep_stopped) VALUES (${projectId}, ${name}, ${sha ?? null}, ${keepStopped}) RETURNING id`;
       if (from?.restart) {
         // endete ein Build, während startRestart das Image prüfte, brächte der Neustart die Version davor zurück
         const [{ id: latest }] = await tx<{ id: number }[]>`SELECT id FROM deployments WHERE project_id = ${projectId} AND status = 'done' ORDER BY -id LIMIT 1`;
@@ -405,14 +418,22 @@ export const maybeTargets = (list: Pick<Deployment, 'id' | 'status' | 'sha'>[]):
   list.filter((d, i) => i > 0 && d.status === 'done' && list.findIndex((o) => o.status === 'done' && o.sha === d.sha) === i).map((d) => d.id);
 
 /** Stoppen: Deployment auf 0 Pods, ein Push startet es nicht wieder. Starten: so viele Pods wie die Betriebsart, ein
- * manueller Deploy startet ein gestopptes Projekt auch (runDeploy setzt stopped zurück). */
+ * manueller Deploy startet ein gestopptes Projekt auch (endDeploy setzt stopped zurück). Läuft gerade einer, baut er
+ * fertig und richtet sich nach dem letzten Klick (keep_stopped). */
 export async function setStopped(user: User, projectId: number, stopped: boolean): Promise<void> {
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   await refuseRestoring(sql, user.id, projectId);
-  // zuerst im Cluster: schlägt das fehl, stimmt die Anzeige weiter
-  if (!(await scaleApp(user.name, project.name, stopped ? 0 : project.replicas))) throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
-  await sql`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+  await sql.begin(async (tx) => {
+    // FOR UPDATE: ein Deploy rollt ganz davor oder ganz danach aus (keptStopped), sonst überschriebe er die 0 hier
+    await tx`SELECT 1 FROM projects WHERE id = ${projectId} AND user_id = ${user.id} FOR UPDATE`;
+    // der neueste, auch wenn er schon als abgebrochen gilt: vielleicht läuft er noch
+    const [d] = await tx<{ status: string }[]>`UPDATE deployments SET keep_stopped = ${stopped}
+      WHERE id = (SELECT d.id FROM deployments d JOIN projects p ON p.id = d.project_id WHERE p.id = ${projectId} AND p.user_id = ${user.id} ORDER BY -d.id LIMIT 1) RETURNING status`;
+    await tx`UPDATE projects SET stopped = ${stopped} WHERE id = ${projectId} AND user_id = ${user.id}`;
+    // schlägt das fehl, gilt auch das davor nicht, und die Anzeige stimmt weiter. Beim ersten Deploy gibt es noch nichts zu stoppen
+    if (!(await scaleApp(user.name, project.name, stopped ? 0 : project.replicas)) && d?.status !== 'building') throw new Error('Das Projekt läuft noch nicht, zuerst deployen');
+  });
 }
 
 /** Anzahl Kopien der App (1 bis 3), die Datenbank geht mit (dbInstances). Wirkt sofort, ohne neuen Build. */
@@ -701,6 +722,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
         uploadLimit: room?.left,
         onUpload: (bytes) => { uploaded = bytes; },
         beforeRollout: stillWanted,
+        rollout: (apply) => sql.begin(async (tx) => apply((await keptStopped(tx, id)) ? 0 : undefined)),
       }, out)),
     };
   } catch (err) {
@@ -721,8 +743,6 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   await sql`DELETE FROM deployment_log_chunks WHERE deployment_id IN (SELECT id FROM deployments WHERE ${old()})`;
   // während des Builds gesperrt: die App ist trotzdem ausgerollt, auch wenn der Deploy scheiterte
   if (await isSuspended(userId)) await scaleApp(input.user, input.project, 0).catch((err) => console.error(`App von gesperrtem Konto ${input.user}/${input.project} läuft noch: ${(err as Error).message}`));
-  // ein erfolgreicher Deploy hat die App mit voller Pod-Zahl ausgerollt, sie läuft also wieder
-  if (result.status === 'done') await sql`UPDATE projects SET stopped = false, crash_mailed_at = NULL WHERE id = (SELECT project_id FROM deployments WHERE id = ${id})`;
   if (result.sha) {
     // nur für „Nutzung“; fehlt die Grösse, zählt das Image bis zum nächsten Deploy nicht zum Speicher
     await imageBytes(input.user, input.project, result.sha)

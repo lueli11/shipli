@@ -10,6 +10,7 @@ import {
   Log,
   PatchStrategy,
   type KubernetesObject,
+  type V1Deployment,
   type V1Pod,
   type V1ResourceQuotaStatus,
 } from '@kubernetes/client-node';
@@ -17,6 +18,7 @@ import { quotaManifests, type Limits } from './limits.ts';
 import { validateEnvKey } from './env-file.ts';
 import { parseQuantity } from './metrics.ts';
 import { GATE_PORT, PUSH_GATE, readGateLog } from './push-gate.ts';
+import { closeRollout, envSecretIn, goBack, isOpen, openRollout, previousSpec, recreate, runCommand } from './rollout.ts';
 
 export { validateEnvKey };
 
@@ -62,6 +64,9 @@ export type DeployInput = {
   volume?: { path: string; mib: number }; // dauerhafter Ordner, sonst nur Wegwerf-Dateisystem
   replicas?: number; // 1 = einzeln (Standard), 2 oder 3 = Cluster: Pods auf verschiedenen Nodes
   build?: Build; // ohne: Railpack
+  health?: string; // Pfad, der mit 2xx oder 3xx antworten muss; ohne: nur der Port
+  command?: string; // läuft nach dem Build einmal mit dem neuen Image, vor dem Umschalten
+  previous?: { deploy: number; sha: string; digest: string | null }; // letzter geglückter Deploy, darauf geht es nach einem Fehler zurück; deploy: dieser hier
   uploadLimit?: number; // Bytes, die der Build noch nach zot schieben darf (registryRoom in limits.ts)
   onUpload?: (bytes: number) => void; // so viele hat er geschoben, auch wenn er scheitert
   beforeRollout?: () => Promise<void>; // wirft, wenn der Deploy inzwischen abgebrochen oder das Projekt gelöscht ist
@@ -131,7 +136,8 @@ export const hostOf = (user: string, project: string) => `${project}--${user}.${
 export const hideAppUrl = () => !!process.env.SHIPLI_HIDE_APP_URL;
 const imageOf = (registry: string, user: string, project: string, sha: string) => `${registry}/${user}/${project}:${sha}`;
 const cacheOf = (registry: string, user: string, project: string) => `${registry}/${user}/${project}:buildcache`;
-const envSecretOf = (project: string) => `${project}-env`;
+// pro Inhalt ein eigenes: nach einem gescheiterten Deploy startet die alte Version so auch mit ihren alten Variablen neu
+const envSecretOf = (project: string, env: Record<string, string>) => `${project}-env-${envHash(env).slice(0, 10)}`;
 export const volumeOf = (project: string) => `${project}-data`;
 export const dbOf = (project: string) => `${project}-db`;
 
@@ -395,7 +401,7 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
   const { volume, replicas = 1 } = input;
   return [
     ...namespaceManifests(user, input.limits),
-    { apiVersion: 'v1', kind: 'Secret', metadata: { ...meta, name: envSecretOf(project) }, type: 'Opaque', stringData: env },
+    { apiVersion: 'v1', kind: 'Secret', metadata: { ...meta, name: envSecretOf(project, env) }, type: 'Opaque', stringData: env },
     // ohne storageClassName nimmt Kubernetes die Standardklasse: im Cluster longhorn mit 3 Replikas, in k3d local-path
     ...(volume ? [{
       apiVersion: 'v1',
@@ -409,6 +415,8 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
       metadata: meta,
       spec: {
         replicas,
+        // wer gleich nach dem Start noch abstürzt, gilt nicht als gesund
+        ...(input.health && { minReadySeconds: 10 }),
         // ohne Platz für einen zweiten Pod erst den alten stoppen (kurz offline), sonst bricht jeder Redeploy an der Quota ab
         // Ordner hängt nur an einem Pod (RWO): erst den alten ganz stoppen, sonst wartet der neue auf einem anderen Node ewig darauf
         strategy: volume ? { type: 'Recreate' }
@@ -433,10 +441,14 @@ export function appManifests(input: DeployInput, sha: string, digest?: string, s
             containers: [{
               name: 'app',
               image: imageOf(config.registryPull, user, project, sha) + (digest ? `@${digest}` : ''),
-              envFrom: [{ secretRef: { name: envSecretOf(project) } }],
+              envFrom: [{ secretRef: { name: envSecretOf(project, env) } }],
               env: appEnv(project, input.database?.env),
               ports: [{ containerPort: PORT }],
-              readinessProbe: { tcpSocket: { port: PORT }, periodSeconds: 2 },
+              // läuft auch nach dem Deploy weiter: eine kranke Kopie bekommt nach 30 s keine Anfragen mehr. Host wie von aussen,
+              // mit der Pod-IP lehnen viele Frameworks ab
+              readinessProbe: input.health
+                ? { httpGet: { path: input.health, port: PORT, httpHeaders: [{ name: 'Host', value: hostOf(user, project) }] }, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 6 }
+                : { tcpSocket: { port: PORT }, periodSeconds: 2 },
               // Traefik schickt dem alten Pod noch 1 bis 2 s Anfragen; ist er schon weg, hängen sie (gemessen 31.12.2026).
               // Nur wenn der neue zuerst startet: sonst wäre die App bloss so viel länger offline
               ...(!volume && surge && { lifecycle: { preStop: { sleep: { seconds: 5 } } } }),
@@ -569,7 +581,7 @@ export async function imageBytes(user: string, project: string, sha: string): Pr
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function waitFor<T>(what: string, timeoutMs: number, check: () => Promise<T | undefined>): Promise<T> {
+export async function waitFor<T>(what: string, timeoutMs: number, check: () => Promise<T | undefined>): Promise<T> {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     const v = await check();
@@ -579,7 +591,7 @@ async function waitFor<T>(what: string, timeoutMs: number, check: () => Promise<
   throw new Error(`Zeitüberschreitung: ${what}`);
 }
 
-const containerState = (pod: V1Pod, name: string) =>
+export const containerState = (pod: V1Pod, name: string) =>
   [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].find((c) => c.name === name)?.state;
 
 export const apply = (objects: KubernetesObjectApi, obj: KubernetesObject) =>
@@ -672,6 +684,16 @@ export async function followLog(open: (to: Writable) => Promise<AbortController>
   }
 }
 
+/** Log eines Containers nach out, bis er fertig ist, gekürzt wie in clipLog. */
+export async function copyLog(kc: KubeConfig, ns: string, pod: string, container: string, ended: () => Promise<boolean>, out: NodeJS.WritableStream): Promise<void> {
+  const stream = clipLog();
+  stream.pipe(out, { end: false });
+  const done = new Promise((r) => stream.on('end', r));
+  await followLog((to) => new Log(kc).log(ns, pod, container, to, { follow: true }), ended, stream);
+  stream.end();
+  await done;
+}
+
 /** Baut das Image und gibt seinen Digest zurück. Den Namespace shipli-builds legt deploy/shipli.yaml an. */
 async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJS.WritableStream): Promise<string> {
   const core = kc.makeApiClient(CoreV1Api);
@@ -714,14 +736,9 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
       const s = await stateOf(container);
       return s?.running || s?.terminated;
     });
-    const stream = clipLog();
-    stream.pipe(out, { end: false });
-    const done = new Promise((r) => stream.on('end', r));
     // zuerst der Job: ist der Node des Builds ausgefallen, gilt sein Pod noch lange als laufend oder ist schon gelöscht
     const ended = async () => !!(await batch.readNamespacedJob({ name: jobName, namespace: ns })).status?.failed || !!(await stateOf(container))?.terminated;
-    await followLog((to) => new Log(kc).log(ns, podName, container, to, { follow: true }), ended, stream);
-    stream.end();
-    await done;
+    await copyLog(kc, ns, podName, container, ended, out);
     if (container === 'build') break;
     // erst nach dem Log fragen, vorher lief der Schritt noch. Scheitert er, startet auch der Wächter nie: ohne dessen Log
     // zählte unten der ganze freie Platz als hochgeladen
@@ -784,54 +801,102 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   out.write(input.branch === undefined ? `${STEP}Commit ${sha.slice(0, 7)} von ${from}\n` : `${STEP}Commit ${sha.slice(0, 7)} von ${from}, Branch ${input.branch}\n`);
 
   const digest = input.digest ?? (await build(kc, input, sha, out));
-  if (input.restart) out.write(`${STEP}Neustart ohne Build, App starten\n`);
-  else out.write(input.digest ? `${STEP}Zurück auf das frühere Image, App starten\n` : `\n${STEP}Image gebaut, App starten\n`);
-
   const objects = KubernetesObjectApi.makeApiClient(kc);
   const core = kc.makeApiClient(CoreV1Api);
   const namespace = namespaceOf(input.user);
-  const quota = await core.readNamespacedResourceQuota({ name: 'shipli-default', namespace }).catch(() => undefined);
-  const surge = !!input.volume || surgeFits(input.user, input.limits, quota?.status);
+  const room = async () => surgeFits(input.user, input.limits, (await core.readNamespacedResourceQuota({ name: 'shipli-default', namespace }).catch(() => undefined))?.status);
+  // nur nach einem Build: die Version, auf die es zurückgeht, lief schon einmal
+  if (input.command && !input.digest) {
+    await input.beforeRollout?.();
+    for (const obj of namespaceManifests(input.user, input.limits)) await apply(objects, obj);
+    await runCommand(kc, input, deploymentOf(appManifests(input, sha, digest)).spec!.template, out);
+    // die Quota zählt den fertigen Pod noch einen Moment mit, und die App stoppte sonst grundlos zuerst
+    await waitFor('', 30_000, async () => (await room()) || undefined).catch(() => {});
+  }
+  if (input.restart) out.write(`${STEP}Neustart ohne Build, App starten\n`);
+  else out.write(input.digest ? `${STEP}Zurück auf das frühere Image, App starten\n` : `\n${STEP}Image gebaut, App starten\n`);
+
+  const surge = !!input.volume || (await room());
   if (input.volume) out.write(`${STEP}Mit dauerhaftem Ordner ${input.volume.path}: die alte Version stoppt zuerst\n`);
   else if (!surge) out.write(`${STEP}Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst\n`);
   const manifests = appManifests(input, sha, digest, surge);
   await input.beforeRollout?.();
   const apps = kc.makeApiClient(AppsV1Api);
-  if (input.volume) {
-    // rollingUpdate setzt Kubernetes bei älteren Deployments als Standard, Server-Side Apply entfernt es dann nicht,
-    // und Recreate mit rollingUpdate lehnt die API ab (422); darum die Strategie vorher ganz ersetzen
-    await apps.patchNamespacedDeployment({ name: input.project, namespace, body: [{ op: 'replace', path: '/spec/strategy', value: { type: 'Recreate' } }] })
-      .catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
+  const at = { name: input.project, namespace };
+  const missing = (err: unknown) => { if ((err as { code?: number }).code !== 404) throw err; return undefined; };
+  const deployment = deploymentOf(manifests);
+  const { image } = deployment.spec!.template.spec!.containers[0];
+  const before = await apps.readNamespacedDeployment(at).catch(missing);
+  const { previous } = input;
+  const old = before && previous && previousSpec(before, imageOf(config.registryPull, input.user, input.project, previous.sha) + (previous.digest ? `@${previous.digest}` : ''));
+  if (old) {
+    const open = openRollout(previous.deploy, old);
+    deployment.metadata = { ...deployment.metadata, annotations: open.annotations, labels: { ...deployment.metadata!.labels, ...open.labels } };
   }
-  for (const obj of manifests) await apply(objects, obj);
-  const hash = envHash(input.env ?? {});
-  const image = (manifests.find((o) => o.kind === 'Deployment') as { spec: { template: { spec: { containers: { image: string }[] } } } }).spec.template.spec.containers[0].image;
-
-  const applied = Date.now();
-  // die Kopien starten nacheinander
-  await waitFor('Rollout', Math.max(180_000, 90_000 * (input.replicas ?? 1)), async () => {
-    const d = await apps.readNamespacedDeployment({ name: input.project, namespace });
-    const s = d.status;
-    const ready = s?.observedGeneration === d.metadata?.generation && s?.updatedReplicas === (input.replicas ?? 1) && s?.availableReplicas === (input.replicas ?? 1) && !s?.unavailableReplicas;
-    if (ready) return true;
-    const pods = (await core.listNamespacedPod({ namespace, labelSelector: `shipli/project=${input.project}` })).items;
-    // ein Pod, der gerade gestoppt wird (gleicher Commit nochmals deployt), ist nicht neu
-    const isNew = (p: V1Pod) => !p.metadata?.deletionTimestamp && p.spec?.containers[0]?.image === image && p.metadata?.annotations?.['shipli/env-hash'] === hash
-      && p.metadata.annotations['shipli/restart'] === input.restart;
-    // bereit heisst: der Absturz ist vorbei. Beim Zurückrollen kann der Pod der alten Version noch laufen, und der darf früher einmal neu gestartet sein
-    const crash = pods.filter(isNew).flatMap((p) => p.status?.containerStatuses ?? []).find((c) => !c.ready && (c.state?.terminated || c.lastState?.terminated));
-    if (crash) throw new Error(crashMessage(crash.state?.terminated ?? crash.lastState?.terminated, input.limits));
-    if (input.volume && Date.now() - applied > 60_000) {
-      const pvc = await core.readNamespacedPersistentVolumeClaim({ name: volumeOf(input.project), namespace });
-      if (pvc.status?.phase !== 'Bound') throw new Error('Im Cluster ist gerade kein Platz für deinen Ordner. Frag den Admin.');
-      if (await volumeFaulted(objects, pvc.spec?.volumeName)) throw new Error('Dein Ordner ist ausgefallen, keine seiner Kopien ist lesbar. Gibt es unter „Speicher“ ein Backup, hol es dort zurück, sonst frag den Admin.');
+  let sick: string | undefined; // Pod der neuen Version, der nicht bereit wird: sein Log sagt, warum
+  try {
+    if (input.volume) await recreate(apps, at).catch(missing);
+    let uid: string | undefined;
+    for (const obj of manifests) {
+      const made = await apply(objects, obj);
+      if (obj.kind === 'Deployment') uid = made.metadata?.uid;
     }
-    // z. B. Quota voll oder Pod verstösst gegen PSA: sonst nur eine stumme Zeitüberschreitung. Stoppt die alte
-    // Version zuerst, belegt ihr Pod die Quota noch, bis er weg ist; so lange ist ReplicaFailure kein Fehler
-    const failure = s?.conditions?.find((c) => c.type === 'ReplicaFailure' && c.status === 'True');
-    if (failure && (surge || !pods.some((p) => !isNew(p)))) throw new Error(quotaMessage(failure.message ?? ''));
-    return undefined;
-  });
+    // das Secret hängt am Deployment und verschwindet mit ihm
+    await core.patchNamespacedSecret({ name: envSecretIn(deployment.spec)!, namespace, body: [{ op: 'add', path: '/metadata/ownerReferences', value: [{ apiVersion: 'apps/v1', kind: 'Deployment', name: input.project, uid }] }] });
+    const hash = envHash(input.env ?? {});
+    const applied = Date.now();
+    // die Kopien starten nacheinander
+    const limit = Math.max(180_000, 90_000 * (input.replicas ?? 1));
+    let alone: number | undefined; // seit wann kein Pod der alten Version mehr da ist
+    await waitFor('Rollout', limit, async () => {
+      const d = await apps.readNamespacedDeployment(at);
+      if (old && !isOpen(d, previous.deploy)) throw new Error('Der Deploy wurde inzwischen abgebrochen');
+      const s = d.status;
+      const ready = s?.observedGeneration === d.metadata?.generation && s?.updatedReplicas === (input.replicas ?? 1) && s?.availableReplicas === (input.replicas ?? 1) && !s?.unavailableReplicas;
+      if (ready) return true;
+      const pods = (await core.listNamespacedPod({ namespace, labelSelector: `shipli/project=${input.project}` })).items;
+      // ein Pod, der gerade gestoppt wird (gleicher Commit nochmals deployt), ist nicht neu
+      const isNew = (p: V1Pod) => !p.metadata?.deletionTimestamp && p.spec?.containers[0]?.image === image && p.metadata?.annotations?.['shipli/env-hash'] === hash
+        && p.metadata.annotations['shipli/restart'] === input.restart;
+      const waiting = pods.filter(isNew).find((p) => p.status?.containerStatuses?.some((c) => !c.ready));
+      sick = waiting?.metadata?.name;
+      // bereit heisst: der Absturz ist vorbei. Beim Zurückrollen kann der Pod der alten Version noch laufen, und der darf früher einmal neu gestartet sein
+      const crash = pods.filter(isNew).flatMap((p) => p.status?.containerStatuses ?? []).find((c) => !c.ready && (c.state?.terminated || c.lastState?.terminated));
+      if (crash) throw new Error(crashMessage(crash.state?.terminated ?? crash.lastState?.terminated, input.limits));
+      if (input.volume && Date.now() - applied > 60_000) {
+        const pvc = await core.readNamespacedPersistentVolumeClaim({ name: volumeOf(input.project), namespace });
+        if (pvc.status?.phase !== 'Bound') throw new Error('Im Cluster ist gerade kein Platz für deinen Ordner. Frag den Admin.');
+        if (await volumeFaulted(objects, pvc.spec?.volumeName)) throw new Error('Dein Ordner ist ausgefallen, keine seiner Kopien ist lesbar. Gibt es unter „Speicher“ ein Backup, hol es dort zurück, sonst frag den Admin.');
+      }
+      // z. B. Quota voll oder Pod verstösst gegen PSA: sonst nur eine stumme Zeitüberschreitung. Stoppt die alte
+      // Version zuerst, belegt ihr Pod die Quota noch, bis er weg ist; so lange ist ReplicaFailure kein Fehler. Auch danach
+      // nicht gleich: Kubernetes versucht es mit wachsenden Pausen neu, und sonst ginge eine gute Version zurück
+      const failure = s?.conditions?.find((c) => c.type === 'ReplicaFailure' && c.status === 'True');
+      alone = pods.some((p) => !isNew(p)) ? undefined : alone ?? Date.now();
+      if (failure && (surge || (alone && Date.now() - alone > 45_000))) throw new Error(quotaMessage(failure.message ?? ''));
+      // kurz vor Schluss: sonst stünde nur „Zeitüberschreitung“ da
+      if (input.health && Date.now() - applied > limit - 5000 && waiting?.status?.containerStatuses?.some((c) => c.state?.running)) {
+        throw new Error(`Die neue Version antwortet auf ${input.health} nicht mit 2xx oder 3xx`);
+      }
+      return undefined;
+    });
+    if (old) await closeRollout(apps, input.user, input.project, previous.deploy);
+  } catch (err) {
+    // gleich ist der Pod weg, und mit ihm sein Log
+    const log = sick && await runtimeLog(input.user, input.project, sick, 50).catch(() => undefined);
+    const text = log && log.pod === sick && (log.before?.log || log.log);
+    if (text) {
+      out.write(`${STEP}Log der neuen Version\n`);
+      out.write(`${text.slice(-20_000)}\n`);
+    }
+    if (old) await goBack(kc, input, previous.deploy, out);
+    throw err;
+  }
+  // die Variablen der abgelösten Version; was sonst liegen bleibt (Replika gestorben), geht mit dem Deployment
+  const now = envSecretIn(deployment.spec);
+  for (const name of new Set([envSecretIn(before?.spec), envSecretIn(old)])) {
+    if (name && name !== now) await deleteIfExists(objects, 'v1', 'Secret', name, namespace).catch((err) => console.warn(`Secret ${namespace}/${name}: ${(err as Error).message}`));
+  }
   // Ordner entfernt: erst jetzt löschen, vorher hing er noch an der alten Version
   if (!input.volume) await deleteIfExists(objects, 'v1', 'PersistentVolumeClaim', volumeOf(input.project), namespace);
 
@@ -841,6 +906,8 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
   return { url, sha, digest };
 }
+
+const deploymentOf = (manifests: KubernetesObject[]) => manifests.find((o) => o.kind === 'Deployment') as V1Deployment;
 
 /** Stoppen (0), wieder starten oder Anzahl Pods ändern (1 bis 3); Service, Route, Ordner und Image bleiben. false: noch nie deployt. */
 export async function scaleApp(user: string, project: string, replicas: number): Promise<boolean> {
@@ -864,7 +931,7 @@ export async function removeApp(user: string, project: string): Promise<void> {
     ['apps/v1', 'Deployment', project],
     ['v1', 'Service', project],
     ['traefik.io/v1alpha1', 'IngressRoute', project],
-    ['v1', 'Secret', envSecretOf(project)],
+    ['v1', 'Secret', `${project}-env`], // von vor v0.5.0, heutige gehen mit dem Deployment
     ['v1', 'PersistentVolumeClaim', volumeOf(project)],
     // Volumes und Secrets der Datenbank hängen per ownerReference am Cluster und gehen mit
     ['postgresql.cnpg.io/v1', 'Cluster', dbOf(project)],

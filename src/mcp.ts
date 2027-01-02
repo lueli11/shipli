@@ -4,7 +4,7 @@ import { createMcpHandler, isLegacyRequest, McpServer, WebStandardStreamableHTTP
 import { z } from 'zod';
 import { sql } from './db.ts';
 import { clientIp, userByApiToken, type TokenUser } from './auth.ts';
-import { createProject, getDeployment, getDeploymentState, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, startDeploy, startRestart, startRollback, unsetEnv } from './projects.ts';
+import { createProject, getDeployment, getDeploymentState, getProject, listDeployments, listEnvKeys, listProjects, rollbackTargets, setBranch, setBuild, setChecks, setEnv, setEnvs, setReplicas, setStopped, startDeploy, startRestart, startRollback, unsetEnv } from './projects.ts';
 import { runtimeLog, STEP } from './deploy.ts';
 import { buildTimeKeys } from './env-file.ts';
 import { createDatabase, databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady, setDatabaseEnv } from './databases.ts';
@@ -73,6 +73,8 @@ async function domainsOf(user: TokenUser, project: number) {
 const buildView = (p: { dockerfile: string | null; docker_context: string | null; docker_target: string | null }) =>
   (p.dockerfile ? { type: 'dockerfile', file: p.dockerfile, context: p.docker_context ?? '.', target: p.docker_target } : { type: 'railpack' });
 
+const checksView = (p: { health_path: string | null; pre_deploy_command: string | null }) => ({ health_path: p.health_path, pre_deploy_command: p.pre_deploy_command });
+
 async function requireProject(user: TokenUser, project: number) {
   const p = await getProject(user.id, project);
   if (!p) throw new Error('Projekt nicht gefunden');
@@ -118,7 +120,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
   tool('list_projects', "The user's projects with address, branch (null: the repo's default branch) and last deploy (ID for get_deploy_status and get_build_log).", {}, async () =>
     (await listProjects(user.id)).map((p) => ({ id: p.id, name: p.name, repo: p.repo, branch: p.branch, url: p.live, stopped: p.stopped, last_deploy: p.deployment_id && { id: p.deployment_id, status: p.status } })), READ);
 
-  tool('get_project', 'Settings of one project: branch (null: the default branch of the repo), build type, mode, folder, names of the environment variables (never values), domains, database and last deploy. Read this before you change something. Live state: get_domain_status, get_database_status.', {
+  tool('get_project', 'Settings of one project: branch (null: the default branch of the repo), build type, health check path and command before the switch, mode, folder, names of the environment variables (never values), domains, database and last deploy. Read this before you change something. Live state: get_domain_status, get_database_status.', {
     project_id: projectId,
   }, async ({ project_id }) => {
     const p = await requireProject(user, project_id);
@@ -129,6 +131,7 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
       last_deploy: deployment_id && { id: deployment_id, status },
       mode: p.replicas > 1 ? `cluster (${p.replicas} copies)` : 'single copy',
       build: buildView(p),
+      ...checksView(p),
       folder: p.volume_path && { path: p.volume_path, size_mib: p.volume_mib },
       variables,
       domains: domains.map((d) => ({ name: d.name, primary: d.is_primary, certificate: d.status === 'cert' })),
@@ -283,6 +286,15 @@ export function mcpServer(user: TokenUser, background: Background): McpServer {
     const path = (v: string) => v.trim().replace(/^\.\//, '');
     await setBuild(user.id, project_id, dockerfile ? { type: 'dockerfile', file: path(dockerfile), context: path(context ?? '.') || '.', target: target?.trim() } : { type: 'railpack' });
     return { project_id, build: buildView(await requireProject(user, project_id)) };
+  }, CHANGE);
+
+  tool('set_deploy_checks', 'Sets what has to succeed before a new version replaces the running one; otherwise the running one stays or comes back. Replaces both settings, takes effect with the next deploy. An app with a persistent folder, or without room for a second copy in the limit, stops first and is offline until the new version runs or the previous one is back.', {
+    project_id: projectId,
+    health_path: z.string().nullable().describe('Path that has to answer with 2xx or 3xx, e.g. /health. null: an open port is enough. Also asked after the deploy: a copy without a healthy answer for 30 s gets no traffic, so do not check the database there'),
+    pre_deploy_command: z.string().nullable().describe('Runs once after each build in the new image with the variables and the database, e.g. npm run migrate; at most 10 min, one line, needs /bin/sh in the image and room for one more copy in the limit. Does not see the persistent folder and does not run for rollback or restart. Migrations are never undone, and the previous version has to work with the new schema. null: none'),
+  }, async ({ project_id, health_path, pre_deploy_command }) => {
+    await setChecks(user.id, project_id, health_path, pre_deploy_command);
+    return { project_id, ...checksView(await requireProject(user, project_id)) };
   }, CHANGE);
 
   tool('set_copies', 'Sets how many copies of the app run, on different servers. From two on it survives the loss of a server and deploys without downtime, but cannot have a persistent folder and must not keep state only in memory. Each copy uses CPU and RAM from the limit. A database runs with one instance for one copy, otherwise with two. Takes effect right away, without a new build.', {

@@ -9,7 +9,7 @@ import { acceptInvite, adminContacts, approveInviteRequest, changePassword, clie
 import { hideFirstSteps, testStep } from '../src/first-steps.ts';
 import { mailReady, sendMail } from '../src/mail.ts';
 import { refresh } from 'next/cache';
-import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, resetUserPassword, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from '../src/projects.ts';
+import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, resetUserPassword, setBranch, setBuild, setChecks, setEnv, setEnvs, setReplicas, setStopped, setSuspended, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from '../src/projects.ts';
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, testDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
 import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
@@ -253,6 +253,17 @@ export async function setBuildAction(form: FormData) {
     return withError(`/projects/${projectId}`, err, 'build');
   }
   redirect(`/projects/${projectId}?saved=build#build`);
+}
+
+export async function setChecksAction(form: FormData) {
+  const user = await requireUser();
+  const projectId = Number(field(form, 'projectId'));
+  try {
+    await setChecks(user.id, projectId, field(form, 'health'), field(form, 'command'));
+  } catch (err) {
+    return withError(`/projects/${projectId}`, err, 'umschalten');
+  }
+  redirect(`/projects/${projectId}?saved=umschalten#umschalten`);
 }
 
 export async function setReplicasAction(form: FormData) {

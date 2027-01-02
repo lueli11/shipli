@@ -2,7 +2,7 @@ import { Suspense, type ReactNode } from 'react';
 import { redirect } from 'next/navigation';
 import { hideAppUrl, runtimeLog } from '../../../src/deploy.ts';
 import { getLogSince, getProject, listDeployments, listEnvKeys, maybeTargets, rollbackTargets } from '../../../src/projects.ts';
-import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, rollbackAction, setBranchAction, setBuildAction, setDatabaseEnvAction, setEnvAction, setReplicasAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
+import { addDomainAction, createDatabaseAction, deleteDatabaseAction, deleteProjectAction, deployAction, googleAction, removeVolumeAction, rollbackAction, setBranchAction, setBuildAction, setChecksAction, setDatabaseEnvAction, setEnvAction, setReplicasAction, setVolumeAction, stopAction, unsetEnvAction } from '../../actions.ts';
 import { databaseState, DB_MAX_MIB, DB_MIN_MIB, getDatabase, isReady } from '../../../src/databases.ts';
 import { requireUser } from '../../session.ts';
 import { ErrorBox } from '../../error-box.tsx';
@@ -33,7 +33,7 @@ type Search = { error?: string; in?: string; value?: string; deployment?: string
 const TABS = ['uebersicht', 'deployments', 'logs', 'domains', 'env', 'build', 'kopien', 'ordner', 'datenbank', 'loeschen'] as const;
 type Tab = (typeof TABS)[number];
 // Fehler (in=…) und Rückmeldungen (saved=…) der Formulare öffnen den Reiter, in dem das Formular steht
-const TAB_OF: Record<string, Tab> = { google: 'domains', 'google-weg': 'domains', branch: 'build', 'ordner-backup': 'ordner', 'datenbank-backup': 'datenbank' };
+const TAB_OF: Record<string, Tab> = { google: 'domains', 'google-weg': 'domains', branch: 'build', umschalten: 'build', 'ordner-backup': 'ordner', 'datenbank-backup': 'datenbank' };
 
 /** Zeigt children, sobald ready mit true kommt, sonst otherwise. In <Suspense>, damit die Seite nicht darauf wartet. */
 async function When({ ready, otherwise, children }: { ready: Promise<boolean>; otherwise?: ReactNode; children: ReactNode }) {
@@ -349,6 +349,26 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
             </section>
           )}
 
+          {tab === 'build' && (
+            <section id="umschalten" {...card(3)}>
+              <h2 className="label mb-1">{t('Sicher umschalten')}</h2>
+              <p className="mb-4 text-sm text-muted">{t('Shipli schaltet erst auf die neue Version um, wenn sie läuft. Scheitert das, bleibt oder kommt die bisherige zurück. Hat die App einen dauerhaften Ordner oder passt keine zweite Kopie in deine Grenze, stoppt die bisherige zuerst: Dann ist die App offline, bis die neue läuft oder die bisherige wieder da ist, nach einem Fehler bis etwa vier Minuten. Beide Felder sind freiwillig und gelten ab dem nächsten Deploy.')}{saved === 'umschalten' && <> {t('Gespeichert.')}</>}</p>
+              {errorIn('umschalten')}
+              <form action={setChecksAction} className="space-y-4">
+                <input type="hidden" name="projectId" value={project.id} />
+                <div>
+                  <label className="field"><span>{t('Healthcheck-Pfad')}</span><input name="health" defaultValue={project.health_path ?? ''} placeholder="/health" maxLength={200} aria-describedby="health-hint" autoComplete="off" spellCheck={false} /></label>
+                  <p id="health-hint" className="mt-2 text-sm text-muted">{t('Gesund heisst Status 2xx oder 3xx. Leer: Es reicht, dass die App auf ihrem Port lauscht. Shipli fragt auch nach dem Deploy weiter: Eine Kopie, die 30 Sekunden lang nicht gesund antwortet, bekommt keine Besucher mehr, bis es wieder geht. Prüft der Pfad die Datenbank, sind bei deren Ausfall alle Kopien weg, also besser nur die App selbst prüfen.')}</p>
+                </div>
+                <div>
+                  <label className="field"><span>{t('Befehl vor dem Umschalten')}</span><input name="command" defaultValue={project.pre_deploy_command ?? ''} placeholder="npm run migrate" maxLength={500} aria-describedby="command-hint" autoComplete="off" spellCheck={false} /></label>
+                  <p id="command-hint" className="mt-2 text-sm text-muted">{t('Läuft nach jedem Build einmal, mit dem neuen Image, den Variablen und der Datenbank, höchstens 10 Minuten, und braucht so lange Platz für eine Kopie der App. Scheitert er, bleibt die bisherige Version. Der dauerhafte Ordner fehlt ihm, der hängt noch an der laufenden App. Beim Zurückrollen und beim Neustart ohne Build läuft er nicht. Eine Migration macht Shipli nie rückgängig, und die bisherige Version läuft kurz mit dem neuen Schema, nach einem Fehler auch länger: Sie muss damit umgehen können.')}</p>
+                </div>
+                <Submit className="btn-primary" busy={t('Speichert …')}>{t('Speichern')}</Submit>
+              </form>
+            </section>
+          )}
+
           {tab === 'kopien' && (
             <section id="kopien" {...card(1)}>
               <h2 className="label mb-1">{t('Kopien')}</h2>
@@ -401,7 +421,7 @@ export default async function ProjectPage(props: { params: Promise<{ id: string 
           {tab === 'datenbank' && (
             <section id="datenbank" {...card(1)}>
               <h2 className="label mb-1">{t('Datenbank')}</h2>
-              <p className="mb-4 text-sm text-muted">{t('Eigenes Postgres 18 nur für dieses Projekt, im Cluster-Modus mit zwei Instanzen auf verschiedenen Servern und automatischem Umschalten. Nur deine Apps erreichen es. Braucht')} {project.replicas > 1 ? t('zweimal') : t('einmal')} {t('512 MiB RAM aus deiner Grenze, die Grösse zählt zu Ordnern und Datenbanken')}{project.replicas > 1 && t(' (doppelt)')}{t('. Beim Build ist die Datenbank nicht erreichbar, Migrationen also im Startbefehl ausführen. Ob sie gesichert wird, legt der Admin fest.')}{saved === 'datenbank' && t(' Gespeichert.')}</p>
+              <p className="mb-4 text-sm text-muted">{t('Eigenes Postgres 18 nur für dieses Projekt, im Cluster-Modus mit zwei Instanzen auf verschiedenen Servern und automatischem Umschalten. Nur deine Apps erreichen es. Braucht')} {project.replicas > 1 ? t('zweimal') : t('einmal')} {t('512 MiB RAM aus deiner Grenze, die Grösse zählt zu Ordnern und Datenbanken')}{project.replicas > 1 && t(' (doppelt)')}{t('. Beim Build ist die Datenbank nicht erreichbar: Migrationen gehören unter „Build“ in den Befehl vor dem Umschalten. Ob sie gesichert wird, legt der Admin fest.')}{saved === 'datenbank' && t(' Gespeichert.')}</p>
               {errorIn('datenbank')}
               {!db ? (
                 <form action={createDatabaseAction} className="flex flex-wrap items-end gap-3">

@@ -354,3 +354,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_restore_per_project ON restores (project_i
 
 -- darf Shipli den Stand eines Deploys an den Commit schreiben (Recht statuses: write)? Eine App von vor dieser Spalte hat es nicht
 ALTER TABLE github_apps ADD COLUMN IF NOT EXISTS statuses boolean NOT NULL DEFAULT false;
+
+-- sicher umschalten (src/rollout.ts): Pfad, der vor dem Umschalten mit 2xx oder 3xx antworten muss, und ein Befehl, der
+-- einmal davor läuft, z. B. eine Migration. NULL: wie vorher, nur der Port zählt
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS health_path text;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS pre_deploy_command text;

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
+import { KubeConfig } from '@kubernetes/client-node';
 import type { TransactionSql } from 'postgres';
 import { sql } from './db.ts';
 import { defaultBranch, deploy, FAIL, STEP, hasImage, headSha, imageBytes, removeApp, removeNamespace, scaleApp, hideAppUrl, toName, validate, validateBranch, validateBuild, validateEnvKey, validateReplicas, validateVolumePath, type Build, type DeployInput } from './deploy.ts';
@@ -13,6 +14,7 @@ import { allocatedMib, dbInstances, getDatabase, refreshDbPolicy, scaleCopies } 
 import { mailFailedDeploy } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
 import { refuseRestoring } from './restore-lock.ts';
+import { openRollouts, undoRollout, validateCommand, validateHealthPath } from './rollout.ts';
 
 // Jede Abfrage filtert nach user_id: das ist die Grenze zwischen den Usern (bei Kubero fehlte genau das)
 
@@ -36,12 +38,12 @@ export async function listProjects(userId: number): Promise<(Project & { live: s
 const isId = (n: number) => Number.isSafeInteger(n) && n > 0;
 
 type ProjectDetails = Project & { google_verification: string | null; volume_path: string | null; volume_mib: number | null;
-  dockerfile: string | null; docker_context: string | null; docker_target: string | null; replicas: number; stopped: boolean };
+  dockerfile: string | null; docker_context: string | null; docker_target: string | null; health_path: string | null; pre_deploy_command: string | null; replicas: number; stopped: boolean };
 
 export async function getProject(userId: number, projectId: number): Promise<ProjectDetails | undefined> {
   if (!isId(projectId)) return undefined;
   const [p] = await sql<ProjectDetails[]>`
-    SELECT p.id, p.name, p.repo, p.branch, p.google_verification, p.volume_path, p.volume_mib, p.dockerfile, p.docker_context, p.docker_target, p.replicas, p.stopped, d.status, d.url FROM projects p
+    SELECT p.id, p.name, p.repo, p.branch, p.google_verification, p.volume_path, p.volume_mib, p.dockerfile, p.docker_context, p.docker_target, p.health_path, p.pre_deploy_command, p.replicas, p.stopped, d.status, d.url FROM projects p
     LEFT JOIN LATERAL (SELECT status, url FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
     WHERE p.id = ${projectId} AND p.user_id = ${userId}`;
   return p;
@@ -266,6 +268,20 @@ export async function failStaleDeploys(): Promise<void> {
     if (!(await endDeploy(id, { status: 'failed' }, '\nAbgebrochen: die Shipli-Replika, die den Deploy ausführte, antwortet nicht mehr. Einfach neu deployen.\n', true))) continue;
     void mailFailedDeploy(id);
     void reportDeploy(id);
+  }
+}
+
+/**
+ * Rollouts, deren Deploy gescheitert ist, ohne dass er selbst zurückstellen konnte: seine Replika ist gestorben, oder die
+ * Kubernetes-API antwortete nicht. Läuft mit der Messung (src/metrics.ts).
+ */
+export async function undoFailedRollouts(): Promise<void> {
+  const kc = new KubeConfig();
+  kc.loadFromDefault();
+  for (const { user, project, deploy } of await openRollouts(kc)) {
+    const [d] = await sql`SELECT 1 FROM deployments d JOIN projects p ON p.id = d.project_id JOIN users u ON u.id = p.user_id
+      WHERE d.id = ${deploy} AND p.name = ${project} AND u.name = ${user} AND d.status = 'failed'`;
+    if (d) await undoRollout(kc, user, project, deploy).catch((err) => console.warn(`Zurückstellen von ${user}/${project}: ${(err as Error).message}`));
   }
 }
 
@@ -554,6 +570,15 @@ export async function setBuild(userId: number, projectId: number, build: Build):
   if (!p) throw new Error('Projekt nicht gefunden');
 }
 
+/** Healthcheck-Pfad und Befehl vor dem Umschalten, leer = ohne; gilt ab dem nächsten Deploy. */
+export async function setChecks(userId: number, projectId: number, healthPath: string | null, command: string | null): Promise<void> {
+  const [health, cmd] = [healthPath?.trim() || null, command?.trim() || null];
+  if (health) validateHealthPath(health);
+  if (cmd) validateCommand(cmd);
+  const [p] = isId(projectId) ? await sql`UPDATE projects SET health_path = ${health}, pre_deploy_command = ${cmd} WHERE id = ${projectId} AND user_id = ${userId} RETURNING id` : [];
+  if (!p) throw new Error('Projekt nicht gefunden');
+}
+
 /**
  * Branch wechseln, leer = Standard-Branch; gilt ab dem nächsten Deploy. Ein Push, der auf das Ende eines Builds wartet, war
  * auf dem alten und fällt weg, ausser der neue heisst gleich (vom Standard-Branch auf main). Was gerade vom alten baut, geht nicht mehr live (runDeploy).
@@ -660,6 +685,7 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   const stillWanted = async () => {
     const [p] = await sql<{ branch: string | null }[]>`SELECT p.branch FROM deployments d JOIN projects p ON p.id = d.project_id WHERE d.id = ${id} AND d.status = 'building'`;
     if (!p) throw new Error('Der Deploy wurde inzwischen abgebrochen');
+    if (await isSuspended(userId)) throw new Error('Das Konto ist gesperrt');
     // Zurückrollen hängt nicht am Branch
     if (!input.digest && p.branch !== setting && p.branch !== input.branch) throw new Error('Das Projekt wurde inzwischen auf einen anderen Branch umgestellt, darum geht dieser Stand nicht live. Einfach neu deployen.');
   };
@@ -671,8 +697,11 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
     if (!input.digest) await waitForTurn(id, out);
     // das Warten kann lange dauern, für einen alten Branch gar nicht erst bauen
     await stillWanted();
-    if (await isSuspended(userId)) throw new Error('Das Konto ist gesperrt');
     const env = await sql<{ project_id: number; key: string; value: string }[]>`SELECT e.project_id, e.key, e.value FROM project_env e JOIN projects p ON p.id = e.project_id
+      WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
+    const [checks] = await sql<{ health_path: string | null; pre_deploy_command: string | null; sha: string | null; digest: string | null }[]>`
+      SELECT p.health_path, p.pre_deploy_command, d.sha, d.digest FROM projects p
+      LEFT JOIN LATERAL (SELECT sha, digest FROM deployments WHERE project_id = p.id AND status = 'done' ORDER BY -id LIMIT 1) d ON true
       WHERE p.user_id = ${userId} AND p.name = ${input.project}`;
     // Zurückrollen baut nichts: es braucht weder GitHub noch Platz in zot
     const app = input.digest ? undefined : await githubApp(userId);
@@ -701,6 +730,9 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
         uploadLimit: room?.left,
         onUpload: (bytes) => { uploaded = bytes; },
         beforeRollout: stillWanted,
+        health: checks?.health_path ?? undefined,
+        command: checks?.pre_deploy_command ?? undefined,
+        previous: checks?.sha ? { deploy: id, sha: checks.sha, digest: checks.digest } : undefined,
       }, out)),
     };
   } catch (err) {

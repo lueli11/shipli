@@ -10,12 +10,15 @@ cd "$(dirname "$0")/.."
 . infra/cluster.sh
 repo=${SHIPLI_REPO:-lueli11/shipli}
 log=$state/update.log
+# Meldung, dass es diesen Rechner gibt (src/update.ts, ready)
+seen="INSERT INTO settings (key, value) VALUES ('updater', to_jsonb(now())) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
 
 # Text für SQL: base64, damit nichts aus dem Log als SQL gilt. Ohne halbe Zeichen und Steuerzeichen, die Postgres ablehnt
 text() { printf "convert_from(decode('%s', 'base64'), 'UTF8')" "$(iconv -c -f UTF-8 -t UTF-8 | tr -d '\000\033' | base64 | tr -d '\n')"; }
-# Stand in die Datenbank. Während des Ausrollens antwortet sie manchmal kurz nicht, dann zählt das nächste Mal
+# Stand in die Datenbank, zugleich die Meldung, denn während eines langen Updates kommt sonst keine. Beim Ausrollen antwortet
+# die Datenbank manchmal kurz nicht, dann zählt das nächste Mal
 report() {
-  sqlq "UPDATE updates SET status = '$1', alive_at = now(), finished_at = CASE WHEN '$1' <> 'running' THEN now() END, log = $(tail -n 80 "$log" | tail -c 8000 | text) WHERE id = $id" >/dev/null 2>&1
+  sqlq "WITH seen AS ($seen) UPDATE updates SET status = '$1', alive_at = now(), finished_at = CASE WHEN '$1' <> 'running' THEN now() END, log = $(tail -n 80 "$log" | tail -c 8000 | text) WHERE id = $id" >/dev/null 2>&1
 }
 finish() {
   for _ in $(seq 1 24); do report "$1" && exit 0; sleep 5; done
@@ -39,7 +42,7 @@ has_image() { (pin "ghcr.io/$repo:$tag") >/dev/null 2>&1; }
 
 # Melden, dass es diesen Rechner gibt, und den Auftrag holen. Die Sperre hält install/proxmox.sh: läuft laut Datenbank noch
 # ein Update, ist es also abgebrochen. Ein alter Auftrag verfällt, er soll nicht Tage später überraschen
-row=$(sqlq "WITH seen AS (INSERT INTO settings (key, value) VALUES ('updater', to_jsonb(now())) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value),
+row=$(sqlq "WITH seen AS ($seen),
   old AS (UPDATE updates SET status = 'failed', finished_at = now(), log = log || CASE status WHEN 'running' THEN E'\nInterrupted, for example by a restart of this machine. Run shipli update to finish it.'
     ELSE 'Nobody picked this up within 15 minutes, nothing was changed.' END WHERE status = 'running' OR status = 'waiting' AND created_at < now() - interval '15 minutes'),
   next AS (UPDATE updates SET status = 'running', alive_at = now() WHERE status = 'waiting' AND created_at >= now() - interval '15 minutes' RETURNING id)

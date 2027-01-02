@@ -907,6 +907,7 @@ describe('Updates aus der Oberfläche', { concurrency: 4, skip: ownDb || (proces
     c.order();
     await c.check();
     assert.equal(c.last(), 'failed|v0.5.2|f');
+    assert.equal(c.q("SELECT (value #>> '{}')::timestamptz >= finished_at FROM settings, updates WHERE key = 'updater'"), 't', 'auch nach einem langen Update geht der Knopf gleich wieder');
     assert.match(c.log(), /nothing was changed/);
     assert.equal(c.version(), 'v0.5.1');
   });

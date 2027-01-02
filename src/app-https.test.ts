@@ -96,7 +96,9 @@ async function setup(tag: string, ...names: string[]) {
 test('Weiterleitung gewinnt gegen die App, verliert gegen den Solver von cert-manager, und bleibt nicht im Browser hängen', () => {
   const [mw, route] = redirectManifests({ id: 1, name: 'blog', user: 'anna', quiet: false, url: null }, 'blog--anna.example.com') as unknown as { spec: any }[];
   const [r] = route.spec.routes;
-  assert.ok(r.priority > r.match.length && r.priority < `${r.match} && Path(\`/.well-known/acme-challenge/x\`)`.length);
+  const app = 'Host(`blog--anna.example.com`)';
+  assert.ok(r.priority > app.length && r.priority < `${app} && Path(\`/.well-known/acme-challenge/x\`)`.length);
+  assert.equal(r.match, `${app} && !Header(\`X-Forwarded-Proto\`, \`https\`)`, 'wer schon per HTTPS bei einem Proxy davor ist, bleibt dort');
   assert.deepEqual(mw.spec.redirectScheme, { scheme: 'https', permanent: false });
 });
 

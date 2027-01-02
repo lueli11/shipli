@@ -50,8 +50,10 @@ export function redirectManifests(a: App, host: string): KubernetesObject[] {
       metadata: { ...metaOf(a), name: `${name}-http` },
       spec: {
         entryPoints: ['web'],
-        // ohne Angabe gilt die Länge der Regel: eins über der Route der App, aber unter dem Solver von cert-manager (mit Pfad)
-        routes: [{ ...rule, priority: rule.match.length + 1, services: [{ name: a.name, port: 80 }], middlewares: [{ name: `${name}-weiter` }] }],
+        // ohne Angabe gilt die Länge der Regel: eins über der Route der App, aber unter dem Solver von cert-manager (mit Pfad).
+        // Nicht für Besucher, die schon per HTTPS bei einem Proxy davor sind (SHIPLI_TRUSTED_IPS, nur ihm glaubt Traefik den
+        // Header): er kann eine eigene Domain auf diese Adresse umschreiben, und die Weiterleitung führte davon weg
+        routes: [{ ...rule, match: `${rule.match} && !Header(\`X-Forwarded-Proto\`, \`https\`)`, priority: rule.match.length + 1, services: [{ name: a.name, port: 80 }], middlewares: [{ name: `${name}-weiter` }] }],
       },
     },
   ] as unknown as KubernetesObject[];

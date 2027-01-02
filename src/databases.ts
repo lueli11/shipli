@@ -132,7 +132,7 @@ export async function createDatabase(user: User, projectId: number, sizeMib: num
       throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.used)}${instances > 1 ? `; im Cluster-Modus zählt die Datenbank doppelt (${gb(need)})` : ''}. Frag den Admin nach mehr.`);
     }
     try {
-      await tx`INSERT INTO project_databases (project_id, size_mib, env_name) VALUES (${projectId}, ${sizeMib}, ${envName})`;
+      await tx`INSERT INTO project_databases (project_id, size_mib) VALUES (${projectId}, ${sizeMib})`;
     } catch (err) {
       if ((err as { code?: string }).code === '23505') throw new Error('Dieses Projekt hat schon eine Datenbank');
       throw err;
@@ -146,7 +146,8 @@ export async function createDatabase(user: User, projectId: number, sizeMib: num
     await sql`DELETE FROM project_databases WHERE project_id = ${projectId}`;
     throw err;
   }
-  if (envName) await patchAppEnv(kc, user.name, project.name, envName);
+  // erst jetzt: scheitert das Anlegen, hat kein Deploy inzwischen die Variable ausgerollt
+  if (envName) await setDatabaseEnv(user, projectId, envName);
 }
 
 /** Zugeteilte MiB (Ordner plus Datenbanken mal Instanzen) eines Users; zählt gegen volume_limit. */
@@ -217,14 +218,22 @@ export async function setDatabaseEnv(user: User, projectId: number, envName: str
   if (!project) throw new Error('Projekt nicht gefunden');
   const [d] = await sql`UPDATE project_databases SET env_name = ${envName} WHERE project_id = ${projectId} RETURNING 1`;
   if (!d) throw new Error('Dieses Projekt hat keine Datenbank');
-  await patchAppEnv(kube(), user.name, project.name, envName);
+  await patchAppEnv(user, projectId, project.name);
 }
 
-/** Ersetzt die Variablen des App-Containers; ein noch nie deploytes Projekt bekommt sie beim ersten Deploy. */
-async function patchAppEnv(kc: KubeConfig, user: string, project: string, envName: string | null) {
-  await kc.makeApiClient(AppsV1Api).patchNamespacedDeployment({
-    name: project, namespace: namespaceOf(user), body: [{ op: 'replace', path: '/spec/template/spec/containers/0/env', value: appEnv(project, envName) }],
-  }).catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
+/**
+ * Bringt die Variablen des App-Containers auf den Stand von project_databases; ein noch nie deploytes Projekt bekommt sie
+ * beim ersten Deploy. Liest danach nochmals: wer die Zeile ändert, patcht erst nachher, so gewinnt immer der letzte Stand.
+ */
+export async function patchAppEnv(user: User, projectId: number, project: string): Promise<void> {
+  const apps = kube().makeApiClient(AppsV1Api);
+  const read = async () => (await getDatabase(user.id, projectId))?.env_name ?? null;
+  for (let env = await read(), patched: string | null | undefined; env !== patched; env = await read()) {
+    await apps.patchNamespacedDeployment({
+      name: project, namespace: namespaceOf(user.name), body: [{ op: 'replace', path: '/spec/template/spec/containers/0/env', value: appEnv(project, env) }],
+    }).catch((err) => { if ((err as { code?: number }).code !== 404) throw err; });
+    patched = env;
+  }
 }
 
 /** Löscht Cluster, Volumes und Daten; vorher die Variable, sonst startet ein neuer App-Pod ohne ihr Secret nicht. */
@@ -232,13 +241,12 @@ export async function deleteDatabase(user: User, projectId: number, confirm: str
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
   if (confirm.trim() !== project.name) throw new Error(`Zum Löschen genau "${project.name}" eintippen`);
-  const db = await getDatabase(user.id, projectId);
-  if (!db) throw new Error('Dieses Projekt hat keine Datenbank');
+  if (!(await getDatabase(user.id, projectId))) throw new Error('Dieses Projekt hat keine Datenbank');
   await refuseRestoring(sql, user.id, projectId);
-  const kc = kube();
-  if (db.env_name) await patchAppEnv(kc, user.name, project.name, null);
+  // auch in der Zeile, sonst bringt ein laufender Deploy sie zurück; immer, falls ein früherer Versuch nur die Zeile schaffte
+  await setDatabaseEnv(user, projectId, null);
   // zuerst im Cluster: schlägt das fehl, bleibt die Zeile und Löschen lässt sich wiederholen
-  await deleteIfExists(KubernetesObjectApi.makeApiClient(kc), 'postgresql.cnpg.io/v1', 'Cluster', dbOf(project.name), namespaceOf(user.name));
+  await deleteIfExists(KubernetesObjectApi.makeApiClient(kube()), 'postgresql.cnpg.io/v1', 'Cluster', dbOf(project.name), namespaceOf(user.name));
   await sql`DELETE FROM project_databases WHERE project_id = ${projectId}`;
 }
 

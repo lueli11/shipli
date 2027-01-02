@@ -16,6 +16,7 @@ A self-hosted Vercel: Next.js and Postgres, deploys GitHub repos into a k3s clus
 - Node 24 runs the TypeScript directly: imports with `.ts`, no enums, no parameter properties.
 - Never run `deploy/release.sh`, `infra/*.sh`, `install/*.sh` or `kubectl` unless you were asked to. They act on real servers.
 - Before you finish: `npx tsc --noEmit`, `npm test`, and `npm run test:pages` if you touched `app/`.
+- If the machine has a `shipli-test` command (`command -v shipli-test`), put it in front of everything that needs Docker, k3d or Postgres: `shipli-test npm test`, `shipli-test scripts/deploy-test.sh`. It copies the worktree to a separate test machine and runs the command there. Do not create clusters or test databases locally then. Run it without arguments for the options.
 
 Guides for common work, read the one that fits: [run-locally](.claude/skills/run-locally/SKILL.md), [add-feature](.claude/skills/add-feature/SKILL.md), [write-test](.claude/skills/write-test/SKILL.md), [review-pr](.claude/skills/review-pr/SKILL.md).
 

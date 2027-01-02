@@ -17,6 +17,7 @@ import { quotaManifests, type Limits } from './limits.ts';
 import { validateEnvKey } from './env-file.ts';
 import { parseQuantity } from './metrics.ts';
 import { GATE_PORT, PUSH_GATE, readGateLog } from './push-gate.ts';
+import { deadline } from './watch.ts';
 
 export { validateEnvKey };
 
@@ -569,14 +570,38 @@ export async function imageBytes(user: string, project: string, sha: string): Pr
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function waitFor<T>(what: string, timeoutMs: number, check: () => Promise<T | undefined>): Promise<T> {
+/** Kubernetes-API kurz weg oder überlastet? Bricht die Verbindung ab, wirft client-node einen TypeError mit cause, ohne code. */
+function isOutage(err: unknown): boolean {
+  const { code, cause } = err as { code?: number; cause?: unknown };
+  return code === 429 || code! >= 500 || (err instanceof TypeError && !!cause);
+}
+
+/** Meldung für den User; was die API sagte, samt HTTP-Headern, nur ins Log des Servers. */
+function outageError(what: string, err: unknown): Error {
+  console.warn(`${what}: ${(err as Error).message}`);
+  return new Error(`Die Kubernetes-API war zu lange nicht erreichbar (${what}). Versuch es in ein paar Minuten nochmals.`);
+}
+
+/**
+ * Fragt, bis check etwas liefert. Setzt die Kubernetes-API aus, fragt es bis zur Frist weiter, jeder andere Fehler bricht
+ * sofort ab. check läuft also mehrmals und darf nur lesen oder etwas tun, was wiederholt nichts ändert.
+ */
+export async function waitFor<T>(what: string, timeoutMs: number, check: () => Promise<T | undefined>, answerMs = 30_000): Promise<T> {
   const end = Date.now() + timeoutMs;
+  let outage: unknown;
   while (Date.now() < end) {
-    const v = await check();
-    if (v !== undefined) return v;
+    try {
+      // eine stumme Verbindung gibt client-node erst nach 5 min auf, länger als die meisten Fristen
+      const v = await deadline(check(), answerMs);
+      if (v !== undefined) return v;
+      outage = undefined;
+    } catch (err) {
+      if (!isOutage(err)) throw err;
+      outage = err;
+    }
     await sleep(2000);
   }
-  throw new Error(`Zeitüberschreitung: ${what}`);
+  throw outage ? outageError(what, outage) : new Error(`Zeitüberschreitung: ${what}`);
 }
 
 const containerState = (pod: V1Pod, name: string) =>
@@ -663,7 +688,7 @@ export async function followLog(open: (to: Writable) => Promise<AbortController>
     const whole = await read();
     const over = await ended().then((x) => { answered = Date.now(); return x; }, (err) => {
       // aufgeben statt ewig warten, aber nicht schon, weil ein API-Server gerade neu startet
-      if (Date.now() - answered > quietMs * 10) throw err;
+      if (Date.now() - answered > quietMs * 10) throw isOutage(err) ? outageError('Build-Log', err) : err;
       return false;
     });
     // Container fertig, sein Log aber nicht mehr zu bekommen (Node weg): ob der Build geglückt ist, sagt der Job
@@ -699,7 +724,8 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
   const owner = [{ apiVersion: 'batch/v1', kind: 'Job', name: jobName, uid: job.metadata!.uid! }];
   for (const s of [envSecret, gitSecret]) {
     // client-node schickt hier einen JSON-Patch (Liste von Operationen), kein Merge-Objekt
-    if (s) await core.patchNamespacedSecret({ name: s.metadata!.name!, namespace: ns, body: [{ op: 'add', path: '/metadata/ownerReferences', value: owner }] });
+    // wiederholen schadet nicht: add ersetzt, was schon da steht, und das Secret gehört nur diesem Build
+    if (s) await waitFor('Build-Secret', 60_000, () => core.patchNamespacedSecret({ name: s.metadata!.name!, namespace: ns, body: [{ op: 'add', path: '/metadata/ownerReferences', value: owner }] }));
   }
   out.write(`Build-Job ${ns}/${jobName}\n`);
 
@@ -733,7 +759,7 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     const s = (await batch.readNamespacedJob({ name: jobName, namespace: ns })).status;
     return s?.succeeded ? 'ok' : s?.failed ? 'failed' : undefined;
   });
-  const gateLog = await core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 })
+  const gateLog = await waitFor('Log des Wächters', 60_000, () => core.readNamespacedPodLog({ name: podName, namespace: ns, container: 'push', tailLines: 200 }))
     .catch((err) => void console.warn(`Wächter von ${podName}: ${(err as Error).message}`));
   const gate = readGateLog(gateLog ?? '');
   // Log weg (Pod gelöscht, Node ausgefallen): das Schlimmste annehmen, sonst füllte jemand zot mit abgebrochenen Builds
@@ -742,7 +768,7 @@ async function build(kc: KubeConfig, input: DeployInput, sha: string, out: NodeJ
     if (gate.full) throw new Error(`Das Image braucht mehr Platz, als du noch frei hast (${((input.uploadLimit ?? 0) / 2 ** 30).toFixed(1)} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.`);
     throw new Error('Build fehlgeschlagen, Details im Log oben');
   }
-  const digest = digestOf((await stateOf('build'))?.terminated?.message);
+  const digest = await waitFor('Digest', 60_000, async () => digestOf((await stateOf('build'))?.terminated?.message) ?? '');
   if (!digest) throw new Error('Build ohne Digest');
   return digest;
 }
@@ -790,7 +816,7 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   const objects = KubernetesObjectApi.makeApiClient(kc);
   const core = kc.makeApiClient(CoreV1Api);
   const namespace = namespaceOf(input.user);
-  const quota = await core.readNamespacedResourceQuota({ name: 'shipli-default', namespace }).catch(() => undefined);
+  const quota = await waitFor('Grenze', 60_000, () => core.readNamespacedResourceQuota({ name: 'shipli-default', namespace })).catch(() => undefined);
   const surge = !!input.volume || surgeFits(input.user, input.limits, quota?.status);
   if (input.volume) out.write(`${STEP}Mit dauerhaftem Ordner ${input.volume.path}: die alte Version stoppt zuerst\n`);
   else if (!surge) out.write(`${STEP}Kein Platz für einen zweiten Pod, die alte Version stoppt zuerst\n`);

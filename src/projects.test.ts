@@ -52,6 +52,10 @@ let onHead: (() => Promise<void>) | undefined;
 let appPods: unknown[] = [];
 let unobserved = 0;
 const appLogs: string[] = [];
+// Aussetzer der Kubernetes-API: nach skip passenden Anfragen scheitert eine, mit 503 oder abgerissener Verbindung
+let outage: { at: RegExp; skip: number; cut: boolean } | undefined;
+// belegte Grenze des Users, sonst kennt die API sie nicht
+let quotaUsed: Record<string, string> | undefined;
 // Namespaces, die es schon gibt, und jede NetworkPolicy, die ankam
 const namespaces = new Set<string>();
 const clusterPatches: unknown[] = [];
@@ -62,6 +66,12 @@ const dbStatus = { spec: { instances: 1 }, status: { phase: 'Cluster in healthy 
 
 async function cluster(req: IncomingMessage, res: ServerResponse) {
   const { pathname } = new URL(req.url!, 'http://x');
+  if (outage?.at.test(`${req.method} ${req.url}`) && outage.skip-- === 0) {
+    const { cut } = outage;
+    outage = undefined;
+    if (cut) return void req.socket.destroy();
+    return void res.writeHead(503, { 'Content-Type': 'text/plain' }).end('apiserver not ready');
+  }
   let body = '';
   for await (const chunk of req) body += chunk;
   if (req.method === 'DELETE') await onDelete?.();
@@ -96,6 +106,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   if (pathname.endsWith('/log') && req.url!.includes('container=push')) return void res.writeHead(200, { 'Content-Type': 'text/plain' }).end(gateLog);
   if (pathname.endsWith('/log')) return req.url!.includes('container=build') ? buildLog(res) : void res.end('geholt\n');
+  if (quotaUsed && req.method === 'GET' && pathname.includes('/resourcequotas/')) return json({ status: { used: quotaUsed } });
   if (req.method === 'GET' && namespaces.has(last)) return json({});
   if (last === 'kubernetes') return json({ endpoints: [{ addresses: ['10.0.0.11'] }], ports: [{ port: 6443 }] });
   if (dumpJob && req.method === 'POST' && last === 'jobs') {
@@ -260,6 +271,39 @@ test('Scheitert schon das Holen (z. B. Dockerfile fehlt), endet der Deploy sofor
     [cloneFails, buildStatus] = [undefined, { succeeded: 1 }];
   }
 });
+
+// ein einziges 503 beendete den Deploy als gescheitert, obwohl der Build weiterlief oder die neue Version schon lief
+for (const [what, kind, at, skip] of [
+  ['Pod des Builds suchen', '503', /^GET .*\/pods\?labelSelector=job-name/, 0],
+  ['Secret an den Job hängen', 'Abbruch', /^PATCH .*\/shipli-builds\/secrets\//, 0],
+  ['Schritt des Builds', '503', /^GET .*\/pods\/b1-pod$/, 0],
+  ['Ende des Builds', 'Abbruch', /^GET .*\/jobs\/b1$/, 3], // davor fragt followLog einmal pro Schritt
+  ['Log des Wächters', '503', /^GET .*container=push/, 0],
+  ['Digest', 'Abbruch', /^GET .*\/pods\/b1-pod$/, 8], // die letzte Abfrage des Pods
+  ['Grenze des Users', 'Abbruch', /^GET .*\/resourcequotas\//, 0],
+  ['Rollout', '503', /^GET .*\/deployments\/app$/, 0],
+] as const) {
+  test(`Kubernetes-API setzt kurz aus (${what}, ${kind}): der Deploy läuft trotzdem durch`, { ...db, timeout: 60_000 }, async () => {
+    const u = await newUser(`aus${at.source.length}-${skip}`);
+    const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+    const { left } = await registryRoom(u.id, u.name);
+    quotaUsed = { pods: '1000' };
+    outage = { at, skip, cut: kind === 'Abbruch' };
+    try {
+      const d = await startDeploy(u, id, sha);
+      await d.run();
+      const done = (await getDeployment(u.id, d.id))!;
+      assert.equal(outage, undefined, 'der Aussetzer kam nie');
+      assert.equal(done.status, 'done', done.log);
+      // ohne die Grenze startete der neue Pod neben dem alten und scheiterte an ihr
+      assert.match(done.log, /Kein Platz für einen zweiten Pod/);
+      // ohne Log des Wächters galt der ganze freie Platz als hochgeladen, der User konnte 3 h nicht mehr bauen
+      assert.equal((await registryRoom(u.id, u.name)).left, left);
+    } finally {
+      [outage, quotaUsed] = [undefined, undefined];
+    }
+  });
+}
 
 /** Baut einen Commit aus einem Zeichen, das Image bekommt dasselbe Zeichen als Digest. */
 async function deployed(u: User, id: number, c: string, digest = c) {

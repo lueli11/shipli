@@ -756,6 +756,7 @@ export const EN: Record<string, string> = {
     'The image of deployment #{0} no longer exists. Revert the commit on GitHub, then Shipli builds the old version again.',
   'Der Deploy wurde inzwischen abgebrochen': 'The deployment has been cancelled in the meantime',
   'Zeitüberschreitung: {0}': 'Timeout: {0}',
+  'Die Kubernetes-API war zu lange nicht erreichbar ({0}). Versuch es in ein paar Minuten nochmals.': 'The Kubernetes API could not be reached for too long ({0}). Try again in a few minutes.',
   'Build fehlgeschlagen, Details im Log oben': 'Build failed, see the log above',
   'Das Image braucht mehr Platz, als du noch frei hast ({0} GiB). Mach es kleiner, lösche ein Projekt oder frag den Admin nach mehr.': 'The image needs more space than you have left ({0} GiB). Make it smaller, delete a project or ask the admin for more.',
   'Build ohne Digest': 'Build without digest',

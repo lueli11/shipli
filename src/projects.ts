@@ -9,7 +9,7 @@ import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
-import { allocatedMib, dbInstances, getDatabase, refreshDbPolicy, scaleCopies } from './databases.ts';
+import { allocatedMib, checkCopies, dbInstances, getDatabase, refreshDbPolicy, scaleCopies } from './databases.ts';
 import { mailFailedDeploy } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
 import { refuseRestoring } from './restore-lock.ts';
@@ -420,21 +420,35 @@ export async function setReplicas(user: User, projectId: number, replicas: numbe
   validateReplicas(replicas);
   const project = await getProject(user.id, projectId);
   if (!project) throw new Error('Projekt nicht gefunden');
-  await sql.begin(async (tx) => {
+  const started = await checkCopies(user, project, !!(await getDatabase(user.id, projectId)), replicas);
+  // Kubernetes davor und danach, nie darin: bleibt die API stumm, hielte die Sperre minutenlang das ganze Konto und eine Verbindung fest
+  const database = await sql.begin(async (tx) => {
     // FOR UPDATE: users wie in setVolume (Grenze, Ordner), projects gegen einen Deploy, der gerade beginnt
     const [u] = await tx<{ limit: number; used: number }[]>`SELECT u.volume_limit AS limit, (${allocatedMib(user.id)}) AS used FROM users u WHERE u.id = ${user.id} FOR UPDATE`;
-    const [p] = await tx<{ replicas: number; stopped: boolean; volume_mib: number | null; size_mib: number | null }[]>`
-      SELECT p.replicas, p.stopped, p.volume_mib, d.size_mib FROM projects p LEFT JOIN project_databases d ON d.project_id = p.id
+    const [p] = await tx<{ replicas: number; volume_mib: number | null; size_mib: number | null }[]>`
+      SELECT p.replicas, p.volume_mib, d.size_mib FROM projects p LEFT JOIN project_databases d ON d.project_id = p.id
       WHERE p.id = ${projectId} AND p.user_id = ${user.id} FOR UPDATE OF p`;
     if (!u || !p) throw new Error('Projekt nicht gefunden');
     await refuseBuilding(tx, user.id, projectId);
     if (replicas > 1 && p.volume_mib) throw new Error('Ein dauerhafter Ordner hängt nur an einem Pod, im Cluster-Modus geht das nicht');
     const more = (p.size_mib ?? 0) * (dbInstances(replicas) - dbInstances(p.replicas));
     if (more > 0 && u.used + more > u.limit) throw new Error(`Ordner und Datenbanken dürfen zusammen ${gb(u.limit)} haben, frei sind noch ${gb(u.limit - u.used)}; im Cluster-Modus zählt die Datenbank doppelt (${gb(p.size_mib! * 2)}). Frag den Admin nach mehr.`);
-    // zuerst im Cluster: schlägt das fehl, bleibt die alte Zahl stehen und Speichern lässt sich wiederholen
-    await scaleCopies(user, { name: project.name, replicas: p.replicas, running: !!project.url && !p.stopped, database: !!p.size_mib }, replicas);
     await tx`UPDATE projects SET replicas = ${replicas} WHERE id = ${projectId} AND user_id = ${user.id}`;
+    return !!p.size_mib;
   });
+  if (!started) return;
+  try {
+    // danach nochmals fragen: wer inzwischen stoppt oder eine andere Zahl speichert, soll nicht überschrieben werden
+    let done: typeof project | undefined;
+    for (let now; (now = await getProject(user.id, projectId)) && (now.replicas !== done?.replicas || now.stopped !== done.stopped); done = now) {
+      // ein Zurückholen, das eben begann, hält die App selbst an und startet sie mit der neuen Zahl
+      await refuseRestoring(sql, user.id, projectId);
+      await scaleCopies(user, now, database);
+    }
+  } catch (err) {
+    console.warn(`Kopien von ${user.name}/${project.name}: ${(err as Error).message}`);
+    throw new Error('Die Zahl der Kopien ist gespeichert, aber im Cluster noch nicht überall umgesetzt. Speichere sie gleich nochmals.');
+  }
 }
 
 type Started = Awaited<ReturnType<typeof startDeploy>>;

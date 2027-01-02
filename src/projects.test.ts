@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
@@ -984,6 +984,48 @@ test('Kopien ändern: App und Datenbank ohne neuen Build, höchstens zwei Instan
   } finally {
     namespaces.delete('shipli-default');
     namespaces.delete('kopien-data');
+  }
+});
+
+// alles lief in einer Transaktion: bei einer stummen Kubernetes-API blieb das ganze Konto gesperrt, und ein paar Klicks belegten alle Verbindungen
+test('Kopien ändern, während die Kubernetes-API stumm bleibt: nichts ist gesperrt, nochmals speichern holt es nach', db, async () => {
+  const u = await newUser('stumm3');
+  const id = await createProject(u, 'stumm3', 'https://github.com/lueli11/webseite');
+  await deployed(u, id, 'd');
+  const now = async () => [(await getProject(u.id, id))!.replicas, pods.get('stumm3')];
+  let onScale: (() => Promise<unknown>) | undefined;
+  const slow = createServer(async (req, res) => {
+    if (req.method === 'PATCH' && req.url!.includes('/deployments/')) await onScale?.();
+    await cluster(req, res);
+  });
+  await new Promise<void>((r) => slow.listen(0, '127.0.0.1', r));
+  const config = process.env.KUBECONFIG!;
+  process.env.KUBECONFIG = `${config}-stumm`;
+  writeFileSync(process.env.KUBECONFIG, readFileSync(config, 'utf8').replace(url, `http://127.0.0.1:${(slow.address() as AddressInfo).port}`));
+  namespaces.add('shipli-default');
+  try {
+    const waiting = Promise.withResolvers<void>();
+    onScale = () => (waiting.resolve(), new Promise(() => {}));
+    const change = assert.rejects(setReplicas(u, id, 3), /ist gespeichert, aber im Cluster noch nicht überall umgesetzt/);
+    await Promise.race([waiting.promise, change]);
+    await sql`SELECT 1 FROM users u JOIN projects p ON p.user_id = u.id WHERE p.id = ${id} FOR UPDATE NOWAIT`;
+    slow.closeAllConnections();
+    await change;
+    assert.deepEqual(await now(), [3, 1]);
+
+    onScale = undefined;
+    await setReplicas(u, id, 3);
+    assert.deepEqual(await now(), [3, 3]);
+
+    // inzwischen gestoppt: die App geht nicht wieder an
+    onScale = () => (onScale = undefined, setStopped(u, id, true));
+    await setReplicas(u, id, 2);
+    assert.deepEqual(await now(), [2, 0]);
+  } finally {
+    process.env.KUBECONFIG = config;
+    namespaces.delete('shipli-default');
+    slow.closeAllConnections();
+    slow.close();
   }
 });
 

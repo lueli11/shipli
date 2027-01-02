@@ -2,10 +2,10 @@ import type { ReactNode } from 'react';
 import type { Viewport } from 'next';
 import { headers } from 'next/headers';
 import { after } from 'next/server';
-import { Bricolage_Grotesque, Instrument_Sans } from 'next/font/google';
 import { setUserLang } from '../src/auth.ts';
 import { currentUser } from './session.ts';
 import { logoutAction } from './actions.ts';
+import { fonts } from './fonts.ts';
 import { Nav } from './nav.tsx';
 import './globals.css';
 import { Submit } from './submit.tsx';
@@ -14,10 +14,6 @@ import { BackupNotice } from './backup-notice.tsx';
 import { ClusterNotice } from './cluster-notice.tsx';
 import { LangProvider, LangSwitch } from './lang.tsx';
 import { UpdateNotice, Version } from './version.tsx';
-
-// next/font lädt die Schriften beim Build, zur Laufzeit geht keine Anfrage an Google
-const display = Bricolage_Grotesque({ subsets: ['latin'], variable: '--font-display-face', weight: ['500', '700', '800'] });
-const body = Instrument_Sans({ subsets: ['latin'], variable: '--font-body' });
 
 export const metadata = { title: { default: 'Shipli', template: '%s · Shipli' }, icons: { icon: '/icon.svg' } };
 export const viewport: Viewport = { themeColor: '#242933' };
@@ -29,7 +25,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   // Karten gleiten nur beim ersten Besuch herein (.rise): Links laden die Seite neu, jeder Klick würde sonst darauf warten
   const entrance = (await headers()).get('sec-fetch-site') !== 'same-origin';
   return (
-    <html lang={t.locale} className={`${display.variable} ${body.variable}`}>
+    <html lang={t.locale} className={fonts}>
       <body className={`min-h-dvh font-sans antialiased${entrance ? ' entrance' : ''}`}>
         <LangProvider lang={t.lang}>
         {user ? (

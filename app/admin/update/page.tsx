@@ -66,7 +66,8 @@ export default async function Update({ searchParams }: { searchParams: Promise<{
           <p className="text-sm text-muted">{(run.finished_at ?? run.created_at).toLocaleString(t.locale)} · {run.automatic ? t('automatisch') : t('von Hand')}</p>
           <details open={run.status === 'failed'}>
             <summary className="label cursor-pointer">{t('Protokoll')}</summary>
-            <pre className="log mt-2">{run.log}</pre>
+            {/* umgekehrt gestapelt beginnt das Feld ganz unten, dort steht der Grund */}
+            <pre className="log mt-2 flex flex-col-reverse"><span>{run.log}</span></pre>
           </details>
         </section>
       )}

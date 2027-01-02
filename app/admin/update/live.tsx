@@ -37,7 +37,7 @@ export function UpdateLive({ initial }: { initial: Run }) {
       <p className="text-sm text-muted">{t('Du kannst die Seite schliessen. Laufende Apps merken nichts davon, Shipli selbst startet kurz neu.')}</p>
       {lost && <p className="text-sm" role="status">{t('Shipli antwortet gerade nicht, vermutlich startet es neu. Die Seite versucht es weiter.')}</p>}
       {run.stalled && !lost && <p className="notice-warn" role="alert">{t('Seit fünf Minuten kommt nichts mehr. Sieh auf dem Rechner mit dem Installer nach: {0}', '~/.config/shipli/update.log')}</p>}
-      {run.log && <pre className="log">{run.log}</pre>}
+      {run.log && <pre className="log flex flex-col-reverse"><span>{run.log}</span></pre>}
     </div>
   );
 }

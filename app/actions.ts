@@ -13,6 +13,7 @@ import { createProject, deleteAccount, deleteProject, deleteUser, removeVolume, 
 import { addDomains, googleFileFromContent, normalizeDomain, removeDomain, setGoogleVerification, setPrimaryDomain, testDomain, withWww } from '../src/domains.ts';
 import { setLimits } from '../src/limits.ts';
 import { createDatabase, deleteDatabase, setDatabaseEnv } from '../src/databases.ts';
+import { setChecks } from '../src/projects.ts';
 import { isKind, startRestore } from '../src/restore.ts';
 import { usage } from '../src/metrics.ts';
 import { sendTestAlarm } from '../src/cluster-alarm.ts';
@@ -253,6 +254,17 @@ export async function setBuildAction(form: FormData) {
     return withError(`/projects/${projectId}`, err, 'build');
   }
   redirect(`/projects/${projectId}?saved=build#build`);
+}
+
+export async function setChecksAction(form: FormData) {
+  const user = await requireUser();
+  const projectId = Number(field(form, 'projectId'));
+  try {
+    await setChecks(user.id, projectId, field(form, 'health'), field(form, 'command'));
+  } catch (err) {
+    return withError(`/projects/${projectId}`, err, 'umschalten');
+  }
+  redirect(`/projects/${projectId}?saved=umschalten#umschalten`);
 }
 
 export async function setReplicasAction(form: FormData) {

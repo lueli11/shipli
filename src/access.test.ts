@@ -9,7 +9,7 @@ import { dumpDatabase } from './db-dump.ts';
 import { importState, lastImport, sendChunk, startImport } from './db-import.ts';
 import { addDomains, checkDomains, listDomains, removeDomain, setGoogleVerification, setPrimaryDomain, testDomain } from './domains.ts';
 import { translator } from './i18n.ts';
-import { createProject, deleteProject, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, removeVolume, rollbackTargets, setBranch, setBuild, setEnv, setEnvs, setReplicas, setStopped, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from './projects.ts';
+import { createProject, deleteProject, getDeployment, getDeploymentState, getLogSince, getProject, listDeployments, listEnvKeys, removeVolume, rollbackTargets, setBranch, setBuild, setChecks, setEnv, setEnvs, setReplicas, setStopped, setVolume, startDeploy, startRestart, startRollback, unsetEnv } from './projects.ts';
 import { lastRestore, listBackups, startRestore } from './restore.ts';
 import { refuseRestoring } from './restore-lock.ts';
 import { sql } from './db.ts';
@@ -63,6 +63,7 @@ const CALLS: Record<string, (user: User, t: Target) => Promise<unknown>> = {
   setVolume: (u, t) => setVolume(u.id, t.project, '/app/data', 200),
   removeVolume: (u, t) => removeVolume(u.id, t.project, t.name),
   setBuild: (u, t) => setBuild(u.id, t.project, { type: 'dockerfile', file: 'Dockerfile', context: '.' }),
+  setChecks: (u, t) => setChecks(u.id, t.project, '/neu', 'neu'),
   setBranch: (u, t) => setBranch(u.id, t.project, 'neu'),
   listEnvKeys: (u, t) => listEnvKeys(u.id, t.project),
   setEnv: (u, t) => setEnv(u.id, t.project, 'KEY', 'neu'),

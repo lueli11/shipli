@@ -282,7 +282,7 @@ export async function undoFailedRollouts(): Promise<void> {
   for (const { user, project, deploy } of await openRollouts(kc)) {
     const [d] = await sql<{ id: number; owner: User }[]>`SELECT p.id, json_build_object('id', u.id, 'name', u.name) AS owner FROM deployments d JOIN projects p ON p.id = d.project_id JOIN users u ON u.id = p.user_id
       WHERE d.id = ${deploy} AND p.name = ${project} AND u.name = ${user} AND d.status = 'failed'`;
-    if (d) await undoRollout(kc, user, project, deploy).then(() => patchAppEnv(d.owner, d.id, project)).catch((err) => console.warn(`Zurückstellen von ${user}/${project}: ${(err as Error).message}`));
+    if (d) await undoRollout(kc, user, project, deploy).then((n) => (n === undefined ? undefined : patchAppEnv(d.owner, d.id, project))).catch((err) => console.warn(`Zurückstellen von ${user}/${project}: ${(err as Error).message}`));
   }
 }
 

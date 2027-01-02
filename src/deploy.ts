@@ -884,9 +884,8 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
     await (input.rollout ? input.rollout(applyAll) : applyAll());
     // das Secret hängt am Deployment und verschwindet mit ihm
     await waitFor('App ausrollen', 60_000, () => core.patchNamespacedSecret({ name: envSecretIn(deployment.spec)!, namespace, body: [{ op: 'add', path: '/metadata/ownerReferences', value: [{ apiVersion: 'apps/v1', kind: 'Deployment', name: input.project, uid }] }] }));
-    // immer: Server-Side Apply lässt eine Variable stehen, die patchAppEnv gesetzt hat. Bei einem Fehler nochmals: die App
-    // ist schon ausgerollt, ein Umschalten der Datenbank von Shipli soll den Deploy nicht scheitern lassen
-    await waitFor('Variable der Datenbank', 180_000, async () => input.afterApply?.().then(() => true, () => undefined) ?? true);
+    // immer: Server-Side Apply lässt eine Variable stehen, die patchAppEnv gesetzt hat
+    await syncDatabase(input);
     const hash = envHash(input.env ?? {});
     const applied = Date.now();
     // die Kopien starten nacheinander
@@ -959,6 +958,10 @@ export async function deploy(input: DeployInput, out: NodeJS.WritableStream = pr
   else out.write(`${STEP}Läuft nach ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')} min${hideAppUrl() ? '' : `: ${url}`}\n`);
   return { url, sha, digest };
 }
+
+/** Bei einem Fehler nochmals: die App ist schon ausgerollt, ein Umschalten der Datenbank von Shipli soll den Deploy nicht scheitern lassen. */
+export const syncDatabase = (input: DeployInput) =>
+  waitFor('Variable der Datenbank', 180_000, async () => input.afterApply?.().then(() => true, () => undefined) ?? true);
 
 const deploymentOf = (manifests: KubernetesObject[]) => manifests.find((o) => o.kind === 'Deployment') as V1Deployment;
 

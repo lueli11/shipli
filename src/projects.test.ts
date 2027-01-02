@@ -872,19 +872,55 @@ test('Neue Version stürzt ab: die bisherige steht wieder da, mit ihrem Image, i
     await (await startDeploy(u, id, '2'.repeat(40))).run();
     assert.deepEqual(deployments.get(key)!.spec!.template, good.spec!.template);
 
-    // beim Ausrollen eine Datenbank angelegt: auch die alte Version bekommt ihre Variable
-    onApply = async () => { onApply = undefined; await createDatabase(u, id, 512, 'DATABASE_URL'); };
-    await (await startDeploy(u, id, '2'.repeat(40))).run();
-    const [app] = deployments.get(key)!.spec!.template.spec!.containers;
-    assert.deepEqual([app.image, app.env!.map((e) => e.name)], [good.spec!.template.spec!.containers[0].image, ['PORT', 'DATABASE_URL']]);
-
     // ein Deploy von Hand startet eine gestoppte App: scheitert er, läuft die alte Version, und die Anzeige sagt das auch
     await setStopped(u, id, true);
     await (await startDeploy(u, id, '2'.repeat(40))).run();
     assert.deepEqual([deployments.get(key)!.spec!.replicas, (await getProject(u.id, id))!.stopped], [1, false]);
   } finally {
-    onApply = undefined;
     allStart();
+  }
+});
+
+// Die alte Vorlage kennt nur die Datenbank von damals, der Befehl bekam die vom Start des Deploys
+test('Datenbank während eines Deploys geändert: der Befehl und die zurückgestellte Version haben die Variable von jetzt', db, async () => {
+  const u = await newUser('dbzurueck');
+  const id = await createProject(u, 'dbzurueck', 'https://github.com/lueli11/webseite');
+  const key = `shipli-u-${u.name}/dbzurueck`;
+  const names = (d: V1Deployment | V1Job) => d.spec!.template.spec!.containers[0].env!.map((e) => e.name);
+  await createDatabase(u, id, 512, 'DATABASE_URL');
+  await deployed(u, id, '1');
+  assert.deepEqual(names(deployments.get(key)!), ['PORT', 'DATABASE_URL']);
+  try {
+    await setChecks(u.id, id, null, 'npm run migrate');
+    buildLog = async (res) => { await setDatabaseEnv(u, id, 'IM_BUILD'); res.end('gebaut\n'); };
+    crashes('2');
+    const bad = onApplied!;
+    onApplied = async () => { onApplied = bad; await bad(); await setDatabaseEnv(u, id, 'IM_ROLLOUT'); };
+    const d = await startDeploy(u, id, '2'.repeat(40));
+    await d.run();
+    assert.match((await getDeployment(u.id, d.id))!.log, /Zurück auf die bisherige Version/);
+    assert.deepEqual(names(command!), ['PORT', 'IM_BUILD']);
+    assert.match(deployments.get(key)!.spec!.template.spec!.containers[0].image!, /:1+@/);
+    assert.deepEqual(names(deployments.get(key)!), ['PORT', 'IM_ROLLOUT']);
+
+    // dasselbe, wenn eine andere Replika zurückstellt
+    allStart();
+    buildLog = (res) => void res.end('gebaut\n');
+    let undone: string[] | undefined;
+    const dead = await startDeploy(u, id, '2'.repeat(40));
+    onApplied = async () => {
+      onApplied = undefined;
+      await setDatabaseEnv(u, id, 'ANDERE_REPLIKA');
+      await sql`UPDATE deployments SET status = 'failed' WHERE id = ${dead.id}`;
+      await undoFailedRollouts();
+      undone = names(deployments.get(key)!); // danach gleicht der tote Deploy hier selbst noch ab
+    };
+    await dead.run();
+    assert.deepEqual(undone, ['PORT', 'ANDERE_REPLIKA']);
+  } finally {
+    allStart();
+    buildLog = (res) => void res.end('gebaut\n');
+    command = undefined;
   }
 });
 

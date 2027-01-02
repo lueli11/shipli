@@ -90,8 +90,8 @@ const CALLS: Record<string, (user: User, t: Target) => Promise<unknown>> = {
   startRestore: (u, t) => startRestore(u, t.project, 'folder', `b${suffix}`, t.name),
   refuseRestoring: (u, t) => refuseRestoring(sql, u.id, t.project),
 };
-// liest und ändert nichts für einen User: startPending und follow ruft nur Shipli selbst auf, envAt baut nur einen Text
-const INTERNAL = ['envAt', 'follow', 'startPending'];
+// liest und ändert nichts für einen User: startPending, patchAppEnv und follow ruft nur Shipli selbst auf, envAt baut nur einen Text
+const INTERNAL = ['envAt', 'follow', 'patchAppEnv', 'startPending'];
 
 test('jede Funktion mit einem Projekt steht oben in CALLS', () => {
   const found = globSync('src/*.ts', { exclude: ['src/*.test.ts'] }).flatMap((file) =>

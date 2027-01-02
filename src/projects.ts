@@ -10,7 +10,7 @@ import { envAt, seal, unseal } from './crypt.ts';
 import { deleteDomainObjects, listDomains } from './domains.ts';
 import { checkPassword, createPasswordReset, type User } from './auth.ts';
 import { checkStorage, countLostUploads, getLimits, registryRoom } from './limits.ts';
-import { allocatedMib, dbInstances, getDatabase, refreshDbPolicy, scaleCopies } from './databases.ts';
+import { allocatedMib, dbInstances, getDatabase, patchAppEnv, refreshDbPolicy, scaleCopies } from './databases.ts';
 import { mailFailedDeploy } from './alarm.ts';
 import { reportDeploy } from './commit-status.ts';
 import { refuseRestoring } from './restore-lock.ts';
@@ -345,13 +345,12 @@ export async function startDeploy(user: User, projectId: number, sha?: string, d
   const build: Build = project.dockerfile
     ? { type: 'dockerfile', file: project.dockerfile, context: project.docker_context ?? '.', target: project.docker_target ?? undefined }
     : { type: 'railpack' };
-  const database = db ? { env: db.env_name } : undefined;
   return {
     id,
     run: async () => {
       // nur warnen: die bisherige Policy gilt weiter, daran soll kein Deploy scheitern
       if (db) await refreshDbPolicy(user.name, project.name, db, replicas).catch((err) => console.warn(`Policy der Datenbank ${user.name}/${project.name}: ${(err as Error).message}`));
-      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, database }, setting);
+      const built = await runDeploy(id, user.id, { user: user.name, project: project.name, repo: project.repo, branch: branch ?? undefined, sha, digest, restart: from?.restart ? String(id) : undefined, volume, build, replicas, afterApply: () => patchAppEnv(user, projectId, project.name) }, setting);
       const next = await startPending(projectId, built).catch((err) => console.warn(`Gemerkter Push für Projekt ${projectId}: ${(err as Error).message}`));
       if (next) await next.run();
     },
@@ -727,10 +726,12 @@ async function runDeploy(id: number, userId: number, input: Omit<DeployInput, 'l
   const beat = setInterval(() => void sql`UPDATE deployments SET alive_at = now() WHERE id = ${id}`.catch(() => {}), 20_000);
   // war die Datenbank länger weg, gilt der Deploy als abgebrochen, und das Projekt kann schon gelöscht sein
   const stillWanted = async () => {
-    const [p] = await sql<{ branch: string | null }[]>`SELECT p.branch FROM deployments d JOIN projects p ON p.id = d.project_id WHERE d.id = ${id} AND d.status = 'building'`;
+    const [p] = await sql<{ branch: string | null; env_name: string | null }[]>`SELECT p.branch, b.env_name FROM deployments d JOIN projects p ON p.id = d.project_id
+      LEFT JOIN project_databases b ON b.project_id = p.id WHERE d.id = ${id} AND d.status = 'building'`;
     if (!p) throw new Error('Der Deploy wurde inzwischen abgebrochen');
     // Zurückrollen hängt nicht am Branch
     if (!input.digest && p.branch !== setting && p.branch !== input.branch) throw new Error('Das Projekt wurde inzwischen auf einen anderen Branch umgestellt, darum geht dieser Stand nicht live. Einfach neu deployen.');
+    return { database: { env: p.env_name } };
   };
   let result: DeployResult;
   let room: Awaited<ReturnType<typeof registryRoom>> | undefined;

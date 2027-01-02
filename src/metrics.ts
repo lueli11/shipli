@@ -5,6 +5,7 @@ import { watchBackups } from './backup.ts';
 import { volumeOf } from './deploy.ts';
 import { leadership } from './leader.ts';
 import { imageBytesOf } from './limits.ts';
+import { deadline } from './watch.ts';
 
 // Messwerte kommen nur aus /stats/summary der Kubelets (wie Dokploys Sammler, aber ohne Docker-Socket).
 // Shipli fragt das Kubelet direkt mit nodes/stats; nodes/proxy würde exec in jeden Pod erlauben.
@@ -261,10 +262,11 @@ export async function nodeSeries(node: string | undefined, n: number): Promise<P
 
 export type NodeInfo = { name: string; cpus: number; memoryGB: number; os: string; kernel: string; arch: string; kubelet: string; ready: boolean; since: string | null };
 
+/** Gibt nach 5 s auf: fällt ein Node aus, antwortet die API eine Weile gar nicht, und die Seite wartet darauf. */
 export async function nodeInfos(): Promise<NodeInfo[]> {
   const kc = new KubeConfig();
   kc.loadFromDefault();
-  return (await kc.makeApiClient(CoreV1Api).listNode()).items.map((n) => ({
+  return (await deadline(kc.makeApiClient(CoreV1Api).listNode(), 5000)).items.map((n) => ({
     name: n.metadata!.name!,
     cpus: parseQuantity(n.status?.capacity?.cpu, true) / 1000,
     memoryGB: round(parseQuantity(n.status?.capacity?.memory) / GB, 1),

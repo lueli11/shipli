@@ -177,6 +177,8 @@ export const EN: Record<string, string> = {
   'Aktualisieren alle': 'Refresh every',
   'Noch keine Messwerte. Shipli misst alle 30 Sekunden, sobald eine App läuft.': 'No data yet. Shipli measures every 30 seconds once an app is running.',
   '{0} von {1} Nodes bereit': '{0} of {1} nodes ready',
+  'Der Cluster antwortet nicht': 'The cluster does not answer',
+  'Die Kubernetes-API ist gerade nicht erreichbar, darum fehlen hier die Nodes. Fällt ein Node aus, dauert das meist weniger als eine Minute.': 'The Kubernetes API cannot be reached right now, so the nodes are missing here. When a node fails, this usually takes less than a minute.',
   'bereit': 'ready',
   'nicht bereit': 'not ready',
 
@@ -388,6 +390,7 @@ export const EN: Record<string, string> = {
   'Seither': 'Since then',
   'Keine Ausgabe.': 'No output.',
   'Noch keine Ausgabe.': 'No output yet.',
+  'Die Kubernetes-API ist gerade nicht erreichbar. Versuch es gleich nochmals.': 'The Kubernetes API cannot be reached right now. Try again in a moment.',
   'Kein laufender Container gefunden.': 'No running container found.',
   'Verbindung zum Build-Log unterbrochen.': 'Connection to the build log lost.',
   'Warte auf den Build …': 'Waiting for the build …',

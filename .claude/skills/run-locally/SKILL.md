@@ -24,7 +24,7 @@ Most of the interface works with Node 24 and a Postgres. Only builds, running ap
    npm run invite -- admin@example.com admin --admin
    ```
 
-Expected without a cluster: `/admin/monitoring` shows an error page, deploys fail right away, and creating a database fails. Everything else has to work. For a page that needs data (deploys, domains), insert rows with `docker exec shipli-dev-db psql -U shipli`; the columns are in `db/schema.sql`.
+Expected without a cluster: `/admin/monitoring` says that the cluster does not answer, deploys fail right away, and creating a database fails. Everything else has to work. For a page that needs data (deploys, domains), insert rows with `docker exec shipli-dev-db psql -U shipli`; the columns are in `db/schema.sql`.
 
 Check a visible change in both languages (link at the bottom of the page), on a narrow window, and with a normal user as well as an admin.
 

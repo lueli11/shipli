@@ -27,7 +27,12 @@ const routes = urls('**/route.ts').flatMap((path) =>
 
 type Account = { id: number; cookie: string; project: number; deployment: number };
 // ein leerer Cluster: nie der, der auf diesem Rechner eingerichtet ist
-const cluster = createServer((_req, res) => void res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"items":[]}'));
+// down: die API antwortet mit einem Fehler oder gar nicht, wie wenn gerade ein Node ausfällt
+let down: 'error' | 'silent' | undefined;
+const cluster = createServer((_req, res) => {
+  if (down === 'silent') return;
+  res.writeHead(down ? 503 : 200, { 'Content-Type': 'application/json' }).end(down ? '{"kind":"Status","message":"geheimer-grund"}' : '{"items":[]}');
+});
 // zot antwortet erst, wenn der Test es sagt
 let answer: (digest: string) => void;
 const answered = new Promise<string>((r) => { answer = r; });
@@ -126,6 +131,30 @@ test('jede Seite lädt, auf Deutsch und Englisch', async () => {
       assert.equal(res.status, 200, `${page} (${lang})\n${output.slice(-2000)}`);
       assert.match(await res.text(), new RegExp(`<html lang="${locale}`), page);
     }
+  }
+});
+
+test('ohne Kubernetes-API laden alle Seiten und Reiter trotzdem', async () => {
+  const project = `/projects/${admin.project}`;
+  const tabs = new Set([...(await (await get(project, admin)).text()).matchAll(/[?&](?:amp;)?tab=(\w+)/g)].map((m) => `${project}?tab=${m[1]}`));
+  const paths = [...pages.filter((p) => p !== '/github/erstellen').map((p) => fill(p, admin)), ...tabs];
+  await sql`INSERT INTO project_databases (project_id, size_mib) VALUES (${admin.project}, 512)`;
+  try {
+    for (const mode of ['error', 'silent'] as const) {
+      down = mode;
+      await Promise.all(paths.map(async (path) => {
+        const res = await get(path, admin).catch((err) => assert.fail(`${path} (${mode}): ${err}`));
+        const html = await res.text();
+        assert.equal(res.status, 200, `${path} (${mode})\n${output.slice(-2000)}`);
+        assert.doesNotMatch(html, /geheimer-grund/, path);
+        // „0 von 0 Nodes bereit“ sähe aus wie ein Ergebnis
+        if (path === '/admin/monitoring') assert.ok(html.includes('Der Cluster antwortet nicht') && !html.includes('Nodes bereit') && html.includes('Alle Nodes'), mode);
+      }));
+    }
+  } finally {
+    down = undefined;
+    cluster.closeAllConnections();
+    await sql`DELETE FROM project_databases WHERE project_id = ${admin.project}`;
   }
 });
 

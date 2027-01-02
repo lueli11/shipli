@@ -48,7 +48,7 @@ export function LiveLog({ id, initial }: { id: number; initial: LiveLogState }) 
   return (
     <>
       <div className="mb-3 flex flex-wrap items-center gap-3">
-        <Status status={state.status} />
+        <Status status={state.status} deploy />
         {state.url && <a className="link text-sm" href={state.url} target="_blank" rel="noopener">{state.url}</a>}
         <label className="pick ml-auto"><input type="checkbox" checked={debug} onChange={(e) => setDebug(e.target.checked)} /> Debug</label>
       </div>

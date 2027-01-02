@@ -1,9 +1,10 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { acceptInvite, createInvite, userBySession } from './auth.ts';
+import type { KubeConfig } from '@kubernetes/client-node';
+import { acceptInvite, createInvite, createSession, userBySession } from './auth.ts';
 import { createProject, removeVolume, setVolume } from './projects.ts';
-import { dailyUsage, delta, folders, parseQuantity, parseSummary, projectOfPod, thin, usage, userSeries, type Point } from './metrics.ts';
+import { collect, dailyUsage, delta, folders, parseQuantity, parseSummary, projectOfPod, thin, usage, userSeries, type Point } from './metrics.ts';
 import { quotaManifests, validateLimits, type Limits } from './limits.ts';
 import { crashMessage, quotaMessage, surgeFits } from './deploy.ts';
 import { sql } from './db.ts';
@@ -252,4 +253,14 @@ test('Indizes der Messwerte: ein Projekt, ein User, alle Nodes', db, async () =>
   const defs = (await sql<{ indexdef: string }[]>`SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename IN ('pod_metrics', 'node_metrics')`).map((r) => r.indexdef.replace(/.* USING /, ''));
   for (const d of ['btree (user_id, project, at)', 'btree (user_id, at)', 'btree (at)']) assert.ok(defs.includes(d), d);
   assert.equal(defs.filter((d) => d === 'btree (at)').length, 2); // pod_metrics (usage) und node_metrics („Alle Nodes“)
+});
+
+test('Messrunde löscht abgelaufene Sessions, gültige bleiben', db, async () => {
+  const u = await newUser('sessions'); // die Einladung hat schon eine gültige Session angelegt
+  await createSession(u.id);
+  await sql`UPDATE sessions SET expires_at = now() - interval '1 second'
+    WHERE token_hash = (SELECT token_hash FROM sessions WHERE user_id = ${u.id} LIMIT 1)`;
+  await collect({ makeApiClient: () => ({ listNode: async () => ({ items: [] }) }) } as unknown as KubeConfig);
+  const left = await sql<{ valid: boolean }[]>`SELECT expires_at > now() AS valid FROM sessions WHERE user_id = ${u.id}`;
+  assert.deepEqual(left.map((s) => s.valid), [true]);
 });

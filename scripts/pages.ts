@@ -196,6 +196,23 @@ test('Deployments: der Verlauf ist da, bevor zot antwortet, die Knöpfe zum Zur�
   await sql`DELETE FROM deployments WHERE id IN (${old.id}, ${now.id})`;
 });
 
+test('gestoppte App: nirgends „läuft“, der Deploy ist fertig', async () => {
+  const emil = await account('emil');
+  await sql`INSERT INTO deployments (project_id, status, sha) VALUES (${emil.project}, 'done', ${'b'.repeat(40)})`;
+  const page = async (tab: string, lang?: string) => (await get(`/projects/${emil.project}?tab=${tab}`, emil, 'GET', lang)).text();
+  assert.match(await page('uebersicht'), />läuft</);
+  await sql`UPDATE projects SET stopped = true WHERE id = ${emil.project}`;
+  for (const tab of ['uebersicht', 'deployments']) {
+    const [de, en] = [await page(tab), await page(tab, 'en')];
+    assert.ok(de.includes('>Gestoppt<') && de.includes('>fertig<') && !de.includes('>läuft<'), tab);
+    assert.ok(en.includes('>Stopped<') && en.includes('>done<') && !en.includes('>running<'), `${tab} (en)`);
+  }
+  // baut sie gerade, steht beides da
+  await sql`INSERT INTO deployments (project_id, status) VALUES (${emil.project}, 'building')`;
+  const html = await page('domains');
+  assert.ok(html.includes('>Gestoppt<') && html.includes('>baut …<'));
+});
+
 test('Startseite: die Projekte warten nicht auf GitHub, die Repos kommen nach', async () => {
   const dora = await account('dora');
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs1', format: 'pem' } }).privateKey;
@@ -240,8 +257,8 @@ test('Konto: ohne Mailserver steht das dort, der Weg zum Einrichten nur für Adm
 });
 
 test('Zweiter Faktor: nach dem Passwort gibt es nur das Feld für den Code, Admins ohne einen richten ihn ein', async () => {
-  const [emil, chefin] = [await account('emil', true), await account('chefin', true)];
-  const users = Object.fromEntries((await sql`SELECT id, email, name, is_admin FROM users WHERE id IN (${emil.id}, ${chefin.id})`).map((u) => [u.id, u]));
+  const [gian, chefin] = [await account('gian', true), await account('chefin', true)];
+  const users = Object.fromEntries((await sql`SELECT id, email, name, is_admin FROM users WHERE id IN (${gian.id}, ${chefin.id})`).map((u) => [u.id, u]));
   const withCookie = async (a: Account) => ({ ...a, cookie: `__Host-shipli_session=${await login(users[a.id].email, 'langes-passwort')}` });
   const closed = async (a: Account) => {
     for (const page of pages.filter((p) => !PUBLIC_PAGES.includes(p))) assert.deepEqual([(await get(fill(page, a), a)).status, target(await get(fill(page, a), a))], [307, '/login'], page);
@@ -250,26 +267,26 @@ test('Zweiter Faktor: nach dem Passwort gibt es nur das Feld für den Code, Admi
       assert.ok([401, 403, 404].includes(res.status) || target(res) === '/login', `${method} ${path}: ${res.status}`);
     }
   };
-  assert.match(await (await get('/konto?setup=1', emil)).text(), /QR-Code für die Authenticator-App/);
+  assert.match(await (await get('/konto?setup=1', gian)).text(), /QR-Code für die Authenticator-App/);
   const secret = newTotpSecret();
-  await enableSecondFactor(users[emil.id] as never, 'langes-passwort', secret, totp(secret, Math.floor(Date.now() / 30_000)), emil.cookie.split('=')[1]);
-  const html = await (await get('/konto', emil)).text();
+  await enableSecondFactor(users[gian.id] as never, 'langes-passwort', secret, totp(secret, Math.floor(Date.now() / 30_000)), gian.cookie.split('=')[1]);
+  const html = await (await get('/konto', gian)).text();
   assert.ok(html.includes('Unbenutzte Wiederherstellungscodes: 10') && !html.includes(secret));
 
-  const pending = await withCookie(emil);
+  const pending = await withCookie(gian);
   const form = await (await get('/login', pending)).text();
   assert.ok(form.includes('name="code"') && !form.includes('name="password"') && !form.includes('name="secret"'));
   await closed(pending);
 
   // setzt alle Admins ohne zweiten Faktor vor die Tür, auch den von den anderen Tests: danach meldet er sich neu an
-  await setAdminSecondFactor(users[emil.id] as never, true);
+  await setAdminSecondFactor(users[gian.id] as never, true);
   try {
     const setup = await withCookie(chefin);
     const page = await (await get('/login', setup)).text();
     assert.ok(page.includes('name="secret"') && page.includes('QR-Code') && !page.includes('name="password"'));
     await closed(setup);
   } finally {
-    await setAdminSecondFactor(users[emil.id] as never, false);
+    await setAdminSecondFactor(users[gian.id] as never, false);
     admin.cookie = (await withCookie({ ...admin, id: (users[admin.id] = (await sql`SELECT id, email FROM users WHERE id = ${admin.id}`)[0]).id as number })).cookie;
   }
 });

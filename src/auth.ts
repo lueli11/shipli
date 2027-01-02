@@ -40,7 +40,6 @@ const needsSecondFactor = () => sql`(EXISTS (SELECT 1 FROM second_factors WHERE 
  */
 export async function createSession(userId: number): Promise<string> {
   const token = newToken();
-  await sql`DELETE FROM sessions WHERE expires_at < now()`;
   await sql`INSERT INTO sessions (token_hash, user_id, expires_at)
     SELECT ${sha256(token)}, u.id, now() + CASE WHEN ${needsSecondFactor()} THEN interval '10 minutes' ELSE interval '30 days' END FROM users u WHERE u.id = ${userId}`;
   return token;

@@ -138,9 +138,9 @@ export function patient(send: Send, pause: number): Send {
   };
 }
 
-/** Ein API-Server, dessen Node weg ist, antwortet gar nicht; ohne Grenze stünde die Prüfung dann still, statt zu melden. */
+/** Ein API-Server, dessen Node weg ist, antwortet gar nicht; ohne Grenze stünde die Prüfung dann still, statt zu melden. code wie bei einem Gateway. */
 export async function deadline<R>(work: Promise<R>, ms = 20_000): Promise<R> {
   let timer: NodeJS.Timeout;
-  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`Zeitüberschreitung nach ${ms / 1000} s`)), ms); });
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(`Zeitüberschreitung nach ${ms / 1000} s`), { code: 504 })), ms); });
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }

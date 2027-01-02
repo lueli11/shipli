@@ -161,6 +161,7 @@ export async function collect(kc: KubeConfig): Promise<{ nodes: number; pods: nu
     await sql`DELETE FROM usage_daily WHERE day < now() - ${KEEP_DAILY}::interval`;
     await sql`DELETE FROM mcp_audit WHERE at < now() - interval '90 days'`;
     await sql`DELETE FROM login_failures WHERE at < now() - interval '1 day'`;
+    await sql`DELETE FROM sessions WHERE expires_at <= now()`;
     // Netzzähler gelöschter Pods nicht ewig behalten
     if (prev.size > 5000) prev.clear();
   }

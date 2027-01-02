@@ -55,6 +55,15 @@ let onRollout: (() => Promise<void>) | undefined; // bei jeder Abfrage, ob die A
 let appPods: unknown[] = [];
 let unobserved = 0;
 const appLogs: string[] = [];
+// Aussetzer der Kubernetes-API: nach skip passenden Anfragen scheitert eine, mit 503, abgerissener Verbindung, oder sie
+// kommt an und nur ihre Antwort geht verloren
+let outage: { at: RegExp; skip: number; kind: '503' | 'Abbruch' | 'Antwort verloren' } | undefined;
+// Jobs und Secrets der Builds, und der Ordner der App, falls es ihn gibt, samt den Versuchen, ihn zu löschen
+const created = new Set<string>();
+let folder: string | undefined;
+const folderDeletes: unknown[] = [];
+// belegte Grenze des Users, sonst kennt die API sie nicht
+let quotaUsed: Record<string, string> | undefined;
 // Namespaces, die es schon gibt, und jede NetworkPolicy, die ankam
 const namespaces = new Set<string>();
 const clusterPatches: unknown[] = [];
@@ -65,6 +74,14 @@ const dbStatus = { spec: { instances: 1 }, status: { phase: 'Cluster in healthy 
 
 async function cluster(req: IncomingMessage, res: ServerResponse) {
   const { pathname } = new URL(req.url!, 'http://x');
+  let lost = false;
+  if (outage?.at.test(`${req.method} ${req.url}`) && outage.skip-- === 0) {
+    const { kind } = outage;
+    outage = undefined;
+    if (kind === 'Abbruch') return void req.socket.destroy();
+    if (kind === '503') return void res.writeHead(503, { 'Content-Type': 'text/plain' }).end('apiserver not ready');
+    lost = true;
+  }
   let body = '';
   for await (const chunk of req) body += chunk;
   if (req.method === 'DELETE') await onDelete?.();
@@ -83,7 +100,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   if (req.method === 'PATCH' && pathname.includes('/secrets/') && !body.startsWith('[')) secrets.set(pathname.split('/').at(-1)!, JSON.parse(body).stringData);
   if (req.method === 'PATCH' && pathname.includes('/networkpolicies/')) policies.push(JSON.parse(body));
   if (req.method === 'PATCH' && pathname.includes('/clusters/')) clusterPatches.push([pathname.split('/').slice(-3).join('/'), req.headers['content-type'], JSON.parse(body).spec]);
-  const json = (value: unknown, status = 200) => void res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+  const json = (value: unknown, status = 200) => void (lost ? req.socket.destroy() : res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value)));
   const last = pathname.split('/').at(-1)!;
   if (pathname === '/metrics') return void res.end(zotMetrics);
   if (pathname === '/v2/') return json({}, 401); // zot ohne Anmeldung: lebt
@@ -104,6 +121,7 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   if (pathname.endsWith('/log') && req.url!.includes('container=push')) return void res.writeHead(200, { 'Content-Type': 'text/plain' }).end(gateLog);
   if (pathname.endsWith('/log')) return req.url!.includes('container=build') ? buildLog(res) : void res.end('geholt\n');
+  if (quotaUsed && req.method === 'GET' && pathname.includes('/resourcequotas/')) return json({ status: { used: quotaUsed } });
   if (req.method === 'GET' && namespaces.has(last)) return json({});
   if (last === 'kubernetes') return json({ endpoints: [{ addresses: ['10.0.0.11'] }], ports: [{ port: 6443 }] });
   if (dumpJob && req.method === 'POST' && last === 'jobs') {
@@ -112,6 +130,20 @@ async function cluster(req: IncomingMessage, res: ServerResponse) {
   }
   if (dumpJob && req.url!.includes('controller-uid%3Ddump-uid')) return json({ items: [{ status: { podIP: '127.0.0.1' } }] });
   if (dumpJob && req.method === 'GET' && pathname.includes('/clusters/')) return json(dbStatus);
+  if (req.method === 'POST' && pathname.includes('/shipli-builds/')) {
+    const { name } = JSON.parse(body).metadata;
+    const key = `${last}/${name}`;
+    if (name && created.has(key)) return json({ kind: 'Status', code: 409 }, 409);
+    created.add(key);
+  }
+  if (req.method === 'GET' && created.has(`jobs/${last}`)) return json({ metadata: { name: 'b1', uid: 'u1' } });
+  if (folder && last.endsWith('-data')) {
+    if (req.method === 'DELETE') {
+      folderDeletes.push(body && JSON.parse(body).preconditions);
+      folder = undefined;
+    }
+    return json({ metadata: { name: last, uid: 'ordner-1' } });
+  }
   if (req.method === 'POST' && last === 'jobs') jobs++;
   if (req.method === 'POST') return json({ ...JSON.parse(body), metadata: { name: 'b1', uid: 'u1' } });
   if (last === 'pods') return json({ items: pathname.includes('shipli-builds') ? [{ metadata: { name: 'b1-pod' } }] : appPods });
@@ -270,6 +302,48 @@ test('Scheitert schon das Holen (z. B. Dockerfile fehlt), endet der Deploy sofor
     [cloneFails, buildStatus] = [undefined, { succeeded: 1 }];
   }
 });
+
+// ein einziges 503 beendete den Deploy als gescheitert, obwohl der Build weiterlief oder die neue Version schon lief
+for (const [what, kind, at, skip] of [
+  ['Pod des Builds suchen', '503', /^GET .*\/pods\?labelSelector=job-name/, 0],
+  ['Secret anlegen', 'Antwort verloren', /^POST .*\/secrets/, 0],
+  ['Job anlegen', 'Antwort verloren', /^POST .*\/jobs/, 0],
+  ['Secret an den Job hängen', 'Abbruch', /^PATCH .*\/shipli-builds\/secrets\//, 0],
+  ['Schritt des Builds', '503', /^GET .*\/pods\/b1-pod$/, 0],
+  ['Ende des Builds', 'Abbruch', /^GET .*\/jobs\/b1$/, 3], // davor fragt followLog einmal pro Schritt
+  ['Log des Wächters', '503', /^GET .*container=push/, 0],
+  ['Digest', 'Abbruch', /^GET .*\/pods\/b1-pod$/, 8], // die letzte Abfrage des Pods
+  ['Grenze des Users', 'Abbruch', /^GET .*\/resourcequotas\//, 0],
+  ['App ausrollen', 'Antwort verloren', /^PATCH .*\/deployments\/app/, 0],
+  ['Rollout', '503', /^GET .*\/deployments\/app$/, 0],
+  ['Ordner suchen', 'Abbruch', /^GET .*\/persistentvolumeclaims\/app-data/, 0],
+  ['Ordner löschen', 'Antwort verloren', /^DELETE .*\/persistentvolumeclaims\/app-data/, 0],
+] as const) {
+  test(`Kubernetes-API setzt kurz aus (${what}, ${kind}): der Deploy läuft trotzdem durch`, { ...db, timeout: 60_000 }, async () => {
+    const u = await newUser(`aus${Buffer.from(what + kind).reduce((a, b) => (a * 31 + b) % 9999, 0)}`);
+    const id = await createProject(u, 'app', 'https://github.com/lueli11/webseite');
+    const { left } = await registryRoom(u.id, u.name);
+    quotaUsed = { pods: '1000' };
+    outage = { at, skip, kind };
+    folder = 'da';
+    const before = [jobs, folderDeletes.length];
+    try {
+      const d = await startDeploy(u, id, sha);
+      await d.run();
+      const done = (await getDeployment(u.id, d.id))!;
+      assert.equal(outage, undefined, 'der Aussetzer kam nie');
+      assert.equal(done.status, 'done', done.log);
+      // ohne die Grenze startete der neue Pod neben dem alten und scheiterte an ihr
+      assert.match(done.log, /Kein Platz für einen zweiten Pod/);
+      assert.equal(jobs, before[0] + 1, 'genau ein Build');
+      assert.deepEqual([folder, folderDeletes.slice(before[1])], [undefined, [{ uid: 'ordner-1' }]]);
+      // ohne Log des Wächters galt der ganze freie Platz als hochgeladen, der User konnte 3 h nicht mehr bauen
+      assert.equal((await registryRoom(u.id, u.name)).left, left);
+    } finally {
+      [outage, quotaUsed, folder] = [undefined, undefined, undefined];
+    }
+  });
+}
 
 /** Baut einen Commit aus einem Zeichen, das Image bekommt dasselbe Zeichen als Digest. */
 async function deployed(u: User, id: number, c: string, digest = c) {
@@ -786,6 +860,110 @@ async function withApp(u: User, run: (github: { statuses: Status[]; answer: () =
     globalThis.fetch = real;
   }
 }
+
+// der Webhook nennt nach dem Umbenennen den neuen Namen, am Projekt stand der alte: kein Push startete mehr etwas, ohne Meldung
+test('Repo auf GitHub umbenannt: der Push deployt weiter, das Projekt bekommt den neuen Namen', db, async (t) => {
+  const [u, other] = [await newUser('umbenannt'), await newUser('umbenannt2')];
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const owner = `lueli11/${u.name}`;
+  const url = (name: string) => `https://github.com/${owner}-${name}`;
+  // GitHub: Name → Repo, das man dort heute findet, alte Namen eingeschlossen
+  const repos: Record<string, { id: number; now: string }> = {};
+  let github: 'up' | 'down' | 'silent' = 'up';
+  const asked: string[] = [];
+  const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+  for (const x of [u, other]) {
+    await sql`INSERT INTO github_apps (user_id, app_id, slug, html_url, pem, webhook_secret, installation_id)
+      VALUES (${x.id}, ${3_000_000_000 + randomBytes(3).readUIntBE(0, 3)}, 'x', 'x', ${seal(pem, githubAt(x.id, 'pem'))}, ${seal('geheim', githubAt(x.id, 'webhook_secret'))}, 7)`;
+  }
+  const real = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const at = String(input instanceof Request ? input.url : input);
+    if (!at.startsWith('https://api.github.com/')) return real(input, init);
+    const path = new URL(at).pathname;
+    if (path.includes('/statuses/')) return Response.json({}, { status: 201 });
+    if (github === 'down') throw new TypeError('fetch failed');
+    if (github === 'silent') return new Promise<Response>(() => {});
+    if (path.endsWith('/access_tokens')) return Response.json({ token: 'kurz' });
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer kurz');
+    const name = path.slice(`/repos/${owner}-`.length);
+    asked.push(name);
+    const r = repos[name];
+    return r ? Response.json({ id: r.id, full_name: `${owner}-${r.now}` }) : Response.json({}, { status: 404 });
+  });
+  /** Projekte, die ein Push startet, und wonach GitHub dabei gefragt wurde. */
+  const starts = async (name: string, id: number, branch = 'main', ms = 60_000) => {
+    asked.length = 0;
+    const p = push(`${owner}-${name}`, branch, 'a');
+    const ids = (await startDeploysForPush(u.id, { ...p, repository: { ...p.repository, id } }, ms)).map((d) => d.id);
+    const rows = await sql<{ project_id: number }[]>`UPDATE deployments SET status = 'failed' WHERE id = ANY(${ids}) RETURNING project_id`;
+    return [rows.map((r) => r.project_id).sort((a, b) => a - b), [...asked].sort()];
+  };
+  const repoOf = async (id: number, x = u) => (await getProject(x.id, id))!.repo;
+
+  // noch nie ein Push seit der Nummer: GitHub kennt das Repo unter dem alten Namen. Alle Projekte daran ziehen um, auch das
+  // gestoppte und das auf einem anderen Branch, das fremde mit demselben Repo nicht
+  await sql`UPDATE users SET max_projects = 10 WHERE id = ${u.id}`;
+  const main = await createProject(u, 'main', url('alt'));
+  const [dev, stopped] = [await createProject(u, 'dev', url('alt'), 1, 'dev'), await createProject(u, 'steht', url('alt'))];
+  const foreign = await createProject(other, 'fremd', url('alt'));
+  await sql`UPDATE projects SET stopped = true WHERE id = ${stopped}`;
+  repos.alt = repos.neu = { id: 1, now: 'neu' };
+  assert.deepEqual(await starts('neu', 1), [[main], ['alt', 'alt', 'alt']]);
+  assert.deepEqual(await Promise.all([main, dev, stopped].map((id) => repoOf(id))), [url('neu'), url('neu'), url('neu')]);
+  assert.equal(await repoOf(foreign, other), url('alt'));
+  assert.deepEqual(await starts('neu', 1, 'dev'), [[dev], []], 'danach ohne Anfrage an GitHub');
+
+  // Push auf ein Repo ohne Projekt, der Normalfall: nach jedem Projekt wird höchstens einmal gefragt
+  const second = await createProject(u, 'zweites', url('zwei'));
+  repos.zwei = { id: 2, now: 'zwei' };
+  assert.deepEqual(await starts('ohne', 99), [[], ['zwei']]);
+  assert.deepEqual(await starts('ohne', 99), [[], []]);
+  assert.deepEqual(await starts('ohne2', 98), [[], []]);
+
+  // nochmals umbenannt, und den alten Namen hat jetzt ein fremdes Repo: die Nummer führt trotzdem zum richtigen
+  repos.zwei = { id: 666, now: 'zwei' };
+  repos.drei = { id: 2, now: 'drei' };
+  assert.deepEqual(await starts('drei', 2), [[second], ['drei']]);
+  assert.equal(await repoOf(second), url('drei'));
+  // ein alter Webhook, nochmals zugestellt, nennt den Namen, der jetzt dem fremden gehört
+  assert.deepEqual(await starts('zwei', 2), [[], ['zwei']]);
+  assert.equal(await repoOf(second), url('drei'));
+  assert.deepEqual(await starts('drei', 2), [[second], []]);
+
+  // den alten Namen hatte schon ein fremdes Repo, bevor Shipli die Nummer kannte: das Projekt bleibt, wie es ist
+  const taken = await createProject(u, 'weg', url('weg'));
+  repos.weg = { id: 667, now: 'weg' };
+  repos.hier = { id: 3, now: 'hier' };
+  assert.deepEqual(await starts('hier', 3), [[], ['weg']]);
+  assert.equal(await repoOf(taken), url('weg'));
+
+  // GitHub weg oder stumm: nichts geschieht ausser einer Zeile im Log, ein Push unter dem eingetragenen Namen geht trotzdem
+  const late = await createProject(u, 'spaeter', url('vier'));
+  repos.vier = repos.fuenf = { id: 4, now: 'fuenf' };
+  assert.equal(warnings.mock.callCount(), 0);
+  for (const [state, text, ms] of [['down', /fetch failed/, undefined], ['silent', /GitHub antwortet nicht/, 200]] as const) {
+    github = state;
+    assert.deepEqual(await starts('fuenf', 4, 'main', ms), [[], []], state);
+    assert.deepEqual(await starts('neu', 1, 'main', ms), [[main], []], state);
+    // der Commit-Status meldet sein Scheitern selbst
+    assert.deepEqual(warnings.mock.calls.map((c) => String(c.arguments[0])).filter((w) => w.startsWith('Push von')).map((w) => text.test(w)), [true, true], state);
+    warnings.mock.resetCalls();
+    assert.equal(await repoOf(late), url('vier'));
+  }
+  github = 'up';
+  assert.deepEqual(await starts('fuenf', 4), [[late], ['vier']]);
+  assert.equal(await repoOf(late), url('fuenf'));
+
+  // ein gelöschtes Repo hält die anderen nicht auf und wird nur einmal gesucht; wieder angelegt, deployt es
+  const gone = await createProject(u, 'geloescht', url('geloescht'));
+  repos.sechs = { id: 4, now: 'sechs' };
+  assert.deepEqual(await starts('sechs', 4), [[late], ['geloescht', 'sechs']]);
+  assert.deepEqual(await starts('sechs', 4), [[late], []]);
+  assert.deepEqual(await starts('geloescht', 5), [[gone], []]);
+  repos.sieben = { id: 5, now: 'sieben' };
+  assert.deepEqual(await starts('sieben', 5), [[gone], ['sieben']]);
+});
 
 test('Commit-Status: jeder Deploy beginnt und endet am Commit, pro Projekt eine Zeile, nie mit dem Grund', db, async () => {
   const u = await newUser('status');

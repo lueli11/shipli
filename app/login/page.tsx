@@ -1,8 +1,12 @@
-import { getRegistration } from '../../src/auth.ts';
+import { getRegistration, pendingLogin } from '../../src/auth.ts';
 import { mailReady } from '../../src/mail.ts';
-import { loginAction } from '../actions.ts';
+import { newTotpSecret } from '../../src/totp.ts';
+import { loginAction, loginCodeAction, loginSetupAction, logoutAction } from '../actions.ts';
 import { ErrorBox } from '../error-box.tsx';
 import { AuthCard } from '../auth-card.tsx';
+import { CodeField } from '../code-field.tsx';
+import { SecondFactorSetup } from '../second-factor-setup.tsx';
+import { sessionToken } from '../session.ts';
 import { Submit } from '../submit.tsx';
 import { getT } from '../i18n.ts';
 import type { Metadata } from 'next';
@@ -15,6 +19,28 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function Login({ searchParams }: { searchParams: Promise<{ error?: string; deleted?: string }> }) {
   const t = await getT();
   const { error, deleted } = await searchParams;
+  const session = await sessionToken();
+  const pending = session ? await pendingLogin(session) : undefined;
+  if (pending) {
+    return (
+      <AuthCard subtitle={pending.on ? t('Zweiter Faktor') : t('Zweiten Faktor einrichten')}>
+        {pending.on ? (
+          <form action={loginCodeAction} className="space-y-4">
+            <CodeField autoFocus />
+            <ErrorBox error={error} />
+            <Submit className="btn-primary w-full" busy={t('Melde an …')}>{t('Anmelden')}</Submit>
+            <p className="text-sm text-muted">{t('Gerät und Wiederherstellungscodes verloren? Ein Admin kann den zweiten Faktor entfernen.')}</p>
+          </form>
+        ) : (
+          <>
+            <p className="text-sm text-muted">{t('Auf diesem Shipli brauchen Admins einen zweiten Faktor. Richte ihn ein, dann geht es weiter.')}</p>
+            <SecondFactorSetup secret={newTotpSecret()} name={pending.name} action={loginSetupAction} next="/" />
+          </>
+        )}
+        <form action={logoutAction} className="text-center text-sm"><button className="link">{t('Abbrechen')}</button></form>
+      </AuthCard>
+    );
+  }
   const mode = await getRegistration();
   return (
     <AuthCard subtitle={t('Push. Build. Läuft.')}>

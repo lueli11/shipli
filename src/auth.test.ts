@@ -319,7 +319,7 @@ test('Login-Sperre hält auch gleichzeitige Versuche auf, ein richtiger Login z�
   const tried = await Promise.allSettled(Array.from({ length: 40 }, () => login(email, 'falsches-passwort')));
   assert.ok(tried.filter((r) => r.status === 'fulfilled').length <= 10, `${tried.filter((r) => r.status === 'fulfilled').length} Versuche geprüft`);
   await sql`DELETE FROM login_failures WHERE key LIKE ${`email:${email}%`}`;
-  const checked = await Promise.allSettled(Array.from({ length: 40 }, () => checkPassword(user, 'falsches-passwort')));
+  const checked = await Promise.allSettled(Array.from({ length: 40 }, () => checkPassword(user, 'falsches-passwort', null)));
   assert.ok(checked.filter((r) => r.status === 'rejected' && /falsch/.test(r.reason.message)).length <= 10);
 });
 
@@ -329,7 +329,7 @@ test('Login-Sperre: ein Fremder sperrt den Besitzer nicht aus, auch nicht dessen
   for (let i = 0; i < 10; i++) await login(user.email, 'falsches-passwort', '203.0.113.251');
   await assert.rejects(login(user.email, 'langes-passwort', '203.0.113.251'), /Zu viele/);
   assert.ok(await login(user.email, 'langes-passwort', '198.51.100.8'));
-  await checkPassword(user, 'langes-passwort');
+  await checkPassword(user, 'langes-passwort', null);
 });
 
 test('Login-Sperre: eine E-Mail, die wie eine Adresse aussieht, zählt nicht auf deren Sperre', db, async () => {

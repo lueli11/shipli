@@ -25,7 +25,7 @@ after(async () => {
 });
 
 // ohne Login aufrufbar. Wer hier etwas einträgt, macht es für das ganze Internet auf
-const PUBLIC_ACTIONS = ['loginAction', 'setLangAction', 'logoutAction', 'acceptInviteAction', 'forgotPasswordAction', 'resetPasswordAction', 'registerAction', 'unsubscribeAction'];
+const PUBLIC_ACTIONS = ['loginAction', 'loginCodeAction', 'loginSetupAction', 'setLangAction', 'logoutAction', 'acceptInviteAction', 'forgotPasswordAction', 'resetPasswordAction', 'registerAction', 'unsubscribeAction'];
 
 test('jede Action prüft zuerst das Login, die Actions der Admin-Seiten auch den Admin', () => {
   const sources = globSync('app/**/*.{ts,tsx}').map((file) => ({ file, text: readFileSync(file, 'utf8') }));

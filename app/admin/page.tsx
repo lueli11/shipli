@@ -1,11 +1,12 @@
 import { notFound } from 'next/navigation';
-import { getRegistration, listInviteRequests, listUsers } from '../../src/auth.ts';
+import { adminSecondFactor, getRegistration, listInviteRequests, listUsers } from '../../src/auth.ts';
 import { mailReady } from '../../src/mail.ts';
 import { DEFAULT_LIMITS } from '../../src/limits.ts';
 import { folders, usage } from '../../src/metrics.ts';
-import { deleteUserAction, setLimitsAction, setRegistrationAction, suspendUserAction } from '../actions.ts';
+import { deleteUserAction, removeSecondFactorAction, setAdminSecondFactorAction, setLimitsAction, setRegistrationAction, suspendUserAction } from '../actions.ts';
 import { requireUser } from '../session.ts';
 import { PageHead } from '../page-head.tsx';
+import { CodeField } from '../code-field.tsx';
 import { Submit } from '../submit.tsx';
 import { UsageBar, cores, gb } from '../usage-bar.tsx';
 import { InviteForm } from './invite-form.tsx';
@@ -26,7 +27,8 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
   // 404 statt 403: Nicht-Admins sollen nicht erfahren, dass es die Seite gibt
   if (!user.is_admin) notFound();
   const q = await searchParams;
-  const [users, all, registration, volumes, requests] = await Promise.all([listUsers(), usage(), getRegistration(), folders(), listInviteRequests()]);
+  const [users, all, registration, volumes, requests, required] = await Promise.all([listUsers(), usage(), getRegistration(), folders(), listInviteRequests(), adminSecondFactor()]);
+  const mine = users.some((u) => u.id === user.id && u.second_factor);
   const byId = new Map(all.map((u) => [u.user_id, u]));
   const total = users.reduce((n, u) => n + u.projects, 0);
   return (
@@ -58,6 +60,19 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
           </ul>
         )}
       </section>
+      <section id="zweiter-faktor" className="card mb-3 grid gap-3 p-4">
+        <h2 className="font-display text-lg font-extrabold">{t('Zweiter Faktor für Admins')}</h2>
+        <form action={setAdminSecondFactorAction} className="flex flex-wrap items-center gap-x-4 gap-y-3 text-sm">
+          <p className="min-w-60 flex-1 text-muted">
+            {required ? t('Pflicht. Ein Admin ohne zweiten Faktor richtet ihn beim Anmelden ein, bevor er weiterkommt.') : t('Freiwillig. Machst du ihn zur Pflicht, sind Admins ohne zweiten Faktor sofort abgemeldet und richten ihn beim nächsten Anmelden ein.')}
+            {!required && !mine && <> <a className="link" href="/konto?setup=1#zweiter-faktor">{t('Schalte zuerst deinen eigenen ein')}</a></>}
+          </p>
+          <input type="hidden" name="on" value={required ? '' : '1'} />
+          <Submit className="btn btn-sm" busy={t('Speichert …')} disabled={!required && !mine}>{required ? t('Pflicht aufheben') : t('Zur Pflicht machen')}</Submit>
+        </form>
+        {q.in === 'zweiter-faktor' && q.error && <p className="notice-bad" role="alert">{t(q.error)}</p>}
+        {q.saved === 'zweiter-faktor' && <p className="notice-ok" role="status">{t('Gespeichert.')}</p>}
+      </section>
       <ul className="grid gap-3">
         {users.map((u, i) => {
           const use = byId.get(u.id)!;
@@ -67,6 +82,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                 <span className="font-display text-lg font-extrabold">{u.name}</span>
                 {u.is_admin && <span className="chip">Admin</span>}
+                {u.second_factor && <span className="chip">{t('Zweiter Faktor')}</span>}
                 {u.suspended_at && <span className="chip">{t('gesperrt seit {0}', u.suspended_at.toLocaleDateString(t.locale))}</span>}
                 <span className="min-w-0 flex-1 truncate text-sm text-muted">{u.email}</span>
                 <span className="text-sm text-muted">{t('seit')} {u.created_at.toLocaleDateString(t.locale)}</span>
@@ -86,6 +102,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                 : <p className="notice-ok" role="status">{t('Gespeichert und im Cluster angewendet.')}</p>)}
               {q.user === String(u.id) && q.saved === 'gesperrt' && <p className="notice-ok" role="status">{t('Konto gesperrt, alle Apps sind gestoppt.')}</p>}
               {q.user === String(u.id) && q.saved === 'entsperrt' && <p className="notice-ok" role="status">{t('Konto entsperrt, die Apps starten wieder.')}</p>}
+              {q.user === String(u.id) && q.saved === '2fa-weg' && <p className="notice-ok" role="status">{t('Zweiter Faktor entfernt, alle Geräte sind abgemeldet.')}</p>}
               <form action={setLimitsAction} className="grid grid-cols-2 gap-3 sm:grid-cols-6 sm:items-end">
                 <input type="hidden" name="userId" value={u.id} />
                 {/* usage() rechnet in Bytes, Limits in MiB */}
@@ -94,8 +111,17 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
               </form>
               {u.id !== user.id && (
                 <details className="border-t-2 border-line pt-3">
-                  <summary className="label cursor-pointer">{t('Passwort zurücksetzen, Konto sperren oder löschen')}</summary>
+                  <summary className="label cursor-pointer">{u.second_factor ? t('Passwort oder zweiten Faktor zurücksetzen, Konto sperren oder löschen') : t('Passwort zurücksetzen, Konto sperren oder löschen')}</summary>
                   {!u.suspended_at && <ResetPassword userId={u.id} />}
+                  {u.second_factor && (
+                    <form action={removeSecondFactorAction} className="mb-4 flex flex-wrap items-end gap-3 border-b-2 border-line pb-4">
+                      <input type="hidden" name="userId" value={u.id} />
+                      <p className="w-full text-sm text-muted">{t('Für jemanden, der sein Gerät und die Wiederherstellungscodes verloren hat. Danach reicht das Passwort. Frag zuerst auf einem anderen Weg nach, ob die Bitte wirklich von dieser Person kommt.')}</p>
+                      <label className="field min-w-44 flex-1"><span>{t('Dein eigenes Passwort')}</span><input name="password" type="password" autoComplete="current-password" required /></label>
+                      {mine && <CodeField />}
+                      <Submit className="btn" busy={t('Entfernt …')}>{t('Zweiten Faktor entfernen')}</Submit>
+                    </form>
+                  )}
                   <form action={suspendUserAction} className="mt-3 flex flex-wrap items-center gap-3">
                     <input type="hidden" name="userId" value={u.id} />
                     <input type="hidden" name="suspend" value={u.suspended_at ? '0' : '1'} />
@@ -111,6 +137,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
                       <input name="confirm" required autoComplete="off" spellCheck={false} />
                     </label>
                     <label className="field min-w-44 flex-1"><span>{t('Dein eigenes Passwort')}</span><input name="password" type="password" autoComplete="current-password" required /></label>
+                    {mine && <CodeField />}
                     <Submit className="btn-primary danger" busy={t('Wird gelöscht …')}>{t('Konto löschen')}</Submit>
                   </form>
                 </details>

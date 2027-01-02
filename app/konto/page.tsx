@@ -1,7 +1,11 @@
 import { githubApp } from '../../src/github.ts';
-import { listApiTokens } from '../../src/auth.ts';
+import { adminSecondFactor, listApiTokens, secondFactor } from '../../src/auth.ts';
 import { mailReady } from '../../src/mail.ts';
-import { changePasswordAction, deleteAccountAction, revokeTokenAction, setMailsAction } from '../actions.ts';
+import { newTotpSecret } from '../../src/totp.ts';
+import { changePasswordAction, deleteAccountAction, disableSecondFactorAction, enableSecondFactorAction, revokeTokenAction, setMailsAction } from '../actions.ts';
+import { CodeField } from '../code-field.tsx';
+import { SecondFactorSetup } from '../second-factor-setup.tsx';
+import { RecoveryForm } from './recovery-form.tsx';
 import { TokenForm } from './token-form.tsx';
 import { requireUser } from '../session.ts';
 import { ErrorBox } from '../error-box.tsx';
@@ -15,11 +19,11 @@ export async function generateMetadata(): Promise<Metadata> {
   return { title: t('Konto') };
 }
 
-export default async function Konto({ searchParams }: { searchParams: Promise<{ error?: string; saved?: string }> }) {
+export default async function Konto({ searchParams }: { searchParams: Promise<{ error?: string; saved?: string; setup?: string }> }) {
   const t = await getT();
   const user = await requireUser();
-  const { error, saved } = await searchParams;
-  const [app, tokens] = await Promise.all([githubApp(user.id), listApiTokens(user.id)]);
+  const { error, saved, setup } = await searchParams;
+  const [app, tokens, factor, required] = await Promise.all([githubApp(user.id), listApiTokens(user.id), secondFactor(user.id), adminSecondFactor()]);
   const date = (d: Date | null) => (d ? d.toLocaleDateString(t.locale) : t('nie'));
   const card = (i: number) => ({ className: 'card rise mt-6 p-5', style: { ['--i' as string]: i } });
   // die App gehört dem GitHub-Konto des Users; Shipli kann sie nicht selbst löschen
@@ -32,6 +36,8 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
       {saved === 'pw' && <p className="notice-ok mb-4" role="status">{t('Passwort geändert. Andere Geräte sind abgemeldet, alle API-Tokens widerrufen.')}</p>}
       {saved === 'token' && <p className="notice-ok mb-4" role="status">{t('Token widerrufen. Ein Agent damit bekommt ab jetzt keinen Zugriff mehr.')}</p>}
 
+      {saved === '2fa-aus' && <p className="notice-ok mb-4" role="status">{t('Zweiter Faktor ausgeschaltet. Zum Anmelden reicht jetzt das Passwort.')}</p>}
+
       <section {...card(1)}>
         <h2 className="label mb-4">{t('Passwort ändern')}</h2>
         <form action={changePasswordAction} className="grid gap-3 sm:grid-cols-3 sm:items-end">
@@ -43,7 +49,37 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
         </form>
       </section>
 
-      <section {...card(2)}>
+      <section {...card(2)} id="zweiter-faktor">
+        <h2 className="label mb-1">{t('Zweiter Faktor')}</h2>
+        {factor.on ? (
+          <div className="grid gap-3">
+            <p className="text-sm text-muted">{t('Eingeschaltet. Beim Anmelden fragt Shipli nach einem Code aus deiner App. Unbenutzte Wiederherstellungscodes: {0}.', factor.codes)}</p>
+            <details>
+              <summary className="label cursor-pointer">{t('Neue Wiederherstellungscodes')}</summary>
+              <RecoveryForm />
+            </details>
+            {user.is_admin && required ? <p className="text-sm text-muted">{t('Für Admins ist er Pflicht, darum lässt er sich nicht ausschalten.')}</p> : (
+              <details>
+                <summary className="label cursor-pointer">{t('Ausschalten')}</summary>
+                <form action={disableSecondFactorAction} className="mt-3 flex flex-wrap items-end gap-3">
+                  <label className="field min-w-44 flex-1"><span>{t('Passwort')}</span><input name="password" type="password" autoComplete="current-password" required /></label>
+                  <CodeField />
+                  <Submit className="btn" busy={t('Speichert …')}>{t('Ausschalten')}</Submit>
+                </form>
+              </details>
+            )}
+          </div>
+        ) : setup ? (
+          <SecondFactorSetup secret={newTotpSecret()} name={user.name} action={enableSecondFactorAction} next="/konto#zweiter-faktor" password />
+        ) : (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-3 text-sm">
+            <p className="min-w-60 flex-1 text-muted">{t('Ausgeschaltet. Mit ihm brauchst du zum Anmelden auch einen Code aus einer Authenticator-App, ein gestohlenes Passwort allein reicht dann nicht.')}</p>
+            <a className="btn btn-sm" href="/konto?setup=1#zweiter-faktor">{t('Einschalten')}</a>
+          </div>
+        )}
+      </section>
+
+      <section {...card(3)}>
         <h2 className="label mb-3">GitHub</h2>
         {app ? (
           <>
@@ -59,7 +95,7 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
         )}
       </section>
 
-      <section {...card(3)} id="tokens">
+      <section {...card(4)} id="tokens">
         <h2 className="label mb-1">{t('Tokens für Claude und Codex')}</h2>
         <p className="mb-4 text-sm text-muted">
           {t('Ein Token gibt einem Agenten deine Rechte, ausser Löschen. Er gilt 90 Tage, höchstens 5 gleichzeitig.')} {t('Mit „nur lesen“ sieht er Projekte, Deploys und Logs, kann aber nichts ändern.')} <a className="link" href="/verbinden">{t('So verbindest du ihn')}</a>
@@ -81,7 +117,7 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
         <TokenForm url={process.env.SHIPLI_APP_URL ?? 'http://localhost:3000'} />
       </section>
 
-      <section {...card(4)} id="mails">
+      <section {...card(5)} id="mails">
         <h2 className="label mb-1">{t('Mails')}</h2>
         {mailReady() ? (
           <form action={setMailsAction} className="flex flex-wrap items-center gap-x-4 gap-y-3 text-sm">
@@ -99,7 +135,7 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
         )}
       </section>
 
-      <section {...card(5)}>
+      <section {...card(6)}>
         <h2 className="label mb-1">{t('Konto löschen')}</h2>
         <p className="mb-4 text-sm text-muted">
           {t('Löscht alle deine Projekte mit Apps, Domains und Zertifikaten, Variablen und Verlauf, dazu dein Konto. Lässt sich nicht rückgängig machen.')}
@@ -110,6 +146,7 @@ export default async function Konto({ searchParams }: { searchParams: Promise<{ 
             <input name="confirm" required autoComplete="off" spellCheck={false} />
           </label>
           <label className="field min-w-44 flex-1"><span>{t('Passwort')}</span><input name="password" type="password" autoComplete="current-password" required /></label>
+          {factor.on && <CodeField />}
           <Submit className="btn-primary danger" busy={t('Wird gelöscht …')}>{t('Konto löschen')}</Submit>
         </form>
       </section>
